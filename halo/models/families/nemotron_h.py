@@ -1,6 +1,7 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
-document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
-signature fails loud. The composite's head accessors, which change no forward, are set at import."""
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on Halo's Triton kernel (or per
+group in fp32) and per document, and the two values no serving engine reads the way upstream's trainer does.
+Idempotent; a moved upstream signature fails loud. The composite's head accessors, which change no forward, are set at
+import."""
 
 import functools
 import logging
@@ -15,8 +16,11 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.env import env_flag
+from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -124,6 +128,23 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     return (output[:, :length] if pad_size > 0 else output), final_state
 
 
+def uses_triton_mamba2_scan() -> bool:
+    return env_flag("HALO_MAMBA2_SCAN_KERNEL", True)
+
+
+def _chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
+    """The Triton scan where it takes the layer, returning the input's dtype; the fp32 body otherwise, with autocast
+    off, as it would run that body's state contractions in bf16."""
+    if uses_triton_mamba2_scan() and supports_triton_chunk_scan(hidden_states, B, chunk_size):
+        return mamba2_chunk_scan(
+            hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
+        )
+    with torch.autocast(hidden_states.device.type, enabled=False):
+        return _grouped_chunk_scan(
+            hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
+        )
+
+
 def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...], ...]) -> list[torch.Tensor]:
     """One split per row, as one slice per document would zero-fill the whole row per document in the backward."""
     return [
@@ -150,7 +171,7 @@ def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_argum
     outputs: list[torch.Tensor | None] = [None] * len(lengths)
     for batch in layout.batches:
         hidden_batch, dt_batch, b_batch, c_batch = (_padded_stack([part[i] for i in batch]) for part in pieces)
-        scanned, _ = _grouped_chunk_scan(hidden_batch, dt_batch, A, b_batch, c_batch, **scan_arguments)
+        scanned, _ = _chunk_scan(hidden_batch, dt_batch, A, b_batch, c_batch, **scan_arguments)
         for index, row in zip(batch, scanned.unbind(0), strict=True):
             outputs[index] = row[: lengths[index]]
     return torch.cat(outputs).reshape(hidden_states.shape)
@@ -173,7 +194,6 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
     scan_arguments = {
         "chunk_size": chunk_size,
         "D": D,
@@ -181,19 +201,39 @@ def _document_chunk_scan(
         "dt_softplus": dt_softplus,
         "dt_limit": dt_limit,
     }
-    with torch.autocast(hidden_states.device.type, enabled=False):
-        layout = None if seq_idx is None else _row_layout(seq_idx)
-        if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
-            if initial_states is not None or return_final_states:
-                raise ValueError(
-                    "A row holding several documents has no one state to carry through a cache; seq_idx marks "
-                    "training rows, which take none."
-                )
-            return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
-        output, final_state = _grouped_chunk_scan(
-            hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
-        )
+    layout = None if seq_idx is None else _row_layout(seq_idx)
+    if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+        if initial_states is not None or return_final_states:
+            raise ValueError(
+                "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                "training rows, which take none."
+            )
+        return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
+    output, final_state = _chunk_scan(hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments)
     return (output, final_state) if return_final_states else output
+
+
+def _mamba_layouts(model: nn.Module) -> set[tuple]:
+    """``(device, dtype, heads, head_dim, groups, state, chunk)`` of each CUDA Mamba mixer of ``model``, in the dtype its
+    scan takes: its parameters' where the kernel takes that dtype, else bf16, which mixed precision computes in."""
+    layouts = set()
+    for module in model.modules():
+        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and module.D.device.type == "cuda":
+            dtype = module.D.dtype if module.D.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+            shape = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size, module.chunk_size)
+            layouts.add((module.D.device, dtype, *shape))
+    return layouts
+
+
+def warm_mamba2_scan(model: nn.Module) -> None:
+    """Compile the scan kernels each CUDA Mamba mixer of ``model`` runs, so no step compiles one. Rank-local, no
+    collective; a no-op with the knob off or a geometry the kernel does not take."""
+    if not uses_triton_mamba2_scan():
+        return
+    for device, dtype, heads, head_dim, groups, state, chunk in sorted(_mamba_layouts(model), key=str):
+        probe = torch.empty(1, 1, heads, head_dim, device=device, dtype=dtype)
+        if supports_triton_chunk_scan(probe, probe.new_empty(1, 1, groups, state), chunk):
+            warm_mamba2_scan_kernels(device, dtype, heads, head_dim, groups, state, chunk)
 
 
 def _no_fused_scan(*_args, **_kwargs) -> None:
@@ -321,8 +361,10 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(warm_mamba2_scan)
     if is_global_main_process():
+        scan = "on the Triton kernel" if uses_triton_mamba2_scan() else "per group in fp32"
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            f"Patched Nemotron-H's Mamba scan ({scan} where it takes the layer) and per document, its time-step "
+            "limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

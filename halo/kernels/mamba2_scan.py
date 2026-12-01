@@ -1,0 +1,1017 @@
+"""Triton kernels for Mamba-2's chunked scan (SSD), forward and backward, as one autograd function: C·Bᵀ once per
+group, time steps, cumulative decays, every exponential and the state passing in fp32, bf16 or fp16 operands into
+fp32-accumulating dots. No dot reduces inside a loop, no kernel pipelines one, and none takes an atomic, so a run is
+repeatable and stays clear of the register-operand races Triton 3.6 has with pipelined dots on Hopper and Blackwell."""
+
+from __future__ import annotations
+
+from typing import NamedTuple
+
+import torch
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+from triton.language.extra import libdevice
+
+_DOT_DTYPES = (torch.bfloat16, torch.float16)
+# The smallest side ``tl.dot`` takes, and the largest chunk, head and state the pinned tiles hold.
+_MIN_DOT = 16
+_MAX_CHUNK = 128
+_MAX_HEAD_DIM = 128
+_MAX_STATE = 256
+# torch's ``F.softplus`` threshold, above which it returns its input.
+_SOFTPLUS_THRESHOLD = tl.constexpr(20.0)
+
+
+class _Tiles(NamedTuple):
+    """One architecture's launch shape. ``rows`` is the chunk rows one program of a row-tiled kernel takes, ``warps``
+    every dot kernel's warp count; the state passing walks ``passing_block`` state elements per program."""
+
+    rows: int
+    warps: int
+    passing_block: int
+    passing_warps: int
+
+
+# Pinned per compute capability major, as no autotuning may run inside a training step. Each is swept for NaN over
+# repeated calls at the release's shapes before it lands here.
+_TILES = {
+    9: _Tiles(rows=64, warps=4, passing_block=256, passing_warps=2),
+    10: _Tiles(rows=64, warps=4, passing_block=256, passing_warps=2),
+}
+_DEFAULT_TILES = _Tiles(rows=64, warps=4, passing_block=256, passing_warps=2)
+
+
+@triton.jit
+def _softplus(value):
+    return tl.where(value > _SOFTPLUS_THRESHOLD, value, libdevice.log1p(tl.exp(value)))
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _time_step_fwd_kernel(
+    dt_ptr,
+    dt_bias_ptr,
+    a_ptr,
+    dt_out_ptr,
+    cumsum_ptr,
+    length,
+    chunks,
+    heads,
+    stride_dt_row,
+    dt_min,
+    dt_max,
+    HAS_BIAS: tl.constexpr,
+    SOFTPLUS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Each time step clamped and in fp32, zero past the sequence, and the chunk's running sum of ``A·dt``."""
+    chunk, batch, head_block = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
+    steps = chunk * CHUNK + tl.arange(0, CHUNK)
+    heads_ = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
+    in_seq, in_head = steps < length, heads_ < heads
+    rows = batch * length + steps
+    dt = tl.load(
+        dt_ptr + rows[:, None] * stride_dt_row + heads_[None, :], mask=in_seq[:, None] & in_head[None, :], other=0.0
+    ).to(tl.float32)
+    if HAS_BIAS:
+        dt += tl.load(dt_bias_ptr + heads_, mask=in_head, other=0.0).to(tl.float32)[None, :]
+    if SOFTPLUS:
+        dt = _softplus(dt)
+    dt = tl.where(in_seq[:, None], tl.minimum(tl.maximum(dt, dt_min), dt_max), 0.0)
+    a = tl.load(a_ptr + heads_, mask=in_head, other=0.0).to(tl.float32)
+    cumsum = tl.cumsum(dt * a[None, :], axis=0)
+    out = (batch * heads + heads_[None, :]) * (chunks * CHUNK) + steps[:, None]
+    tl.store(dt_out_ptr + out, dt, mask=in_head[None, :])
+    tl.store(cumsum_ptr + out, cumsum, mask=in_head[None, :])
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _cb_fwd_kernel(
+    c_ptr,
+    b_ptr,
+    cb_ptr,
+    length,
+    chunks,
+    groups,
+    stride_c_row,
+    stride_c_group,
+    stride_b_row,
+    stride_b_group,
+    CHUNK: tl.constexpr,
+    STATE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """``C·Bᵀ`` of one chunk and group, fp32."""
+    group, chunk, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    steps = chunk * CHUNK + tl.arange(0, CHUNK)
+    state = tl.arange(0, BLOCK_N)
+    mask = (steps < length)[:, None] & (state < STATE)[None, :]
+    rows = batch * length + steps
+    c = tl.load(c_ptr + rows[:, None] * stride_c_row + group * stride_c_group + state[None, :], mask=mask, other=0.0)
+    b = tl.load(b_ptr + rows[:, None] * stride_b_row + group * stride_b_group + state[None, :], mask=mask, other=0.0)
+    cb = tl.dot(c, tl.trans(b))
+    local = tl.arange(0, CHUNK)
+    out = ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK + local[:, None] * CHUNK + local[None, :]
+    tl.store(cb_ptr + out, cb)
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _chunk_state_fwd_kernel(
+    x_ptr,
+    b_ptr,
+    dt_ptr,
+    cumsum_ptr,
+    states_ptr,
+    length,
+    chunks,
+    heads,
+    stride_x_row,
+    stride_x_head,
+    stride_b_row,
+    stride_b_group,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    STATE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """The state one chunk adds alone: ``Σ_s exp(cs_last - cs_s)·dt_s·x_s ⊗ B_s``."""
+    head, chunk, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    group = head // HEADS_PER_GROUP
+    local = tl.arange(0, CHUNK)
+    steps = chunk * CHUNK + local
+    rows = batch * length + steps
+    in_seq = steps < length
+    dim, state = tl.arange(0, BLOCK_P), tl.arange(0, BLOCK_N)
+    sequence = (batch * heads + head) * (chunks * CHUNK) + chunk * CHUNK
+    cumsum = tl.load(cumsum_ptr + sequence + local)
+    last = tl.load(cumsum_ptr + sequence + CHUNK - 1)
+    scale = tl.exp(last - cumsum) * tl.load(dt_ptr + sequence + local)
+    x = tl.load(
+        x_ptr + rows[:, None] * stride_x_row + head * stride_x_head + dim[None, :],
+        mask=in_seq[:, None] & (dim < HEAD_DIM)[None, :],
+        other=0.0,
+    )
+    b = tl.load(
+        b_ptr + rows[:, None] * stride_b_row + group * stride_b_group + state[None, :],
+        mask=in_seq[:, None] & (state < STATE)[None, :],
+        other=0.0,
+    )
+    scaled = (x.to(tl.float32) * scale[:, None]).to(x.dtype)
+    added = tl.dot(tl.trans(scaled), b)
+    out = ((batch * chunks + chunk) * heads + head) * HEAD_DIM * STATE + dim[:, None] * STATE + state[None, :]
+    tl.store(states_ptr + out, added, mask=(dim < HEAD_DIM)[:, None] & (state < STATE)[None, :])
+
+
+@triton.jit(do_not_specialize=["chunks"])
+def _state_passing_fwd_kernel(
+    states_ptr,
+    cumsum_ptr,
+    initial_ptr,
+    final_ptr,
+    chunks,
+    heads,
+    CHUNK: tl.constexpr,
+    SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_INITIAL: tl.constexpr,
+):
+    """In place: each chunk's added state becomes the state entering it, ``H_{c+1} = exp(cs_last)·H_c + S_c``."""
+    block, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    elements = block * BLOCK + tl.arange(0, BLOCK)
+    in_size = elements < SIZE
+    sequence = batch * heads + head
+    if HAS_INITIAL:
+        running = tl.load(initial_ptr + sequence * SIZE + elements, mask=in_size, other=0.0).to(tl.float32)
+    else:
+        running = tl.zeros((BLOCK,), dtype=tl.float32)
+    for chunk in range(0, chunks):
+        pointers = states_ptr + ((batch * chunks + chunk) * heads + head) * SIZE + elements
+        added = tl.load(pointers, mask=in_size, other=0.0)
+        tl.store(pointers, running, mask=in_size)
+        decay = tl.exp(tl.load(cumsum_ptr + sequence * (chunks * CHUNK) + chunk * CHUNK + CHUNK - 1))
+        running = running * decay + added
+    tl.store(final_ptr + sequence * SIZE + elements, running, mask=in_size)
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _chunk_out_fwd_kernel(
+    x_ptr,
+    c_ptr,
+    cb_ptr,
+    states_ptr,
+    dt_ptr,
+    cumsum_ptr,
+    d_ptr,
+    y_ptr,
+    length,
+    chunks,
+    heads,
+    groups,
+    stride_x_row,
+    stride_x_head,
+    stride_c_row,
+    stride_c_group,
+    HAS_D: tl.constexpr,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    STATE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """``y_t = exp(cs_t)·C_t·H_c + Σ_{s≤t} C_t·B_s·exp(cs_t - cs_s)·dt_s·x_s + D·x_t`` for ``ROWS`` rows of a chunk."""
+    head, tile, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    chunk, row_block = tile // (CHUNK // ROWS), tile % (CHUNK // ROWS)
+    group = head // HEADS_PER_GROUP
+    target = row_block * ROWS + tl.arange(0, ROWS)
+    source = tl.arange(0, CHUNK)
+    dim, state = tl.arange(0, BLOCK_P), tl.arange(0, BLOCK_N)
+    in_dim = dim < HEAD_DIM
+    target_steps, source_steps = chunk * CHUNK + target, chunk * CHUNK + source
+    in_target, in_source = target_steps < length, source_steps < length
+    target_rows, source_rows = batch * length + target_steps, batch * length + source_steps
+    sequence = (batch * heads + head) * (chunks * CHUNK) + chunk * CHUNK
+    cumsum_target = tl.load(cumsum_ptr + sequence + target)
+    cumsum_source = tl.load(cumsum_ptr + sequence + source)
+
+    c = tl.load(
+        c_ptr + target_rows[:, None] * stride_c_row + group * stride_c_group + state[None, :],
+        mask=in_target[:, None] & (state < STATE)[None, :],
+        other=0.0,
+    )
+    entering = tl.load(
+        states_ptr
+        + ((batch * chunks + chunk) * heads + head) * HEAD_DIM * STATE
+        + dim[:, None] * STATE
+        + state[None, :],
+        mask=in_dim[:, None] & (state < STATE)[None, :],
+        other=0.0,
+    ).to(c.dtype)
+    y = tl.dot(c, tl.trans(entering)) * tl.exp(cumsum_target)[:, None]
+
+    causal = target[:, None] >= source[None, :]
+    cb = tl.load(
+        cb_ptr
+        + ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK
+        + target[:, None] * CHUNK
+        + source[None, :]
+    )
+    decay = tl.exp(tl.where(causal, cumsum_target[:, None] - cumsum_source[None, :], float("-inf")))
+    weights = cb * decay * tl.load(dt_ptr + sequence + source)[None, :]
+    x_source = tl.load(
+        x_ptr + source_rows[:, None] * stride_x_row + head * stride_x_head + dim[None, :],
+        mask=in_source[:, None] & in_dim[None, :],
+        other=0.0,
+    )
+    y += tl.dot(weights.to(x_source.dtype), x_source)
+    if HAS_D:
+        x_target = tl.load(
+            x_ptr + target_rows[:, None] * stride_x_row + head * stride_x_head + dim[None, :],
+            mask=in_target[:, None] & in_dim[None, :],
+            other=0.0,
+        )
+        y += tl.load(d_ptr + head).to(tl.float32) * x_target.to(tl.float32)
+    tl.store(
+        y_ptr + target_rows[:, None] * (heads * HEAD_DIM) + head * HEAD_DIM + dim[None, :],
+        y.to(y_ptr.dtype.element_ty),
+        mask=in_target[:, None] & in_dim[None, :],
+    )
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _entering_state_bwd_kernel(
+    dy_ptr,
+    c_ptr,
+    cumsum_ptr,
+    dstates_ptr,
+    length,
+    chunks,
+    heads,
+    stride_c_row,
+    stride_c_group,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    STATE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """The gradient a chunk's own outputs give the state entering it: ``Σ_t exp(cs_t)·dy_t ⊗ C_t``."""
+    head, chunk, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    group = head // HEADS_PER_GROUP
+    local = tl.arange(0, CHUNK)
+    steps = chunk * CHUNK + local
+    rows = batch * length + steps
+    in_seq = steps < length
+    dim, state = tl.arange(0, BLOCK_P), tl.arange(0, BLOCK_N)
+    sequence = (batch * heads + head) * (chunks * CHUNK) + chunk * CHUNK
+    dy = tl.load(
+        dy_ptr + rows[:, None] * (heads * HEAD_DIM) + head * HEAD_DIM + dim[None, :],
+        mask=in_seq[:, None] & (dim < HEAD_DIM)[None, :],
+        other=0.0,
+    )
+    c = tl.load(
+        c_ptr + rows[:, None] * stride_c_row + group * stride_c_group + state[None, :],
+        mask=in_seq[:, None] & (state < STATE)[None, :],
+        other=0.0,
+    )
+    scaled = (dy.to(tl.float32) * tl.exp(tl.load(cumsum_ptr + sequence + local))[:, None]).to(c.dtype)
+    gradient = tl.dot(tl.trans(scaled), c)
+    out = ((batch * chunks + chunk) * heads + head) * HEAD_DIM * STATE + dim[:, None] * STATE + state[None, :]
+    tl.store(dstates_ptr + out, gradient, mask=(dim < HEAD_DIM)[:, None] & (state < STATE)[None, :])
+
+
+@triton.jit(do_not_specialize=["chunks"])
+def _state_passing_bwd_kernel(
+    dstates_ptr,
+    states_ptr,
+    cumsum_ptr,
+    dfinal_ptr,
+    dinitial_ptr,
+    dlast_ptr,
+    chunks,
+    heads,
+    CHUNK: tl.constexpr,
+    SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_DFINAL: tl.constexpr,
+    HAS_INITIAL: tl.constexpr,
+):
+    """In place, last chunk first: each chunk's entering-state gradient becomes the gradient of the state it adds, and
+    ``cs_last`` takes its share per block of state elements."""
+    block, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    blocks = tl.num_programs(0)
+    elements = block * BLOCK + tl.arange(0, BLOCK)
+    in_size = elements < SIZE
+    sequence = batch * heads + head
+    if HAS_DFINAL:
+        running = tl.load(dfinal_ptr + sequence * SIZE + elements, mask=in_size, other=0.0).to(tl.float32)
+    else:
+        running = tl.zeros((BLOCK,), dtype=tl.float32)
+    for step in range(0, chunks):
+        chunk = chunks - 1 - step
+        offset = ((batch * chunks + chunk) * heads + head) * SIZE + elements
+        own = tl.load(dstates_ptr + offset, mask=in_size, other=0.0)
+        entering = tl.load(states_ptr + offset, mask=in_size, other=0.0)
+        decay = tl.exp(tl.load(cumsum_ptr + sequence * (chunks * CHUNK) + chunk * CHUNK + CHUNK - 1))
+        tl.store(dstates_ptr + offset, running, mask=in_size)
+        tl.store(dlast_ptr + (sequence * chunks + chunk) * blocks + block, tl.sum(running * entering) * decay)
+        running = own + decay * running
+    if HAS_INITIAL:
+        tl.store(dinitial_ptr + sequence * SIZE + elements, running, mask=in_size)
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _dx_bwd_kernel(
+    x_ptr,
+    b_ptr,
+    dy_ptr,
+    cb_ptr,
+    dstates_ptr,
+    dt_ptr,
+    cumsum_ptr,
+    d_ptr,
+    dx_ptr,
+    ddt_ptr,
+    dstate_cumsum_ptr,
+    dd_ptr,
+    length,
+    chunks,
+    heads,
+    groups,
+    stride_x_row,
+    stride_x_head,
+    stride_b_row,
+    stride_b_group,
+    HAS_D: tl.constexpr,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    STATE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """For ``ROWS`` source rows: ``dx``, the time step's gradient through ``dt·x``, the share of the chunk-state term
+    in the decays (``w_s``), and this tile's part of ``dD``."""
+    head, tile, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    tiles = CHUNK // ROWS
+    chunk, row_block = tile // tiles, tile % tiles
+    group = head // HEADS_PER_GROUP
+    source = row_block * ROWS + tl.arange(0, ROWS)
+    target = tl.arange(0, CHUNK)
+    dim, state = tl.arange(0, BLOCK_P), tl.arange(0, BLOCK_N)
+    in_dim = dim < HEAD_DIM
+    source_steps, target_steps = chunk * CHUNK + source, chunk * CHUNK + target
+    in_source, in_target = source_steps < length, target_steps < length
+    source_rows, target_rows = batch * length + source_steps, batch * length + target_steps
+    sequence = (batch * heads + head) * (chunks * CHUNK) + chunk * CHUNK
+    cumsum_source = tl.load(cumsum_ptr + sequence + source)
+    cumsum_target = tl.load(cumsum_ptr + sequence + target)
+    last = tl.load(cumsum_ptr + sequence + CHUNK - 1)
+    dt_source = tl.load(dt_ptr + sequence + source)
+
+    causal = target[None, :] >= source[:, None]
+    cb_t = tl.load(
+        cb_ptr
+        + ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK
+        + target[None, :] * CHUNK
+        + source[:, None]
+    )
+    weights_t = cb_t * tl.exp(tl.where(causal, cumsum_target[None, :] - cumsum_source[:, None], float("-inf")))
+    dy_target = tl.load(
+        dy_ptr + target_rows[:, None] * (heads * HEAD_DIM) + head * HEAD_DIM + dim[None, :],
+        mask=in_target[:, None] & in_dim[None, :],
+        other=0.0,
+    )
+    dxdt = tl.dot(weights_t.to(dy_target.dtype), dy_target)
+
+    b = tl.load(
+        b_ptr + source_rows[:, None] * stride_b_row + group * stride_b_group + state[None, :],
+        mask=in_source[:, None] & (state < STATE)[None, :],
+        other=0.0,
+    )
+    dadded = tl.load(
+        dstates_ptr
+        + ((batch * chunks + chunk) * heads + head) * HEAD_DIM * STATE
+        + dim[:, None] * STATE
+        + state[None, :],
+        mask=in_dim[:, None] & (state < STATE)[None, :],
+        other=0.0,
+    ).to(b.dtype)
+    through_state = tl.dot(b, tl.trans(dadded)) * tl.exp(last - cumsum_source)[:, None]
+    dxdt += through_state
+
+    x = tl.load(
+        x_ptr + source_rows[:, None] * stride_x_row + head * stride_x_head + dim[None, :],
+        mask=in_source[:, None] & in_dim[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    dx = dxdt * dt_source[:, None]
+    if HAS_D:
+        dy_source = tl.load(
+            dy_ptr + source_rows[:, None] * (heads * HEAD_DIM) + head * HEAD_DIM + dim[None, :],
+            mask=in_source[:, None] & in_dim[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        dx += tl.load(d_ptr + head).to(tl.float32) * dy_source
+        tl.store(dd_ptr + ((batch * chunks + chunk) * tiles + row_block) * heads + head, tl.sum(dy_source * x))
+    tl.store(
+        dx_ptr + source_rows[:, None] * (heads * HEAD_DIM) + head * HEAD_DIM + dim[None, :],
+        dx.to(dx_ptr.dtype.element_ty),
+        mask=in_source[:, None] & in_dim[None, :],
+    )
+    tl.store(ddt_ptr + sequence + source, tl.sum(dxdt * x, axis=1))
+    tl.store(dstate_cumsum_ptr + sequence + source, tl.sum(through_state * x, axis=1) * dt_source)
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _dcb_bwd_kernel(
+    x_ptr,
+    dy_ptr,
+    cb_ptr,
+    dt_ptr,
+    cumsum_ptr,
+    dcb_ptr,
+    dintra_ptr,
+    length,
+    chunks,
+    heads,
+    groups,
+    stride_x_row,
+    stride_x_head,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """For ``ROWS`` target rows of a chunk and group: ``dCB`` summed over the group's heads, and per head the
+    intra-chunk term of ``d(A·dt)_k = Σ_{t≥k} Σ_{s<k} dM_ts·M_ts``, summed over the rectangle rather than as a
+    difference of row and column sums, which cancels in fp32."""
+    group, tile, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    tiles = CHUNK // ROWS
+    chunk, row_block = tile // tiles, tile % tiles
+    target = row_block * ROWS + tl.arange(0, ROWS)
+    source = tl.arange(0, CHUNK)
+    dim = tl.arange(0, BLOCK_P)
+    in_dim = dim < HEAD_DIM
+    target_steps, source_steps = chunk * CHUNK + target, chunk * CHUNK + source
+    in_target, in_source = target_steps < length, source_steps < length
+    target_rows, source_rows = batch * length + target_steps, batch * length + source_steps
+    causal = target[:, None] >= source[None, :]
+    cb_offset = ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK + target[:, None] * CHUNK + source[None, :]
+    cb = tl.load(cb_ptr + cb_offset)
+    dcb = tl.zeros((ROWS, CHUNK), dtype=tl.float32)
+    padded = chunks * CHUNK
+    for member in range(0, HEADS_PER_GROUP):
+        head = group * HEADS_PER_GROUP + member
+        sequence = (batch * heads + head) * padded + chunk * CHUNK
+        cumsum_target = tl.load(cumsum_ptr + sequence + target)
+        cumsum_source = tl.load(cumsum_ptr + sequence + source)
+        dt_source = tl.load(dt_ptr + sequence + source)
+        dy = tl.load(
+            dy_ptr + target_rows[:, None] * (heads * HEAD_DIM) + head * HEAD_DIM + dim[None, :],
+            mask=in_target[:, None] & in_dim[None, :],
+            other=0.0,
+        )
+        x = tl.load(
+            x_ptr + source_rows[:, None] * stride_x_row + head * stride_x_head + dim[None, :],
+            mask=in_source[:, None] & in_dim[None, :],
+            other=0.0,
+        )
+        decay = tl.exp(tl.where(causal, cumsum_target[:, None] - cumsum_source[None, :], float("-inf")))
+        dweights = tl.dot(dy, tl.trans(x.to(dy.dtype))) * decay * dt_source[None, :]
+        dcb += dweights
+        product = dweights * cb
+        before = tl.cumsum(product, axis=1) - product
+        tl.store(
+            dintra_ptr + row_block * (tl.num_programs(2).to(tl.int64) * heads * padded) + sequence + source,
+            tl.sum(tl.where(causal, before, 0.0), axis=0),
+        )
+    tl.store(dcb_ptr + cb_offset, dcb)
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _dc_bwd_kernel(
+    c_ptr,
+    b_ptr,
+    dy_ptr,
+    dcb_ptr,
+    states_ptr,
+    cumsum_ptr,
+    dc_ptr,
+    dout_cumsum_ptr,
+    length,
+    chunks,
+    heads,
+    groups,
+    stride_c_row,
+    stride_c_group,
+    stride_b_row,
+    stride_b_group,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    STATE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """For ``ROWS`` rows: ``dC = dCB·B + Σ_h exp(cs_t)·dy_t·H_c``, and per head the gradient of ``cs_t`` through the
+    entering state's output, ``exp(cs_t)·dy_t·(H_c·C_t)``."""
+    group, tile, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    tiles = CHUNK // ROWS
+    chunk, row_block = tile // tiles, tile % tiles
+    target = row_block * ROWS + tl.arange(0, ROWS)
+    source = tl.arange(0, CHUNK)
+    dim, state = tl.arange(0, BLOCK_P), tl.arange(0, BLOCK_N)
+    in_dim, in_state = dim < HEAD_DIM, state < STATE
+    target_steps, source_steps = chunk * CHUNK + target, chunk * CHUNK + source
+    in_target, in_source = target_steps < length, source_steps < length
+    target_rows, source_rows = batch * length + target_steps, batch * length + source_steps
+    dcb = tl.load(
+        dcb_ptr
+        + ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK
+        + target[:, None] * CHUNK
+        + source[None, :]
+    )
+    b = tl.load(
+        b_ptr + source_rows[:, None] * stride_b_row + group * stride_b_group + state[None, :],
+        mask=in_source[:, None] & in_state[None, :],
+        other=0.0,
+    )
+    dc = tl.dot(dcb.to(b.dtype), b)
+    c = tl.load(
+        c_ptr + target_rows[:, None] * stride_c_row + group * stride_c_group + state[None, :],
+        mask=in_target[:, None] & in_state[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    padded = chunks * CHUNK
+    for member in range(0, HEADS_PER_GROUP):
+        head = group * HEADS_PER_GROUP + member
+        sequence = (batch * heads + head) * padded + chunk * CHUNK
+        dy = tl.load(
+            dy_ptr + target_rows[:, None] * (heads * HEAD_DIM) + head * HEAD_DIM + dim[None, :],
+            mask=in_target[:, None] & in_dim[None, :],
+            other=0.0,
+        )
+        entering = tl.load(
+            states_ptr
+            + ((batch * chunks + chunk) * heads + head) * HEAD_DIM * STATE
+            + dim[:, None] * STATE
+            + state[None, :],
+            mask=in_dim[:, None] & in_state[None, :],
+            other=0.0,
+        ).to(dy.dtype)
+        through_state = tl.dot(dy, entering) * tl.exp(tl.load(cumsum_ptr + sequence + target))[:, None]
+        dc += through_state
+        tl.store(dout_cumsum_ptr + sequence + target, tl.sum(through_state * c, axis=1))
+    tl.store(
+        dc_ptr + target_rows[:, None] * (groups * STATE) + group * STATE + state[None, :],
+        dc.to(dc_ptr.dtype.element_ty),
+        mask=in_target[:, None] & in_state[None, :],
+    )
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _db_bwd_kernel(
+    x_ptr,
+    c_ptr,
+    dcb_ptr,
+    dstates_ptr,
+    dt_ptr,
+    cumsum_ptr,
+    db_ptr,
+    length,
+    chunks,
+    heads,
+    groups,
+    stride_x_row,
+    stride_x_head,
+    stride_c_row,
+    stride_c_group,
+    HEADS_PER_GROUP: tl.constexpr,
+    CHUNK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    STATE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """For ``ROWS`` source rows: ``dB = dCBᵀ·C + Σ_h exp(cs_last - cs_s)·dt_s·x_s·dS_c``."""
+    group, tile, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    tiles = CHUNK // ROWS
+    chunk, row_block = tile // tiles, tile % tiles
+    source = row_block * ROWS + tl.arange(0, ROWS)
+    target = tl.arange(0, CHUNK)
+    dim, state = tl.arange(0, BLOCK_P), tl.arange(0, BLOCK_N)
+    in_dim, in_state = dim < HEAD_DIM, state < STATE
+    source_steps, target_steps = chunk * CHUNK + source, chunk * CHUNK + target
+    in_source, in_target = source_steps < length, target_steps < length
+    source_rows, target_rows = batch * length + source_steps, batch * length + target_steps
+    dcb_t = tl.load(
+        dcb_ptr
+        + ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK
+        + target[None, :] * CHUNK
+        + source[:, None]
+    )
+    c = tl.load(
+        c_ptr + target_rows[:, None] * stride_c_row + group * stride_c_group + state[None, :],
+        mask=in_target[:, None] & in_state[None, :],
+        other=0.0,
+    )
+    db = tl.dot(dcb_t.to(c.dtype), c)
+    padded = chunks * CHUNK
+    for member in range(0, HEADS_PER_GROUP):
+        head = group * HEADS_PER_GROUP + member
+        sequence = (batch * heads + head) * padded + chunk * CHUNK
+        scale = tl.exp(tl.load(cumsum_ptr + sequence + CHUNK - 1) - tl.load(cumsum_ptr + sequence + source))
+        scale *= tl.load(dt_ptr + sequence + source)
+        x = tl.load(
+            x_ptr + source_rows[:, None] * stride_x_row + head * stride_x_head + dim[None, :],
+            mask=in_source[:, None] & in_dim[None, :],
+            other=0.0,
+        )
+        dadded = tl.load(
+            dstates_ptr
+            + ((batch * chunks + chunk) * heads + head) * HEAD_DIM * STATE
+            + dim[:, None] * STATE
+            + state[None, :],
+            mask=in_dim[:, None] & in_state[None, :],
+            other=0.0,
+        ).to(x.dtype)
+        db += tl.dot(x, dadded) * scale[:, None]
+    tl.store(
+        db_ptr + source_rows[:, None] * (groups * STATE) + group * STATE + state[None, :],
+        db.to(db_ptr.dtype.element_ty),
+        mask=in_source[:, None] & in_state[None, :],
+    )
+
+
+@triton.jit(do_not_specialize=["length", "chunks"])
+def _time_step_bwd_kernel(
+    dt_raw_ptr,
+    dt_bias_ptr,
+    a_ptr,
+    dt_ptr,
+    ddt_x_ptr,
+    dstate_cumsum_ptr,
+    dout_cumsum_ptr,
+    dintra_ptr,
+    dlast_ptr,
+    ddt_raw_ptr,
+    da_ptr,
+    dbias_ptr,
+    length,
+    chunks,
+    heads,
+    stride_dt_row,
+    dt_min,
+    dt_max,
+    HAS_BIAS: tl.constexpr,
+    SOFTPLUS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    ROW_TILES: tl.constexpr,
+    STATE_BLOCKS: tl.constexpr,
+):
+    """Gathers ``d(A·dt)`` per step, each term summed where its decays depend on the step, then the raw time step's
+    gradient through the clamp and softplus, and this chunk's parts of ``dA`` and ``d dt_bias``."""
+    chunk, batch, head_block = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
+    local = tl.arange(0, CHUNK)
+    steps = chunk * CHUNK + local
+    heads_ = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
+    in_seq, in_head = steps < length, heads_ < heads
+    padded = chunks * CHUNK
+    offset = (batch * heads + heads_[None, :]) * padded + steps[:, None]
+    plane = tl.num_programs(1).to(tl.int64) * heads * padded
+    mask = in_head[None, :]
+    dcumsum = tl.zeros((CHUNK, BLOCK_H), dtype=tl.float32)
+    for row_tile in range(0, ROW_TILES):
+        dcumsum += tl.load(dintra_ptr + row_tile * plane + offset, mask=mask, other=0.0)
+    dout = tl.load(dout_cumsum_ptr + offset, mask=mask, other=0.0)
+    dstate = tl.load(dstate_cumsum_ptr + offset, mask=mask, other=0.0)
+    dcumsum += tl.cumsum(dout, axis=0, reverse=True) + tl.cumsum(dstate, axis=0) - dstate
+    last = (batch * heads + heads_) * chunks + chunk
+    dlast = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for state_block in range(0, STATE_BLOCKS):
+        dlast += tl.load(dlast_ptr + last * STATE_BLOCKS + state_block, mask=in_head, other=0.0)
+    dcumsum += dlast[None, :]
+    dt = tl.load(dt_ptr + offset, mask=mask, other=0.0)
+    a = tl.load(a_ptr + heads_, mask=in_head, other=0.0).to(tl.float32)
+    ddt = tl.load(ddt_x_ptr + offset, mask=mask, other=0.0) + a[None, :] * dcumsum
+    ddt = tl.where(in_seq[:, None], ddt, 0.0)
+    out = (batch * chunks + chunk) * heads + heads_
+    tl.store(da_ptr + out, tl.sum(dt * dcumsum, axis=0), mask=in_head)
+    rows = batch * length + steps
+    raw_mask = in_seq[:, None] & in_head[None, :]
+    raw = tl.load(dt_raw_ptr + rows[:, None] * stride_dt_row + heads_[None, :], mask=raw_mask, other=0.0)
+    raw = raw.to(tl.float32)
+    if HAS_BIAS:
+        raw += tl.load(dt_bias_ptr + heads_, mask=in_head, other=0.0).to(tl.float32)[None, :]
+    unclamped = raw
+    if SOFTPLUS:
+        unclamped = _softplus(raw)
+        ddt *= tl.sigmoid(raw)
+    ddt = tl.where((unclamped >= dt_min) & (unclamped <= dt_max), ddt, 0.0)
+    tl.store(
+        ddt_raw_ptr + rows[:, None] * heads + heads_[None, :], ddt.to(ddt_raw_ptr.dtype.element_ty), mask=raw_mask
+    )
+    tl.store(dbias_ptr + out, tl.sum(ddt, axis=0), mask=in_head)
+
+
+def _resolve_tiles(device: torch.device) -> _Tiles:
+    return _TILES.get(torch.cuda.get_device_capability(device)[0], _DEFAULT_TILES)
+
+
+def _token_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` itself when its batch and sequence axes merge into one row axis and its last axis is contiguous, as
+    every kernel indexes ``batch * length + step``; else a contiguous copy."""
+    batch, length = tensor.shape[:2]
+    if tensor.stride(-1) == 1 and (batch == 1 or tensor.stride(0) == length * tensor.stride(1)):
+        return tensor
+    return tensor.contiguous()
+
+
+def supports_triton_chunk_scan(hidden_states: torch.Tensor, B: torch.Tensor, chunk_size: int) -> bool:
+    """Whether :func:`mamba2_chunk_scan` takes this layer: CUDA bf16 or fp16 inputs, as its dots take those operands,
+    and a chunk, head and state its pinned tiles hold."""
+    head_dim, state = hidden_states.shape[-1], B.shape[-1]
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dtype in _DOT_DTYPES
+        and B.dtype == hidden_states.dtype
+        and chunk_size in (64, 128)
+        and _MIN_DOT <= head_dim <= _MAX_HEAD_DIM
+        and _MIN_DOT <= state <= _MAX_STATE
+    )
+
+
+class _Scan(NamedTuple):
+    """What the forward keeps for the backward: fp32 time steps and their chunk cumsums ``[batch, heads, padded]``,
+    ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]`` and the state entering each chunk ``[batch, chunks, heads,
+    head_dim, state]``."""
+
+    dt: torch.Tensor
+    cumsum: torch.Tensor
+    cb: torch.Tensor
+    states: torch.Tensor
+
+
+def _scan_fwd(x, dt_raw, A, B, C, D, dt_bias, initial_states, chunk, softplus, dt_limit):
+    batch, length, heads, head_dim = x.shape
+    groups, state = B.shape[2:]
+    chunks = triton.cdiv(length, chunk)
+    padded = chunks * chunk
+    tiles = _resolve_tiles(x.device)
+    rows = min(tiles.rows, chunk)
+    block_p, block_n = triton.next_power_of_2(head_dim), triton.next_power_of_2(state)
+    heads_per_group = heads // groups
+    fp32 = {"device": x.device, "dtype": torch.float32}
+    dt = torch.empty(batch, heads, padded, **fp32)
+    cumsum = torch.empty_like(dt)
+    block_h = min(64, triton.next_power_of_2(heads))
+    _time_step_fwd_kernel[(chunks, batch, triton.cdiv(heads, block_h))](
+        dt_raw, dt_bias, A, dt, cumsum, length, chunks, heads, dt_raw.stride(1), float(dt_limit[0]),
+        float(dt_limit[1]), HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, CHUNK=chunk, BLOCK_H=block_h,
+        num_warps=4,
+    )  # fmt: skip
+    cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
+    _cb_fwd_kernel[(groups, chunks, batch)](
+        C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
+        STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+    states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+    _chunk_state_fwd_kernel[(heads, chunks, batch)](
+        x, B, dt, cumsum, states, length, chunks, heads, x.stride(1), x.stride(2), B.stride(1), B.stride(2),
+        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
+        BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+    final = torch.empty(batch, heads, head_dim, state, **fp32)
+    size = head_dim * state
+    _state_passing_fwd_kernel[(triton.cdiv(size, tiles.passing_block), heads, batch)](
+        states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size, BLOCK=tiles.passing_block,
+        HAS_INITIAL=initial_states is not None, num_warps=tiles.passing_warps, num_stages=1,
+    )  # fmt: skip
+    y = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
+    _chunk_out_fwd_kernel[(heads, chunks * (chunk // rows), batch)](
+        x, C, cb, states, dt, cumsum, D, y, length, chunks, heads, groups, x.stride(1), x.stride(2), C.stride(1),
+        C.stride(2), HAS_D=D is not None, HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim,
+        STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+    return y, final, _Scan(dt, cumsum, cb, states)
+
+
+def _scan_bwd(dy, dfinal, x, dt_raw, A, B, C, D, dt_bias, initial_states, scan, chunk, softplus, dt_limit):
+    batch, length, heads, head_dim = x.shape
+    groups, state = B.shape[2:]
+    chunks = triton.cdiv(length, chunk)
+    padded = chunks * chunk
+    tiles = _resolve_tiles(x.device)
+    rows = min(tiles.rows, chunk)
+    row_tiles = chunk // rows
+    block_p, block_n = triton.next_power_of_2(head_dim), triton.next_power_of_2(state)
+    heads_per_group = heads // groups
+    size = head_dim * state
+    state_blocks = triton.cdiv(size, tiles.passing_block)
+    fp32 = {"device": x.device, "dtype": torch.float32}
+    dy = dy.contiguous()
+    dfinal = None if dfinal is None else dfinal.contiguous()
+
+    dstates = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+    _entering_state_bwd_kernel[(heads, chunks, batch)](
+        dy, C, scan.cumsum, dstates, length, chunks, heads, C.stride(1), C.stride(2),
+        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
+        BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+    dlast = torch.empty(batch, heads, chunks, state_blocks, **fp32)
+    dinitial = None if initial_states is None else torch.empty(batch, heads, head_dim, state, **fp32)
+    _state_passing_bwd_kernel[(state_blocks, heads, batch)](
+        dstates, scan.states, scan.cumsum, dfinal, dinitial, dlast, chunks, heads, CHUNK=chunk, SIZE=size,
+        BLOCK=tiles.passing_block, HAS_DFINAL=dfinal is not None, HAS_INITIAL=initial_states is not None,
+        num_warps=tiles.passing_warps, num_stages=1,
+    )  # fmt: skip
+
+    dx = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
+    ddt_x = torch.empty(batch, heads, padded, **fp32)
+    dstate_cumsum = torch.empty_like(ddt_x)
+    dd = torch.empty(batch, chunks, row_tiles, heads, **fp32) if D is not None else None
+    _dx_bwd_kernel[(heads, chunks * row_tiles, batch)](
+        x, B, dy, scan.cb, dstates, scan.dt, scan.cumsum, D, dx, ddt_x, dstate_cumsum, dd, length, chunks, heads,
+        groups, x.stride(1), x.stride(2), B.stride(1), B.stride(2), HAS_D=D is not None,
+        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
+        BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+
+    dcb = torch.empty_like(scan.cb)
+    dintra = torch.empty(row_tiles, batch, heads, padded, **fp32)
+    _dcb_bwd_kernel[(groups, chunks * row_tiles, batch)](
+        x, dy, scan.cb, scan.dt, scan.cumsum, dcb, dintra, length, chunks, heads, groups, x.stride(1), x.stride(2),
+        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p, ROWS=rows,
+        num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+    dC = torch.empty(batch, length, groups, state, device=x.device, dtype=C.dtype)
+    dout_cumsum = torch.empty_like(ddt_x)
+    _dc_bwd_kernel[(groups, chunks * row_tiles, batch)](
+        C, B, dy, dcb, scan.states, scan.cumsum, dC, dout_cumsum, length, chunks, heads, groups, C.stride(1),
+        C.stride(2), B.stride(1), B.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim,
+        STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+    dB = torch.empty(batch, length, groups, state, device=x.device, dtype=B.dtype)
+    _db_bwd_kernel[(groups, chunks * row_tiles, batch)](
+        x, C, dcb, dstates, scan.dt, scan.cumsum, dB, length, chunks, heads, groups, x.stride(1), x.stride(2),
+        C.stride(1), C.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
+        BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps, num_stages=1,
+    )  # fmt: skip
+
+    ddt_raw = torch.empty(batch, length, heads, device=x.device, dtype=dt_raw.dtype)
+    da = torch.empty(batch, chunks, heads, **fp32)
+    dbias = torch.empty_like(da)
+    block_h = min(64, triton.next_power_of_2(heads))
+    _time_step_bwd_kernel[(chunks, batch, triton.cdiv(heads, block_h))](
+        dt_raw, dt_bias, A, scan.dt, ddt_x, dstate_cumsum, dout_cumsum, dintra, dlast, ddt_raw, da, dbias, length,
+        chunks, heads, dt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]),
+        HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, CHUNK=chunk, BLOCK_H=block_h, ROW_TILES=row_tiles,
+        STATE_BLOCKS=state_blocks, num_warps=4,
+    )  # fmt: skip
+    dD = None if D is None else dd.sum((0, 1, 2)).to(D.dtype)
+    ddt_bias = None if dt_bias is None else dbias.sum((0, 1)).to(dt_bias.dtype)
+    dinitial = None if dinitial is None else dinitial.to(initial_states.dtype)
+    return dx, ddt_raw, da.sum((0, 1)).to(A.dtype), dB, dC, dD, ddt_bias, dinitial
+
+
+class _ChunkScan(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, dt, A, B, C, D, dt_bias, initial_states, chunk, softplus, dt_limit):
+        y, final, scan = _scan_fwd(x, dt, A, B, C, D, dt_bias, initial_states, chunk, softplus, dt_limit)
+        ctx.save_for_backward(x, dt, A, B, C, D, dt_bias, initial_states, *scan)
+        ctx.options = (chunk, softplus, dt_limit)
+        ctx.set_materialize_grads(False)
+        return y, final
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy, dfinal):
+        x, dt, A, B, C, D, dt_bias, initial_states, *scan = ctx.saved_tensors
+        if dy is None:
+            dy = torch.zeros_like(x)
+        grads = _scan_bwd(dy, dfinal, x, dt, A, B, C, D, dt_bias, initial_states, _Scan(*scan), *ctx.options)
+        return *grads, None, None, None
+
+
+def mamba2_chunk_scan(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    chunk_size: int,
+    D: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    initial_states: torch.Tensor | None = None,
+    dt_softplus: bool = False,
+    dt_limit: tuple[float, float] = (0.0, float("inf")),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mamba-2's chunked scan of ``hidden_states [batch, length, heads, head_dim]`` with time steps ``dt [batch,
+    length, heads]``, ``A [heads]``, ``B``/``C [batch, length, groups, state]``, a per-head skip ``D`` and an optional
+    entering state ``[batch, heads, head_dim, state]``, as transformers' ``mamba2_chunk_scan`` computes it. Returns the
+    output in ``hidden_states``' dtype and the fp32 state past the last step; raises where
+    :func:`supports_triton_chunk_scan` refuses the layer."""
+    batch, length, heads, head_dim = hidden_states.shape
+    groups = B.shape[2]
+    if not supports_triton_chunk_scan(hidden_states, B, chunk_size):
+        raise ValueError(
+            f"mamba2_chunk_scan takes CUDA bf16 or fp16 inputs with chunk 64 or 128, head_dim and state in "
+            f"[{_MIN_DOT}, {_MAX_HEAD_DIM}] and [{_MIN_DOT}, {_MAX_STATE}], not {hidden_states.dtype} on "
+            f"{hidden_states.device}, chunk {chunk_size}, head_dim {head_dim}, state {B.shape[-1]}: run the eager scan."
+        )
+    if heads % groups or dt.shape != (batch, length, heads) or C.shape != B.shape or B.shape[:2] != (batch, length):
+        raise ValueError(
+            f"mamba2_chunk_scan got hidden_states {tuple(hidden_states.shape)}, dt {tuple(dt.shape)}, B "
+            f"{tuple(B.shape)} and C {tuple(C.shape)}: dt must be [batch, length, heads], B and C [batch, length, "
+            f"groups, state] alike, and the groups must divide the heads."
+        )
+    if D is not None and D.shape != (heads,):
+        raise ValueError(f"mamba2_chunk_scan takes a per-head D of shape ({heads},), not {tuple(D.shape)}")
+    if initial_states is not None:
+        initial_states = initial_states.contiguous()
+    y, final = _ChunkScan.apply(
+        _token_rows(hidden_states),
+        _token_rows(dt),
+        A.contiguous(),
+        _token_rows(B),
+        _token_rows(C),
+        D,
+        dt_bias,
+        initial_states,
+        chunk_size,
+        dt_softplus,
+        tuple(dt_limit),
+    )
+    return y, final
+
+
+def warm_mamba2_scan_kernels(
+    device: torch.device, dtype: torch.dtype, heads: int, head_dim: int, groups: int, state: int, chunk_size: int
+) -> None:
+    """Compile every forward and backward kernel for one layer geometry, with and without an entering state, on a
+    ragged two-chunk row, so no step compiles one. Rank-local."""
+    for initial in (False, True):
+        length = chunk_size + chunk_size // 2 + 1
+        options = {"device": device, "requires_grad": True}
+        x = torch.randn(1, length, heads, head_dim, dtype=dtype, **options)
+        dt = torch.randn(1, length, heads, dtype=dtype, **options)
+        A = (-torch.rand(heads, device=device)).requires_grad_(True)
+        B = torch.randn(1, length, groups, state, dtype=dtype, **options)
+        C = torch.randn(1, length, groups, state, dtype=dtype, **options)
+        D = torch.randn(heads, dtype=dtype, **options)
+        dt_bias = torch.randn(heads, dtype=dtype, **options)
+        entering = torch.randn(1, heads, head_dim, state, **options) if initial else None
+        y, final = mamba2_chunk_scan(x, dt, A, B, C, chunk_size, D, dt_bias, entering, True)
+        leaves = [x, dt, A, B, C, D, dt_bias] + ([entering] if initial else [])
+        torch.autograd.grad((y.float().sum() + final.sum()) if initial else y.float().sum(), leaves)
