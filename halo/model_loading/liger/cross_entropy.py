@@ -6,9 +6,12 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 
+import liger_kernel.ops.fused_linear_cross_entropy as liger_flce_ops
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+from liger_kernel.ops.utils import is_hip
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -23,6 +26,9 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# The fused loss runs in one chunk while its logits plane stays this small (elements; 2 GiB in bf16). Each extra chunk
+# re-reads and re-writes the whole head gradient and adds a GEMM and kernel launches, which dominate a short row.
+FUSED_LOSS_ONE_CHUNK_LOGITS = 2**30
 
 
 @functools.lru_cache(maxsize=1)
@@ -92,6 +98,43 @@ def patch_loss_utils_cross_entropy() -> None:
     loss_utils.nn = _LOSS_UTILS_NN
 
 
+def _scale_flce_gradients(
+    grad_output: torch.Tensor,
+    grad_input: torch.Tensor,
+    grad_weight: torch.Tensor | None,
+    grad_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Liger's ``fused_linear_cross_entropy_backward``, scaling the gradients its forward computed by ``grad_output``
+    with its own kernel and launch settings, unconditionally. Liger first tests ``grad_output`` against a one it builds
+    from a host scalar, a pageable copy that waits for the stream to drain at the start of every backward; the scale
+    by one it would skip is exact."""
+    block = min(liger_flce_ops.MAX_FUSED_SIZE, triton.next_power_of_2(grad_input.shape[-1]))
+    num_warps = 16 if is_hip() else 32
+    for grad, stride, columns in (
+        (grad_input, grad_input.stride(-2), grad_input.shape[-1]),
+        (grad_weight, None if grad_weight is None else grad_weight.stride(-2), grad_input.shape[-1]),
+        (grad_bias, None if grad_bias is None else grad_bias.stride(-1), 1),
+    ):
+        if grad is not None:
+            liger_flce_ops.element_mul_kernel[(grad.shape[0],)](
+                grad, stride, grad_output, columns, BLOCK_SIZE=block, num_warps=num_warps
+            )
+    return grad_input, grad_weight, grad_bias
+
+
+def patch_liger_flce_backward() -> None:
+    """Replace Liger's fused linear cross-entropy backward with :func:`_scale_flce_gradients`. Idempotent."""
+    liger_flce_ops.fused_linear_cross_entropy_backward = _scale_flce_gradients
+
+
+def fused_loss_chunk_budget(rows: int, weight: torch.Tensor, *, token_scaling: bool = False) -> int:
+    """Liger's ``chunk_mem_const`` for ``rows`` hidden states against a ``[V, H]`` head: one chunk while the ``[rows,
+    V]`` logits fit :data:`FUSED_LOSS_ONE_CHUNK_LOGITS`, else Liger's default of 1, chunks of about ``rows x H``.
+    ``token_scaling`` keeps the default: Liger then copies each chunk's logits for a softmax, several planes alive."""
+    vocab, hidden = weight.shape
+    return -(-vocab // hidden) if rows * vocab <= FUSED_LOSS_ONE_CHUNK_LOGITS and not token_scaling else 1
+
+
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
     """Whether a forward scores through the fused loss (unset, a training forward with labels does), and the family's
     head transform; checked before the backbone runs."""
@@ -144,13 +187,19 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    weight = model.lm_head.weight
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
-        lm_head_weight=model.lm_head.weight,
+        lm_head_weight=weight,
         labels=labels,
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
+        hidden_size=weight.shape[-1],
+        chunk_mem_const=fused_loss_chunk_budget(
+            fused_hidden_states.numel() // weight.shape[-1],
+            weight,
+            token_scaling=bool(kwargs.get("use_token_scaling")),
+        ),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
@@ -163,6 +212,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
     objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
     backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    patch_liger_flce_backward()
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -264,6 +314,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=fused_loss_chunk_budget(fused_hidden.shape[0], weight),
     )
     return result.loss, result.predicted_tokens
 
@@ -289,6 +340,7 @@ def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], 
         raise FusedHeadLossUnavailable(
             f"{type(base).__name__}'s logit scale multiplies a biased head, so it cannot fold onto the hidden states"
         )
+    patch_liger_flce_backward()
     return functools.partial(fused_head_ce_sum, head, transform)
 
 
