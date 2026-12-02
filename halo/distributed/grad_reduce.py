@@ -18,6 +18,18 @@ BUCKET_MAX_BYTES = GRAD_BUCKET_MB * 1024 * 1024
 # upcast, scatter-back). Peak transient is this many flat buffers, 3x under ``fp32`` (bf16 flat + upcast).
 BUCKET_MAX_INFLIGHT = 2
 
+# The all-reduces started inside the running backward and finished as it ends, oldest first.
+_pending_grads: list[_PendingGrad] = []
+
+
+class _PendingGrad(NamedTuple):
+    """One gradient's in-flight all-reduce: ``buf`` holds what was taken out of ``grad``, its reduce in flight."""
+
+    grad: torch.Tensor
+    buf: torch.Tensor
+    work: dist.Work
+    divisor: float | None
+
 
 class _PendingChunk(NamedTuple):
     """One chunk's in-flight all-reduce: ``buf`` is ``flat`` or its fp32 upcast; ``scatter`` marks a
@@ -53,6 +65,40 @@ def reduce_grad(
     _scale_and_write_back(buf, t, divisor)
     if t is not grad:
         grad.copy_(t)
+
+
+def reduce_grad_after_backward(
+    grad: torch.Tensor,
+    *,
+    op: dist.ReduceOp = dist.ReduceOp.SUM,
+    divisor: float | None = None,
+    group: dist.ProcessGroup | None = None,
+    fp32: bool = False,
+) -> None:
+    """:func:`reduce_grad` without blocking, called from a backward hook: ``grad``'s current value moves into a copy
+    whose all-reduce starts now and is added back, divided by ``divisor``, when the running backward ends, so the
+    collective overlaps the rest of that backward. What later accumulates into ``grad`` reduces on its own, which the
+    sum makes the same. A reentrant checkpoint's backward is a backward of its own. In-flight copies stay within
+    ``HALO_GRAD_BUCKET_MB``, the oldest finishing first."""
+    buf = grad.to(dtype=torch.float32 if fp32 else grad.dtype, memory_format=torch.contiguous_format, copy=True)
+    grad.zero_()
+    while _pending_grads and sum(p.buf.nbytes for p in _pending_grads) + buf.nbytes > BUCKET_MAX_BYTES:
+        _finish_pending_grad(_pending_grads.pop(0))
+    work = dist.all_reduce(buf, op=op, group=group, async_op=True)
+    _pending_grads.append(_PendingGrad(grad, buf, work, divisor))
+    torch.autograd.Variable._execution_engine.queue_callback(_finish_pending_grads)
+
+
+def _finish_pending_grad(pending: _PendingGrad) -> None:
+    pending.work.wait()
+    if pending.divisor is not None:
+        pending.buf.div_(pending.divisor)
+    pending.grad.add_(pending.buf)
+
+
+def _finish_pending_grads() -> None:
+    while _pending_grads:
+        _finish_pending_grad(_pending_grads.pop(0))
 
 
 class SumAcrossGroup(torch.autograd.Function):

@@ -220,7 +220,7 @@ def test_router_hook_reduces_over_dp_scope_group():
         param = nn.Parameter(torch.randn(2, 2))
         param.grad = torch.randn(2, 2)
         with (
-            patch(f"{_GS_MOD}.reduce_grad", _fake_reduce_grad),
+            patch(f"{_GS_MOD}.reduce_grad_after_backward", _fake_reduce_grad),
             patch(f"{_GS_MOD}.should_sync_gradients", return_value=True),
         ):
             hook(param)
