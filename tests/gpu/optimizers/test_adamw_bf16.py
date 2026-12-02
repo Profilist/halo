@@ -455,6 +455,35 @@ def test_deferred_grad_scale_matches_prescaled_grads():
                 assert torch.equal(a, b), (scale, device, use_triton)
 
 
+def test_deferred_grad_divide_matches_divided_grads():
+    """A deferred power-of-two divide (the EP expert divide) steps as dividing in place first, bit for bit, through the
+    multi-tensor launch, alone and under a deferred clip scale, beside parameters that owe no divide."""
+    torch.manual_seed(0)
+    shapes = [(4099,), (33, 65), (8, 2688), (17,)]
+    base = [torch.randn(shape, device="cuda").to(torch.bfloat16) for shape in shapes]
+    grads = [[(torch.randn_like(t, dtype=torch.float32) * 30).to(torch.bfloat16) for t in base] for _ in range(3)]
+    for scale in (None, 0.3):
+        results = []
+        for deferred in (False, True):
+            params = [nn.Parameter(t.clone()) for t in base]
+            optimizer = AdamWBF16([(f"p{i}", p) for i, p in enumerate(params)], lr=1e-2, weight_decay=0.1)
+            experts = params[1:3]
+            for step_grads in grads:
+                for p, g in zip(params, step_grads, strict=True):
+                    p.grad = g.clone()
+                if deferred:
+                    optimizer.defer_grad_divide(experts, 8)
+                else:
+                    for p in experts:
+                        p.grad.div_(8)
+                if scale is not None:
+                    optimizer.defer_grad_scale(torch.tensor(scale, device="cuda"))
+                optimizer.step()
+            results.append([p.detach().clone() for p in params] + [optimizer.state[p]["exp_avg_sq"] for p in params])
+        for a, b in zip(*results, strict=True):
+            assert torch.equal(a, b), f"scale {scale}: the deferred divide stepped differently from div_ first"
+
+
 def test_deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad():
     """The scale applies to one step only. A scale reaching a later step would move the moments (Adam's first update is
     nearly scale-free, its state is not)."""
@@ -585,6 +614,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "deferred_grad_scale_matches_prescaled_grads", test_deferred_grad_scale_matches_prescaled_grads
     )
+    record_check(checks, "deferred_grad_divide_matches_divided_grads", test_deferred_grad_divide_matches_divided_grads)
     record_check(
         checks,
         "deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad",

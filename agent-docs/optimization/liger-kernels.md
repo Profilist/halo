@@ -299,6 +299,18 @@ other pairs are A/B runs of its [short-context setups](throughput-benchmarks.md#
 With it `outputs.logits` is `None`, which disables entropy logging, and it serves SFT only, since other trainers
 need logits for log-probs.
 
+Liger chunks the rows so the logits alive at once are about as large as the hidden states, and every chunk re-reads and
+re-writes the whole `lm_head` gradient. Halo's fused loss (`build_lce_forward` and `fused_head_ce_sum`,
+`halo/model_loading/liger/cross_entropy.py`) runs one chunk instead while its `[rows, vocab]` logits fit
+`FUSED_LOSS_ONE_CHUNK_LOGITS` (2^30 elements, 2 GiB in bf16: 8,192 rows at Nemotron's 131,072 vocabulary), through
+Liger's `chunk_mem_const`, and keeps Liger's chunks above it. The `lm_head` gradient then sums in one GEMM instead of a
+bf16 accumulation over 32 chunks, so it differs from the chunked one in its low bits (closer to fp64). A loss with
+`use_token_scaling` (SFT's `dft`) keeps Liger's chunks, since Liger then copies each chunk's logits. Liger's backward
+compares `grad_output` with a one it builds from a host scalar to skip scaling the gradients, a pageable copy that
+waits for the stream to drain at the start of every backward (10 ms at 1024 tokens on 8× B200). Halo replaces that
+backward (`patch_liger_flce_backward`) with one that scales unconditionally with Liger's own kernel; the scale by one
+it would skip is exact.
+
 In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labels is not None`, so a plain
 `model.eval()` forward with labels materializes full fp32 logits: at 75k eval tokens × 155k vocabulary
 (GLM-4.7-Flash) an allocation of about 43 GiB the training step never hits.

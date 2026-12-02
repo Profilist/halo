@@ -279,6 +279,12 @@ class ParallelismConfig:
         return self.fsdp_shard_ep1_experts and self.ep_group_size == 1
 
     @property
+    def forward_token_budget(self) -> int:
+        """Tokens one forward carries per device as the run declares them (rows per forward times the row-length
+        cap); 0 when either is undeclared."""
+        return self.ep_rows_per_device * self.ep_declared_max_length
+
+    @property
     def fsdp_reduces_in_fp32(self) -> bool:
         """Whether FSDP2 reduces gradients in fp32: on request, or for fp32 non-expert masters."""
         return self.fp32_grad_reduce or self.fp32_non_ep_params

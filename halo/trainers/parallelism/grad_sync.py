@@ -58,6 +58,17 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
+def _find_grad_divide_optimizer(trainer, params: list[nn.Parameter]):
+    """``trainer``'s optimizer when it exposes ``defer_grad_divide`` (AdamWBF16) and steps every one of ``params``,
+    else ``None``."""
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+    if optimizer is None or not hasattr(optimizer, "defer_grad_divide"):
+        return None
+    stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    return optimizer if all(id(p) in stepped for p in params) else None
+
+
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
@@ -156,13 +167,13 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
-    def _run_deferred_grad_sweep(self) -> None:
+    def _run_deferred_grad_sweep(self) -> int:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
-        divide cannot absorb."""
+        divide cannot absorb. Returns the expert divisor it handed the optimizer instead of dividing, else 1."""
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
-            return
+            return 1
         # The expert leg (SUM/world_size) is not idempotent: a second pass halves every expert grad.
         if not claim_optimizer_step(self, "_deferred_sweep_last_step"):
             raise RuntimeError(
@@ -179,10 +190,15 @@ class GradientSyncMixin:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
-            return
+            # grads train with; a power-of-two divide folds into the optimizer's scale bit for bit instead.
+            stepped = [param for param in expert_params if param.grad is not None]
+            optimizer = _find_grad_divide_optimizer(self, stepped)
+            if optimizer is not None and expert_divisor & (expert_divisor - 1) == 0:
+                optimizer.defer_grad_divide(stepped, expert_divisor)
+                return expert_divisor
+            for param in stepped:
+                param.grad.div_(expert_divisor)
+            return 1
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
@@ -208,6 +224,7 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+        return 1
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated

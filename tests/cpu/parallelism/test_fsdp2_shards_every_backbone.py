@@ -72,7 +72,7 @@ class _CausalLmLike(nn.Module):
         self.model.layers = nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8)])
 
 
-def _shard_calls(model):
+def _shard_calls(model, *, forward_tokens: int = 0, ignored_params: IdentityParamSet | None = None):
     calls = []
     with (
         patch.object(fsdp, "fully_shard", side_effect=lambda mod, **kw: calls.append(mod)),
@@ -83,7 +83,8 @@ def _shard_calls(model):
             dp_mesh=None,
             mp_policy=MixedPrecisionPolicy(),
             reshard_after_forward=False,
-            ignored_params=IdentityParamSet(),
+            ignored_params=ignored_params or IdentityParamSet(),
+            forward_tokens=forward_tokens,
         )
     return count, calls
 
@@ -118,6 +119,47 @@ def test_layer_list_backbones_shard_in_layer_units_not_monolithically():
         wrapped = [module for call in calls for module in (call if isinstance(call, list) else [call])]
         for layer in layers:
             assert any(module is layer for module in wrapped), f"{attr}: decoder layer never sharded in a unit"
+
+
+class _ShortForwardDecoder(nn.Module):
+    """Twenty-four 1 MiB fp32 layers, each beside a 4 MiB block the wrap leaves out (an EP expert bank's role)."""
+
+    def __init__(self):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList(nn.Linear(512, 512, bias=False) for _ in range(24))
+        for layer in self.model.layers:
+            layer.experts = nn.Linear(1024, 1024, bias=False)
+
+
+@pytest.mark.parametrize(
+    "forward_tokens,unit_bytes,expected",
+    [
+        (fsdp.SHORT_FORWARD_TOKENS, 4 * 2**20, [4] * 6),  # the byte cap binds
+        (1, 4 * 2**20, [4] * 6),
+        (1, 2**40, [6] * 4),  # the minimum unit count binds
+        (fsdp.SHORT_FORWARD_TOKENS + 1, 4 * 2**20, [2] * 12),
+        (0, 4 * 2**20, [2] * 12),  # undeclared
+    ],
+)
+def test_short_forwards_shard_in_wider_units(monkeypatch, forward_tokens, unit_bytes, expected):
+    monkeypatch.setattr(fsdp, "SHORT_FORWARD_UNIT_BYTES", unit_bytes)
+    model = _ShortForwardDecoder()
+    experts = IdentityParamSet(layer.experts.weight for layer in model.model.layers)
+    count, calls = _shard_calls(model, forward_tokens=forward_tokens, ignored_params=experts)
+    units = [len(call) if isinstance(call, list) else 1 for call in calls[:-2]]
+    assert units == expected, f"forward of {forward_tokens} tokens: units {units}, expected {expected}"
+    assert count == len(expected) + 2
+
+
+def test_unit_sizing_rule():
+    mib = 2**20
+    assert fsdp.layers_per_shard_group(True, 1, mib, 52) == 1
+    assert fsdp.layers_per_shard_group(False) == fsdp.LAYERS_PER_UNIT
+    # Nemotron 3.5 Lightning under EP: 52 layers, the largest (Mamba) 77 MB of bf16 parameters.
+    assert fsdp.layers_per_shard_group(False, fsdp.SHORT_FORWARD_TOKENS, 77 * 10**6, 52) == 13
+    # A layer over the budget keeps the ZeRO-2 default rather than a unit of one.
+    assert fsdp.layers_per_shard_group(False, 1, 2 * fsdp.SHORT_FORWARD_UNIT_BYTES, 52) == fsdp.LAYERS_PER_UNIT
 
 
 def test_a_model_with_no_layers_shards_its_root():

@@ -297,6 +297,9 @@ Hybrid sync, with one EP group:
   trainer's post-backward sweep (`_run_deferred_grad_sweep`, from the clip or, with clipping off,
   the optimizer's step pre-hook), never on a hook: a reentrant recompute re-enters the backward once
   per segment, and a divide repeated per firing would leave the earlier segments divided K times.
+  With one EP group, a power-of-two divisor and AdamWBF16, the divide moves into the optimizer step
+  (`defer_grad_divide`) and the clip scales the expert bucket's squared norm by the divisor squared, both
+  bit for bit what dividing first gives for gradients in the normal range.
   The sweep divides every accumulated expert gradient, so a bank that idles in the sync microbatch
   after accumulating earlier still gets it; a bank with no accumulated gradient keeps `grad=None` and the
   optimizer skips it (`EPConfig.runs_post_backward_sweep`, off only without peers or under
