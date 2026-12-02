@@ -326,7 +326,9 @@ all-reduce (`cap.item()`, once per forward; per layer under `HALO_EP_CAPACITY_DE
 ### Hidden padding (`hidden % 256`)
 
 V2's TMA-vectorized combine kernel requires `hidden % 256 == 0`. The elastic backend zero-pads the
-feature dimension to the next multiple of 256 on the wire, from 2880 to 3072 on GPT-OSS. It slices the result back as
+feature dimension to the next multiple of 256 on the wire, from 2880 to 3072 on GPT-OSS, in one Triton pass
+(`halo/kernels/row_pad.py`, compiled when the buffer is built), where a copy into a slice of the padded buffer is a
+strided copy at a fraction of the bandwidth. It slices the result back as
 a row-strided view before it re-enters autograd, symmetrically in forward and backward, so gradients are exact and
 the MoE layer sees the real hidden. The view keeps its padded buffer alive, so the GC
 replay cache pins received tensors at the padded width, `padded/hidden − 1` more: about 6.7% on GPT-OSS, about
