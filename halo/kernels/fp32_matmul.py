@@ -126,9 +126,9 @@ class _ReplayedLinearFp32Columns(torch.autograd.Function):
         if _takes_tensor_cores(x, weight):
             grad_x, grad_weight = _linear_fp32_grads(full, x, weight, needs_x, needs_weight)
         else:
-            # In the operand order of the fp32 ``F.linear``'s own backward, which takes the weight's as ``(x.T @ g).T``.
+            # In the operand order of the fp32 ``F.linear``'s own backward, whose weight is column-major as transposed.
             grad_x = full.mm(weight.float()).to(x.dtype) if needs_x else None
-            grad_weight = x.float().t().mm(full).t().to(weight.dtype) if needs_weight else None
+            grad_weight = full.t().mm(x.float()).to(weight.dtype) if needs_weight else None
         return grad_x, grad_weight, None, None
 
 

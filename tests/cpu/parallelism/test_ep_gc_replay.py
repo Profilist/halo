@@ -154,9 +154,11 @@ def test_the_recompute_replays_the_forwards_receive_counts(name, mode, monkeypat
     seen = defaultdict(list)
     compute = EPMoELayerBase._compute_experts
 
-    def spy(self, tokens, experts, weights, output_dtype, *, recv_counts):
+    def spy(self, tokens, experts, weights, output_dtype, *, recv_counts, output_unused=False):
         seen[id(self)].append(recv_counts)
-        return compute(self, tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        return compute(
+            self, tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+        )
 
     monkeypatch.setattr(EPMoELayerBase, "_compute_experts", spy)
     _loss(model, _microbatch(model, seed=1)).backward()

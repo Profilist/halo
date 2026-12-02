@@ -433,6 +433,21 @@ follow every later re-enable: `enable_scoped_gradient_checkpointing` wraps the m
 `disable_gradient_checkpointing`, whose exit restores a bare checkpoint from the args once per step.
 A layer that entered backward without a scope raises.
 
+### The recompute replays the router and leaves the layer's sum unwritten
+
+A family whose router logits are `linear_fp32` of the tokens and the gate weight (`_LINEAR_FP32_ROUTER`, Nemotron-H)
+keeps the first pass's top-k indices and selected logits, `[T, top_k]`, on the scope. Its gate weights read only the
+selected logits, through elementwise scores, so the reentrant recompute gates on them through
+`replayed_linear_fp32_columns`, whose backward scatters their gradient into the full logits' and runs `linear_fp32`'s
+own backward: no router GEMM, score, bias add or top-k over `[T, num_experts]`, the gradients bit-identical on the
+tensor cores. The expert-load counters still record the original pass only, as above. A family whose block adds the
+MoE output to its residual as the block's output (`_OUTPUT_IS_RESIDUAL_TERM`) returns the routed + shared sum as an
+unwritten tensor carrying the sum's backward (`output_sum`), and `install_output_projection` makes a linear an upstream
+forward calls graph-only in the same recompute: Nemotron-H installs it on the attention `o_proj`, the MLP's
+`down_proj` (its shared expert's) and the latent `fc2_latent_proj`. Under a LoRA adapter the base product is skipped
+and the adapter's own runs. `test_ep_router_replay.py`, `test_output_projection_recompute.py` and the whole tiny
+Nemotron-H under the scoped checkpoint in `test_nemotron_h_patches.py` hold every gradient to the computing path.
+
 ## Kernels
 
 Expert compute uses [Grouped GEMM](../optimization/grouped-gemm.md)
