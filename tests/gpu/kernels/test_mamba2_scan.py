@@ -10,13 +10,13 @@ from math import inf
 from unittest.mock import patch
 
 import torch
-import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.mamba2_reference import mamba2_scan_reference
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
@@ -59,34 +59,6 @@ def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torc
     }
 
 
-def _reference(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk, softplus=True, dt_limit=(0.0, inf)):
-    """fp64: the quadratic form within each chunk and the state recurrence across chunks, B and C per head."""
-    x, dt, A, B, C = (t.double() for t in (hidden_states, dt, A, B, C))
-    batch, length, heads, head_dim = x.shape
-    per_group = heads // B.shape[2]
-    B, C = B.repeat_interleave(per_group, 2), C.repeat_interleave(per_group, 2)
-    dt = dt if dt_bias is None else dt + dt_bias.double()
-    dt = (F.softplus(dt) if softplus else dt).clamp(*dt_limit)
-    state = x.new_zeros(batch, heads, head_dim, B.shape[-1]) if initial_states is None else initial_states.double()
-    outputs = []
-    for start in range(0, length, chunk):
-        rows = slice(start, start + chunk)
-        cumsum = (dt[:, rows] * A).cumsum(1)
-        size = cumsum.shape[1]
-        causal = torch.ones(size, size, dtype=torch.bool, device=x.device).tril()
-        gaps = (cumsum[:, :, None] - cumsum[:, None]).masked_fill(~causal[None, :, :, None], float("-inf"))
-        scores = torch.einsum("bthn,bshn->btsh", C[:, rows], B[:, rows]) * gaps.exp()
-        xdt = x[:, rows] * dt[:, rows, :, None]
-        y = torch.einsum("btsh,bshp->bthp", scores, xdt)
-        y = y + torch.einsum("bthn,bhpn->bthp", C[:, rows], state) * cumsum.exp()[..., None]
-        outputs.append(y if D is None else y + D.double()[:, None] * x[:, rows])
-        tail = (cumsum[:, -1:] - cumsum).exp()
-        state = state * cumsum[:, -1].exp()[..., None, None] + torch.einsum(
-            "bshn,bshp->bhpn", B[:, rows] * tail[..., None], xdt
-        )
-    return torch.cat(outputs, 1), state
-
-
 def _run(function, inputs, weights, final_weights, chunk, **options):
     leaves = {name: value.detach().clone().requires_grad_(True) for name, value in inputs.items() if value is not None}
     arguments = {name: leaves.get(name) for name in inputs}
@@ -114,7 +86,7 @@ def test_the_kernel_matches_fp64(
             *inputs["initial_states"].shape, generator=generator, device=device, dtype=torch.float64
         )
     output, final, grads = _run(_kernel, inputs, weights, final_weights, chunk, **options)
-    ref_output, ref_final, ref_grads = _run(_reference, inputs, weights, final_weights, chunk, **options)
+    ref_output, ref_final, ref_grads = _run(mamba2_scan_reference, inputs, weights, final_weights, chunk, **options)
     assert output.dtype == inputs["hidden_states"].dtype and final.dtype == torch.float32
     errors = {"output": fro_rel_err(output, ref_output), "final": fro_rel_err(final, ref_final)}
     errors.update({f"d{name}": fro_rel_err(grads[name], ref_grads[name]) for name in ref_grads})

@@ -1,7 +1,7 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan on Halo's Triton kernel (or per
-group in fp32) and per document, and the two values no serving engine reads the way upstream's trainer does.
-Idempotent; a moved upstream signature fails loud. The composite's head accessors, which change no forward, are set at
-import."""
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba mixer between its projections on Halo's
+Triton kernels, else its scan on them (or per group in fp32) and per document, and the two values no serving engine
+reads the way upstream's trainer does. Idempotent; a moved upstream signature fails loud. The composite's head
+accessors, which change no forward, are set at import."""
 
 import functools
 import logging
@@ -18,9 +18,15 @@ from torch import nn
 
 from halo.env import env_flag
 from halo.kernels.gated_rms_norm import gated_rms_norm
+from halo.kernels.mamba2_mixer import (
+    Mamba2Geometry,
+    mamba2_conv_scan,
+    supports_mamba2_conv_scan,
+    warm_mamba2_conv_scan,
+)
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, output_projection, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -133,27 +139,34 @@ def uses_mamba2_kernels() -> bool:
     return env_flag("HALO_MAMBA2_KERNELS", True)
 
 
-def _triton_scan(*arguments):
-    """Inside a gradient-driven checkpoint the first pass keeps its output and the recompute returns it instead of
-    running the output kernel again. The kept outputs are in the input's dtype, 2 bytes a value at bf16, which keeps
-    every layer's held at once under the transient the kernel saves against the fp32 body in each recompute."""
+def _replay_slot(owner: object) -> tuple[dict | None, torch.Tensor | None]:
+    """Inside a gradient-driven checkpoint the first pass keeps the scan's output and the recompute replays it instead
+    of running the output kernel again: returns the slot a first pass fills, or the output a recompute replays. The
+    kept outputs are in the input's dtype, 2 bytes a value at bf16, which keeps every layer's held at once under the
+    transient the kernel saves against the fp32 body in each recompute."""
     scope = active_recompute_scope()
     if scope is None or not scope.grad_enabled:
-        return mamba2_chunk_scan(*arguments)
-    cache = scope.slot(_triton_scan, "output")
+        return None, None
+    cache = scope.slot(owner, "output")
     if not scope.is_recompute:
-        output, final_state = mamba2_chunk_scan(*arguments)
-        # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
-        # the checkpoint's backward again from inside itself.
-        cache["output"] = output.detach()
-        return output, final_state
+        return cache, None
     output = cache.pop("output", None)
     if output is None:
         raise RuntimeError(
             "Nemotron-H's Mamba scan: the checkpoint recompute found no first-pass output to replay, so the first "
             "pass took another path (the fp32 body, or HALO_MAMBA2_KERNELS changed between the passes)."
         )
-    return mamba2_chunk_scan(*arguments, output=output)
+    return None, output
+
+
+def _triton_scan(*arguments):
+    cache, output = _replay_slot(_triton_scan)
+    scanned, final_state = mamba2_chunk_scan(*arguments, output=output)
+    if cache is not None:
+        # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
+        # the checkpoint's backward again from inside itself.
+        cache["output"] = scanned.detach()
+    return scanned, final_state
 
 
 def _chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -235,15 +248,73 @@ def _document_chunk_scan(
     return (output, final_state) if return_final_states else output
 
 
+def _geometry(mixer: nn.Module) -> Mamba2Geometry:
+    return Mamba2Geometry(
+        mixer.num_heads, mixer.head_dim, mixer.n_groups, mixer.ssm_state_size, mixer.chunk_size, mixer.time_step_limit
+    )
+
+
+def _hook_free(module: nn.Module) -> bool:
+    """No hook waits on a call the fused path skips by reading the module's weights directly: FSDP2's unshard of a
+    nested group, accelerate's placement."""
+    return not (module._forward_pre_hooks or module._forward_hooks or getattr(module, "_hf_hook", None))
+
+
+def _takes_fused_path(mixer: nn.Module, hidden_states: torch.Tensor, cache, attention_mask, kwargs: dict) -> bool:
+    """A forward with no cache, no padding mask and one document per row, computing in a dtype the kernels take outside
+    autocast, its parameters in that dtype; any other runs upstream's forward, whose scan and norm still take the
+    kernels."""
+    return (
+        cache is None
+        and kwargs.get("cache_params") is None
+        and attention_mask is None
+        and kwargs.get("seq_idx") is None
+        and mixer.activation in ("silu", "swish")
+        and _hook_free(mixer.conv1d)
+        # The parameters the kernels read take the variant the load-time warm-up compiles in the compute dtype.
+        and all(parameter.dtype == hidden_states.dtype for parameter in (mixer.conv1d.weight, mixer.D, mixer.dt_bias))
+        and uses_mamba2_kernels()
+        and not torch.is_autocast_enabled(hidden_states.device.type)
+        and supports_mamba2_conv_scan(
+            hidden_states.device, hidden_states.dtype, _geometry(mixer), mixer.conv_kernel_size
+        )
+    )
+
+
+def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """The mixer with its conv and scan as one function, whose backward writes the projection's gradient in place; the
+    projections and the norm run as modules, so their adapters and hooks apply. The recompute replays the scan's output
+    and skips the output projection's product."""
+    batch, length, _ = hidden_states.shape
+    projected = mixer.in_proj(hidden_states)
+    cache, output = _replay_slot(_fused_forward)
+    scanned, gate = mamba2_conv_scan(
+        projected,
+        mixer.conv1d.weight,
+        mixer.conv1d.bias,
+        -torch.exp(mixer.A_log.float()),
+        mixer.D,
+        mixer.dt_bias,
+        _geometry(mixer),
+        output,
+    )
+    if cache is not None:
+        # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
+        # the checkpoint's backward again from inside itself.
+        cache["output"] = scanned.detach()
+    normed = mixer.norm(scanned.reshape(batch, length, -1), gate)
+    return output_projection(mixer.out_proj, normed.to(hidden_states.dtype))
+
+
 def _mamba_layouts(model: nn.Module) -> set[tuple]:
-    """``(device, parameter dtype, norm weight dtype, heads, head_dim, groups, state, chunk, norm group, norm eps)`` of
-    each CUDA Mamba mixer of ``model``."""
+    """``(device, parameter dtype, norm weight dtype, geometry, conv width, conv bias, norm group, norm eps)`` of each
+    CUDA Mamba mixer of ``model``."""
     layouts = set()
     for module in model.modules():
         if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and module.D.device.type == "cuda":
-            shape = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size, module.chunk_size)
+            conv = (module.conv_kernel_size, module.conv1d.bias is not None)
             norm = (module.norm.group_size, module.norm.variance_epsilon)
-            layouts.add((module.D.device, module.D.dtype, module.norm.weight.dtype, *shape, *norm))
+            layouts.add((module.D.device, module.D.dtype, module.norm.weight.dtype, _geometry(module), *conv, *norm))
     return layouts
 
 
@@ -256,22 +327,26 @@ def _compute_dtypes(parameter_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
 
 
 def warm_mamba2_kernels(model: nn.Module) -> None:
-    """Compile the scan and gated-norm kernels each CUDA Mamba mixer of ``model`` can run, forward and backward, in
-    every dtype it can compute in and with its norm weight stored or cast, so no step compiles one. Rank-local, no
-    collective; a no-op with the knob off."""
+    """Compile the kernels each CUDA Mamba mixer of ``model`` can run (the fused conv and scan, the scan alone, the gated
+    norm), forward and backward, in every dtype it can compute in and with its norm weight stored or cast, so no step
+    compiles one. Rank-local, no collective; a no-op with the knob off."""
     if not uses_mamba2_kernels():
         return
-    for device, parameter_dtype, weight_dtype, heads, head_dim, groups, state, chunk, group, eps in sorted(
+    for device, parameter_dtype, weight_dtype, geometry, conv_width, conv_bias, group, eps in sorted(
         _mamba_layouts(model), key=str
     ):
+        heads, head_dim, groups, state, chunk = geometry[:5]
         for dtype in _compute_dtypes(parameter_dtype):
+            if supports_mamba2_conv_scan(device, dtype, geometry, conv_width):
+                warm_mamba2_conv_scan(device, dtype, geometry, conv_width, conv_bias)
             probe = torch.empty(1, 1, heads, head_dim, device=device, dtype=dtype)
             scanned = supports_triton_chunk_scan(probe, probe.new_empty(1, 1, groups, state), chunk)
             if scanned:
                 warm_mamba2_scan_kernels(device, dtype, heads, head_dim, groups, state, chunk)
-            # The fp32 body hands the norm fp32; the gate is the projection's, in the compute dtype.
+            # The fp32 body hands the norm fp32; the gate is a slice of the projection, in the compute dtype.
             x = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype if scanned else torch.float32)
-            gate = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype, requires_grad=True)
+            projection = geometry.inner + geometry.conv_channels + heads
+            gate = torch.zeros(1, 2, projection, device=device, dtype=dtype, requires_grad=True)[..., : geometry.inner]
             for norm_dtype in {weight_dtype, dtype}:
                 weight = torch.ones(heads * head_dim, device=device, dtype=norm_dtype, requires_grad=True)
                 leaves = (x.requires_grad_(True), gate, weight)
@@ -295,13 +370,15 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if _takes_fused_path(self, hidden_states, cache, attention_mask, kwargs):
+            return _fused_forward(self, hidden_states)
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)

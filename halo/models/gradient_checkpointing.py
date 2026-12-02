@@ -1,7 +1,8 @@
 """Recompute scopes shared by an activation checkpoint's two passes, and the gradient-checkpointing enable that
-installs them. A scope makes the pass count an exact recompute signal and lets a layer replay first-pass results. Also
-the input a reentrant checkpoint needs for its layer's trainable parameters to take a gradient, and the forward
-replacement that keeps a transformers layer checkpointing."""
+installs them. A scope makes the pass count an exact recompute signal and lets a layer replay first-pass results or
+skip a product whose value the recompute's backward never reads. Also the input a reentrant checkpoint needs for its
+layer's trainable parameters to take a gradient, and the forward replacement that keeps a transformers layer
+checkpointing."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+from torch.autograd.function import once_differentiable
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
@@ -34,12 +36,13 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "_first_pass_grad", "grad_enabled")
 
     def __init__(self):
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
+        self._first_pass_grad = False
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
@@ -47,6 +50,12 @@ class RecomputeScope:
     @property
     def is_recompute(self) -> bool:
         return self._pass > 1
+
+    @property
+    def rebuilds_graph(self) -> bool:
+        """The recompute of a reentrant checkpoint, whose first pass ran without grad: the backward runs the graph this
+        pass builds, from outputs whose values it never reads."""
+        return self.is_recompute and not self._first_pass_grad
 
     def slot(self, owner: object, name: str) -> dict:
         key = (id(owner), name)
@@ -64,6 +73,8 @@ class RecomputeScope:
         return slots[index]
 
     def __enter__(self) -> RecomputeScope:
+        if self._pass == 0:
+            self._first_pass_grad = torch.is_grad_enabled()
         self._pass += 1
         self._cursors.clear()
         _stack().append(self)
@@ -101,6 +112,45 @@ def counts_toward_expert_load() -> bool:
     if scope is not None:
         return scope.grad_enabled and not scope.is_recompute
     return torch.is_grad_enabled()
+
+
+class _GraphOnlyLinear(torch.autograd.Function):
+    """A bias-free linear's backward, as autograd's matmul backward computes it, under an unwritten tensor standing in
+    for its output."""
+
+    @staticmethod
+    def forward(ctx, hidden_states, weight):
+        ctx.save_for_backward(hidden_states, weight)
+        # Uninitialized, as nothing reads it, and dense, so the residual add consuming it takes its vectorized kernel.
+        return hidden_states.new_empty(*hidden_states.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        hidden_states, weight = ctx.saved_tensors
+        grad = grad.reshape(-1, grad.shape[-1])
+        grad_input = grad.mm(weight).view(hidden_states.shape) if ctx.needs_input_grad[0] else None
+        grad_weight = (
+            grad.t().mm(hidden_states.reshape(-1, hidden_states.shape[-1])) if ctx.needs_input_grad[1] else None
+        )
+        return grad_input, grad_weight
+
+
+def output_projection(linear: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``linear(hidden_states)`` for a checkpointed layer's last projection, whose output reaches the checkpoint's output
+    through value-free ops only (a residual add). In the recompute of a reentrant checkpoint the backward reads that
+    output's graph and never its value, so a bias-free, hook-free ``nn.Linear`` there returns an unwritten tensor
+    carrying its backward, and the product is not computed."""
+    scope = active_recompute_scope()
+    if (
+        scope is not None
+        and scope.rebuilds_graph
+        and type(linear).forward is nn.Linear.forward
+        and linear.bias is None
+        and not (linear._forward_hooks or linear._forward_pre_hooks)
+    ):
+        return _GraphOnlyLinear.apply(hidden_states, linear.weight)
+    return linear(hidden_states)
 
 
 def scoped_checkpoint_func(inner: Callable) -> Callable:

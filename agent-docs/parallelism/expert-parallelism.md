@@ -378,7 +378,10 @@ checkpoint invocation creates and both its passes enter, so concurrent frames st
 `no_grad` reference or teacher pass cannot reach a scope it did not create. The recompute releases the cache as it exits: the reentrant checkpoint
 keeps every scope until the loss is dropped, so a layer's receive buffers would otherwise stay alive through
 every later layer's backward. The recompute signal is the scope's pass counter, not grad
-mode, so replay works in both checkpoint modes.
+mode, so replay works in both checkpoint modes. A reentrant recompute (`rebuilds_graph`, the first pass ran without
+grad) builds the graph backward runs and none of its outputs' values is read, so `output_projection` gives a layer's
+last projection, reaching the checkpoint's output through a residual add alone, an unwritten tensor carrying its
+backward in place of its product ([Nemotron-H → Mamba layers](../models/nemotron-h.md#mamba-layers)).
 
 EP still requires `use_reentrant=True`, and the trainer forces it outside pipeline parallelism, whose
 stages run non-reentrant ([PP + EP](pipeline-parallelism.md#pp--ep-moe)). Non-reentrant triggers its

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute
-stays under its per-token memory bar."""
+"""Nemotron-H's Mamba block at the release's shape on the CUDA kernels, whose packed path and recompute only run here:
+documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute stays
+under its per-token memory bar."""
 
 import functools
 import statistics
@@ -82,12 +82,16 @@ def _graph_names(output: torch.Tensor) -> set[str]:
     return names
 
 
-def test_the_conv_kernel_runs(device: torch.device) -> None:
-    """The stack's proof of what it measured: the graph holds the kernel's backward, not a cuDNN convolution."""
+def test_the_kernels_run(device: torch.device) -> None:
+    """The stack's proof of what it measured: a whole row's graph holds the fused mixer's backward and a packed row's
+    the conv kernel's, neither a cuDNN convolution."""
     block = _block(device)
-    names = _graph_names(block(_hidden(2048, device)))
-    assert any("CausalConv1d" in name for name in names), sorted(names)
-    assert not any(name.startswith("Convolution") for name in names), sorted(names)
+    lengths = (1024, 1024)
+    whole = _graph_names(block(_hidden(sum(lengths), device)))
+    packed = _graph_names(block(_hidden(sum(lengths), device), seq_idx=_seq_idx(lengths, device)))
+    assert any("ConvScan" in name for name in whole), sorted(whole)
+    assert any("CausalConv1d" in name for name in packed), sorted(packed)
+    assert not any(name.startswith("Convolution") for name in whole | packed), sorted(whole | packed)
 
 
 def test_a_document_equals_itself_alone(device: torch.device, lengths: tuple[int, ...]) -> None:
@@ -137,9 +141,11 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         return scan(hidden_states, dt, A, B, C, **kwargs)
 
     nemotron_modeling.mamba2_chunk_scan = capture
+    hidden = _hidden(_ROW_TOKENS, device)
     try:
+        # A padding mask of ones takes upstream's forward, as the fused path calls no module-level scan.
         with torch.no_grad():
-            block(_hidden(_ROW_TOKENS, device))
+            block(hidden, attention_mask=torch.ones(hidden.shape[:2], device=device, dtype=torch.bool))
     finally:
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
@@ -225,7 +231,7 @@ def run(ctx):
     apply_nemotron_h_patches()
     device = ctx.device
     checks: dict[str, bool] = {}
-    record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
+    record_check(checks, "the_kernels_run", lambda: test_the_kernels_run(device))
     for name, lengths in _DOCUMENTS.items():
         record_check(
             checks,
