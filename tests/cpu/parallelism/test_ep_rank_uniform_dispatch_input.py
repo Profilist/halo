@@ -60,6 +60,9 @@ class _RecordingTransport:
     def combine(self, x, topk_weights, _handle, *, owner):
         return _Combine.apply(x, topk_weights, self, self.rows)
 
+    def is_combine_input_unused(self) -> bool:
+        return False
+
 
 class _Layer(StubEPLayerBase):
     def __init__(self, transport: _RecordingTransport, seed: int, ep_size: int = 2):

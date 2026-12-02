@@ -45,6 +45,9 @@ class _PassThroughTransport:
         self.returned, self.returned_values = output, output.detach().clone()
         return output
 
+    def is_combine_input_unused(self) -> bool:
+        return False
+
 
 class _Layer(StubEPLayerBase):
     def __init__(self, gate, up, down, *, expert_tp_size: int, expert_tp_rank: int, expert_tp_group):

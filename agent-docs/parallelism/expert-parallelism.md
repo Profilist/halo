@@ -389,6 +389,24 @@ relative gradient error 4.3e-05 vs no checkpointing, across all 155 parameters) 
 gradient-carrying input takes one under it where it holds a trainable parameter, which is how a tower
 block behind a frozen patch embedding trains ([Data Parallelism](data-parallelism.md#tower-blocks-under-reentrant-checkpointing)).
 
+### The recompute skips the expert output
+
+The replayed combine returns its cached output and reads nothing of the expert output it is handed. In a
+reentrant recompute, whose own graph backward walks (`RecomputeScope.is_reentrant`), the grouped path therefore
+leaves that output uncomputed (`DeepEPDispatcher.is_combine_input_unused`). It moves the routing weight from the
+unpermute onto the activation, `(w·a)·W = w·(a·W)`, in one kernel each way (`halo/kernels/moe_gate_scale.py`,
+which also squares for Nemotron-H's relu2). The down projection's backward then needs its input and the unpermute's
+backward needs nothing of its input, so neither forward runs: no down-projection GEMM (nor an adapter's outer
+GEMM on it) and no weighted gather in the recompute. The routing weight's gradient comes from the activation
+kernel, `⟨∂L/∂(w·a), a⟩`. The loss is unchanged, since the original pass computes the output as before, and
+gradients move only by where bf16 rounds the weight. The per-expert loop, `ep_size` 1, low precision (whose
+quantized down projection would round the moved weight into its input) and a non-reentrant recompute (which
+refills the original graph's saved tensors in order and must retrace it) compute the output as before.
+`test_ep_recompute_skips_unused_output.py` holds the loss and every gradient to the same step without
+checkpointing on Nemotron-H, Qwen3 and GptOss, counts the skipped GEMMs, and drops the weight's gradient as its
+negative control. On one B200, a Lightning layer's expert compute (original pass, recompute and backward) runs
+1.20x faster at an ep8 rank's receive for 8,192 tokens (4.46 to 3.72 ms) and 1.17x at 49,152 (27.97 to 23.94 ms).
+
 Under [routing replay](../training-methods/async-grpo/objective.md#routing-replay)
 the recompute reads the frame's saved expert selection. Expert-load counters record only a scope's
 grad-driven original pass, gated on the outer grad mode captured at invocation: the recompute
@@ -438,7 +456,8 @@ run dtype and at fp32, the expert biases' dtype under `fp32_experts` (`_warm_ind
 The bf16 grouped GEMM's forward and input gradient pick one of two CUTLASS tiles by the mean rows per local expert,
 which follow the routing; the small tile serves 128 rows or fewer
 ([Grouped GEMM](../optimization/grouped-gemm.md#tile-selection)). So the same pass runs the layer's own expert FFN, forward and backward, at one row per local expert and at 129 (`_warm_expert_gemm`), with the
-expert adapters on even when that first forward has them off. Its backward takes the gradients of the expert
+expert adapters on even when that first forward has them off, the first of the two in the replayed recompute's form, whose routing-weight
+kernels it compiles ([The recompute skips the expert output](#the-recompute-skips-the-expert-output)). Its backward takes the gradients of the expert
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
 receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass

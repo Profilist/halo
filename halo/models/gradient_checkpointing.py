@@ -34,7 +34,7 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "_original_pass_grad")
 
     def __init__(self):
         self._slots: dict[tuple[int, str], list[dict]] = {}
@@ -43,10 +43,18 @@ class RecomputeScope:
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
+        self._original_pass_grad = False
 
     @property
     def is_recompute(self) -> bool:
         return self._pass > 1
+
+    @property
+    def is_reentrant(self) -> bool:
+        """Whether a grad-driven checkpoint ran its original pass without grad, as the reentrant one does: backward then
+        walks the graph the recompute builds, so the recompute may take another path to the same gradients. The
+        non-reentrant recompute refills the original graph's saved tensors in order and must retrace it."""
+        return self.grad_enabled and not self._original_pass_grad
 
     def slot(self, owner: object, name: str) -> dict:
         key = (id(owner), name)
@@ -65,6 +73,8 @@ class RecomputeScope:
 
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
+        if self._pass == 1:
+            self._original_pass_grad = torch.is_grad_enabled()
         self._cursors.clear()
         _stack().append(self)
         return self

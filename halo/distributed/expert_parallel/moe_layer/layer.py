@@ -336,7 +336,12 @@ class EPMoELayerBase(
 
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(
-                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                recv_x,
+                recv_topk_idx,
+                recv_topk_weights,
+                input_dtype,
+                recv_counts=recv_counts,
+                output_unused=self.dispatcher.is_combine_input_unused(),
             )
 
         with self._perf("ep.combine"):
