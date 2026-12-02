@@ -26,7 +26,12 @@ from halo.kernels.mamba2_mixer import (
 )
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import active_recompute_scope, output_projection, patch_layer_forward
+from halo.models.gradient_checkpointing import (
+    active_recompute_scope,
+    install_output_projection,
+    output_projection,
+    patch_layer_forward,
+)
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -402,6 +407,28 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _install_output_projection_at_init(owner: type, attr: str) -> None:
+    original_init = owner.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        projection = getattr(self, attr)
+        if isinstance(projection, nn.Linear):
+            install_output_projection(projection)
+
+    owner.__init__ = __init__
+
+
+def _patch_output_projections() -> None:
+    """The last projection of the attention mixer, of an MLP (a block's own or a MoE's shared expert) and of the MoE's
+    latent output reaches its block's output through the MoE's sum and the residual add only, so it is graph-only in a
+    reentrant recompute."""
+    _install_output_projection_at_init(nemotron_modeling.NemotronHAttention, "o_proj")
+    _install_output_projection_at_init(nemotron_modeling.NemotronHMLP, "down_proj")
+    _install_output_projection_at_init(nemotron_modeling.NemotronHMoE, "fc2_latent_proj")
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -494,12 +521,18 @@ def apply_nemotron_h_patches() -> None:
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
+    verify_upstream_parameters(nemotron_modeling.NemotronHAttention.__init__, ("self", "config", "layer_idx"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
+    )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMoE.__init__, ("self", "config", "layer_idx"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_gated_norm()
+    _patch_output_projections()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels)

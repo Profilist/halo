@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
 
 # Dtypes whose CUDA GEMM runs on the tensor cores and can return an fp32 result.
 _TENSOR_CORE_DTYPES = (torch.float16, torch.bfloat16)
@@ -56,10 +57,37 @@ def mm_fp32(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) -
     return product if out is None else out.add_(product)
 
 
+def _takes_tensor_cores(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether :func:`linear_fp32` runs ``x`` and ``weight`` on the tensor cores rather than in fp32."""
+    return (
+        x.is_cuda
+        and x.dim() == 2
+        and x.dtype == weight.dtype
+        and x.dtype in _TENSOR_CORE_DTYPES
+        and x.shape[1] % GEMM_ALIGNMENT == 0
+        and weight.shape[0] % GEMM_ALIGNMENT == 0
+    )
+
+
+def _linear_fp32_grads(
+    grad: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, needs_x: bool, needs_weight: bool
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """The tensor-core :func:`linear_fp32`'s input and weight gradients from its fp32 output gradient: the gradient
+    split into its half-precision rounding and the rounded remainder, two GEMMs each way that keep about 16 more bits
+    than one rounding would."""
+    high = grad.to(x.dtype)
+    low = (grad - high.float()).to(x.dtype)
+    grad_x = grad_weight = None
+    if needs_x:
+        grad_x = mm_fp32(low, weight, out=mm_fp32(high, weight)).to(x.dtype)
+    if needs_weight:
+        grad_weight = mm_fp32(low.t(), x, out=mm_fp32(high.t(), x)).to(weight.dtype)
+    return grad_x, grad_weight
+
+
 class _LinearFp32(torch.autograd.Function):
     """``x @ weight.T`` as fp32 from half-precision operands on the tensor cores, whose products are exact in fp32 and
-    whose sums accumulate in fp32. The backward splits the fp32 gradient into its half-precision rounding and the
-    rounded remainder, two GEMMs each way that keep about 16 more bits than one rounding would."""
+    whose sums accumulate in fp32."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -69,26 +97,44 @@ class _LinearFp32(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
         x, weight = ctx.saved_tensors
-        high = grad.to(x.dtype)
-        low = (grad - high.float()).to(x.dtype)
-        grad_x = grad_weight = None
-        if ctx.needs_input_grad[0]:
-            grad_x = mm_fp32(low, weight, out=mm_fp32(high, weight)).to(x.dtype)
-        if ctx.needs_input_grad[1]:
-            grad_weight = mm_fp32(low.t(), x, out=mm_fp32(high.t(), x)).to(weight.dtype)
-        return grad_x, grad_weight
+        return _linear_fp32_grads(grad, x, weight, *ctx.needs_input_grad)
 
 
 def linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``F.linear(x.float(), weight.float())`` for a 2-D ``x``: on the tensor cores where both are the same half dtype
     on CUDA with widths on :data:`GEMM_ALIGNMENT`, else in fp32."""
-    if (
-        x.is_cuda
-        and x.dim() == 2
-        and x.dtype == weight.dtype
-        and x.dtype in _TENSOR_CORE_DTYPES
-        and x.shape[1] % GEMM_ALIGNMENT == 0
-        and weight.shape[0] % GEMM_ALIGNMENT == 0
-    ):
+    if _takes_tensor_cores(x, weight):
         return _LinearFp32.apply(x, weight)
     return F.linear(x.float(), weight.float())
+
+
+class _ReplayedLinearFp32Columns(torch.autograd.Function):
+    """Columns of :func:`linear_fp32`'s output given their values; the backward scatters their gradient into the full
+    output's and runs that product's backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, columns: torch.Tensor, values: torch.Tensor):
+        ctx.save_for_backward(x, weight, columns)
+        return values
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad: torch.Tensor):
+        x, weight, columns = ctx.saved_tensors
+        full = grad.new_zeros(x.shape[0], weight.shape[0]).scatter_(1, columns, grad)
+        needs_x, needs_weight = ctx.needs_input_grad[:2]
+        if _takes_tensor_cores(x, weight):
+            grad_x, grad_weight = _linear_fp32_grads(full, x, weight, needs_x, needs_weight)
+        else:
+            # In the operand order of the fp32 ``F.linear``'s own backward, which takes the weight's as ``(x.T @ g).T``.
+            grad_x = full.mm(weight.float()).to(x.dtype) if needs_x else None
+            grad_weight = x.float().t().mm(full).t().to(weight.dtype) if needs_weight else None
+        return grad_x, grad_weight, None, None
+
+
+def replayed_linear_fp32_columns(
+    x: torch.Tensor, weight: torch.Tensor, columns: torch.Tensor, values: torch.Tensor
+) -> torch.Tensor:
+    """``linear_fp32(x, weight).gather(1, columns)`` handed back as the ``values`` an earlier pass computed, with no
+    product: the gradient reaches ``x`` and ``weight`` as the full product's would, zero off ``columns``."""
+    return _ReplayedLinearFp32Columns.apply(x, weight, columns, values)
