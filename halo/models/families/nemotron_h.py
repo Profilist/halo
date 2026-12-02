@@ -236,37 +236,46 @@ def _document_chunk_scan(
 
 
 def _mamba_layouts(model: nn.Module) -> set[tuple]:
-    """``(device, dtype, norm dtype, heads, head_dim, groups, state, chunk, norm group, norm eps)`` of each CUDA Mamba
-    mixer of ``model``, in the dtype its scan takes: its parameters' where the kernel takes that dtype, else bf16,
-    which mixed precision computes in."""
+    """``(device, parameter dtype, norm weight dtype, heads, head_dim, groups, state, chunk, norm group, norm eps)`` of
+    each CUDA Mamba mixer of ``model``."""
     layouts = set()
     for module in model.modules():
         if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and module.D.device.type == "cuda":
-            dtype = module.D.dtype if module.D.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
             shape = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size, module.chunk_size)
             norm = (module.norm.group_size, module.norm.variance_epsilon)
-            layouts.add((module.D.device, dtype, module.norm.weight.dtype, *shape, *norm))
+            layouts.add((module.D.device, module.D.dtype, module.norm.weight.dtype, *shape, *norm))
     return layouts
 
 
+def _compute_dtypes(parameter_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
+    """The dtypes a mixer can compute in: its parameters', and over fp32 ones bf16 or fp16, which mixed precision or
+    autocast cast to after load."""
+    if parameter_dtype == torch.float32:
+        return (torch.float32, torch.bfloat16, torch.float16)
+    return (parameter_dtype,)
+
+
 def warm_mamba2_kernels(model: nn.Module) -> None:
-    """Compile the scan and gated-norm kernels each CUDA Mamba mixer of ``model`` runs, forward and backward, so no step
-    compiles one. Rank-local, no collective; a no-op with the knob off, and the scan's for a geometry it does not
-    take."""
+    """Compile the scan and gated-norm kernels each CUDA Mamba mixer of ``model`` can run, forward and backward, in
+    every dtype it can compute in and with its norm weight stored or cast, so no step compiles one. Rank-local, no
+    collective; a no-op with the knob off."""
     if not uses_mamba2_kernels():
         return
-    for device, dtype, norm_dtype, heads, head_dim, groups, state, chunk, group, eps in sorted(
+    for device, parameter_dtype, weight_dtype, heads, head_dim, groups, state, chunk, group, eps in sorted(
         _mamba_layouts(model), key=str
     ):
-        probe = torch.empty(1, 1, heads, head_dim, device=device, dtype=dtype)
-        if supports_triton_chunk_scan(probe, probe.new_empty(1, 1, groups, state), chunk):
-            warm_mamba2_scan_kernels(device, dtype, heads, head_dim, groups, state, chunk)
-        else:
-            dtype = torch.float32
-        x = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype, requires_grad=True)
-        gate = torch.zeros(1, 2, heads * head_dim, device=device, dtype=probe.dtype, requires_grad=True)
-        weight = torch.ones(heads * head_dim, device=device, dtype=norm_dtype, requires_grad=True)
-        torch.autograd.grad(gated_rms_norm(x, gate, weight, eps, group).float().sum(), (x, gate, weight))
+        for dtype in _compute_dtypes(parameter_dtype):
+            probe = torch.empty(1, 1, heads, head_dim, device=device, dtype=dtype)
+            scanned = supports_triton_chunk_scan(probe, probe.new_empty(1, 1, groups, state), chunk)
+            if scanned:
+                warm_mamba2_scan_kernels(device, dtype, heads, head_dim, groups, state, chunk)
+            # The fp32 body hands the norm fp32; the gate is the projection's, in the compute dtype.
+            x = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype if scanned else torch.float32)
+            gate = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype, requires_grad=True)
+            for norm_dtype in {weight_dtype, dtype}:
+                weight = torch.ones(heads * head_dim, device=device, dtype=norm_dtype, requires_grad=True)
+                leaves = (x.requires_grad_(True), gate, weight)
+                torch.autograd.grad(gated_rms_norm(x, gate, weight, eps, group).float().sum(), leaves)
 
 
 def _no_fused_scan(*_args, **_kwargs) -> None:

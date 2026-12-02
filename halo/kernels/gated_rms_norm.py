@@ -86,7 +86,8 @@ def _gated_norm_bwd_kernel(
     weight = tl.load(weight_ptr + col, mask=in_group, other=0.0).to(tl.float32)
     rounded = normed.to(x.dtype).to(tl.float32)
     tl.store(dweight_ptr + row_block.to(tl.int64) * HIDDEN + col, tl.sum(dout * rounded, axis=0), mask=in_group)
-    dnormed = (dout * weight[None, :]).to(dout_ptr.dtype.element_ty).to(tl.float32)
+    # Autograd hands the product's gradient back in the dtype the normalized value was rounded to.
+    dnormed = (dout * weight[None, :]).to(x.dtype).to(tl.float32)
     dgated = rstd[:, None] * (dnormed - normed * (tl.sum(dnormed * normed, axis=1) / GROUP)[:, None])
     tl.store(
         dx_ptr + row[:, None] * HIDDEN + col[None, :], (dgated * gate * sigmoid).to(dx_ptr.dtype.element_ty), mask=mask
@@ -103,11 +104,11 @@ def _rows_of(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
 
 class _GatedRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gate, weight, eps, group):
+    def forward(ctx, x, gate, weight, eps, group, out_dtype):
         hidden = x.shape[-1]
         x_rows, gate_rows = _rows_of(x, hidden), _rows_of(gate, hidden)
         rows = x_rows.shape[0]
-        out = torch.empty(x.shape, device=x.device, dtype=torch.promote_types(weight.dtype, x.dtype))
+        out = torch.empty(x.shape, device=x.device, dtype=out_dtype)
         rstd = torch.empty(rows, hidden // group, device=x.device, dtype=torch.float32)
         grid = (triton.cdiv(rows, _ROWS), hidden // group)
         _gated_norm_fwd_kernel[grid](
@@ -133,7 +134,7 @@ class _GatedRMSNorm(torch.autograd.Function):
             dout, x_rows, gate_rows, weight, rstd, dx, dgate, dweight, rows, x_rows.stride(0), gate_rows.stride(0),
             HIDDEN=hidden, GROUP=group, BLOCK=triton.next_power_of_2(group), ROWS=_ROWS, num_warps=_WARPS,
         )  # fmt: skip
-        return dx, dgate, dweight.sum(0).to(weight.dtype), None, None
+        return dx, dgate, dweight.sum(0), None, None, None
 
 
 def gated_rms_norm(
@@ -149,4 +150,6 @@ def gated_rms_norm(
             f"of group_size: got x {tuple(x.shape)} on {x.device}, gate {tuple(gate.shape)}, weight "
             f"{tuple(weight.shape)}, group_size {group_size}."
         )
-    return _GatedRMSNorm.apply(x, gate, weight, eps, group_size)
+    # The weight goes in as fp32, so its storage dtype selects no kernel; the output keeps the eager form's dtype.
+    out_dtype = torch.promote_types(weight.dtype, x.dtype)
+    return _GatedRMSNorm.apply(x, gate, weight.float().contiguous(), eps, group_size, out_dtype)

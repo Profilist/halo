@@ -6,6 +6,7 @@ replaying the first pass's output to the same gradients."""
 
 import functools
 import os
+from math import inf
 from unittest.mock import patch
 
 import torch
@@ -22,6 +23,10 @@ from tests.common.rank_log import log
 # (heads, head_dim, groups, state): Lightning, then Super VL's sixteen heads per group.
 _LIGHTNING = (64, 64, 8, 128)
 _SUPER_VL = (128, 64, 8, 128)
+# Head width 80, off a power of two, at four heads per group.
+_HEAD_DIM_80 = (32, 80, 4, 128)
+# The paths Nemotron-H does not take: fp16, no D, no dt_bias, raw time steps clamped on both sides.
+_BARE = {"dtype": torch.float16, "bare": True, "softplus": False, "dt_limit": (0.01, 0.5)}
 # (batch, length, chunk): inside one chunk, on and off chunk edges, several rows, a row of chunks, chunk 64.
 _SHAPES = ((1, 64, 128), (1, 128, 128), (1, 129, 128), (3, 517, 128), (2, 1000, 128), (1, 4096, 128), (1, 300, 64))
 # Rel-L2 against fp64 of the bf16 kernel, whose dots round their operands to bf16: about 4x what it measures, and far
@@ -32,34 +37,36 @@ _REPEATS = 50
 _SEED = 0
 
 
-def _inputs(batch, length, geometry, chunk, *, initial: bool, device):
+def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torch.bfloat16, bare=False):
     heads, head_dim, groups, state = geometry
     generator = torch.Generator(device=device).manual_seed(_SEED + length)
 
-    def randn(*shape, scale=1.0, dtype=torch.bfloat16):
+    def randn(*shape, scale=1.0, dtype=dtype):
         return (torch.randn(*shape, generator=generator, device=device) * scale).to(dtype)
 
     # Decays from barely any over a row (state passing carries far) to most of one chunk's worth per step.
     a_log = torch.linspace(-4.0, 2.5, heads, device=device)
     return {
         "hidden_states": randn(batch, length, heads, head_dim),
-        "dt": randn(batch, length, heads, scale=2.0) - 2.0,
+        # Raw steps around the clamp's two bounds when nothing softplusses them.
+        "dt": randn(batch, length, heads, scale=0.3) + 0.2 if bare else randn(batch, length, heads, scale=2.0) - 2.0,
         "A": -torch.exp(a_log),
         "B": randn(batch, length, groups, state, scale=0.3),
         "C": randn(batch, length, groups, state, scale=0.3),
-        "D": randn(heads),
-        "dt_bias": randn(heads, scale=0.5),
+        "D": None if bare else randn(heads),
+        "dt_bias": None if bare else randn(heads, scale=0.5),
         "initial_states": randn(batch, heads, head_dim, state, scale=0.5, dtype=torch.float32) if initial else None,
     }
 
 
-def _reference(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk):
+def _reference(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk, softplus=True, dt_limit=(0.0, inf)):
     """fp64: the quadratic form within each chunk and the state recurrence across chunks, B and C per head."""
-    x, dt, A, B, C, D, dt_bias = (t.double() for t in (hidden_states, dt, A, B, C, D, dt_bias))
+    x, dt, A, B, C = (t.double() for t in (hidden_states, dt, A, B, C))
     batch, length, heads, head_dim = x.shape
     per_group = heads // B.shape[2]
     B, C = B.repeat_interleave(per_group, 2), C.repeat_interleave(per_group, 2)
-    dt = F.softplus(dt + dt_bias)
+    dt = dt if dt_bias is None else dt + dt_bias.double()
+    dt = (F.softplus(dt) if softplus else dt).clamp(*dt_limit)
     state = x.new_zeros(batch, heads, head_dim, B.shape[-1]) if initial_states is None else initial_states.double()
     outputs = []
     for start in range(0, length, chunk):
@@ -72,7 +79,7 @@ def _reference(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk):
         xdt = x[:, rows] * dt[:, rows, :, None]
         y = torch.einsum("btsh,bshp->bthp", scores, xdt)
         y = y + torch.einsum("bthn,bhpn->bthp", C[:, rows], state) * cumsum.exp()[..., None]
-        outputs.append(y + D[:, None] * x[:, rows])
+        outputs.append(y if D is None else y + D.double()[:, None] * x[:, rows])
         tail = (cumsum[:, -1:] - cumsum).exp()
         state = state * cumsum[:, -1].exp()[..., None, None] + torch.einsum(
             "bshn,bshp->bhpn", B[:, rows] * tail[..., None], xdt
@@ -80,10 +87,10 @@ def _reference(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk):
     return torch.cat(outputs, 1), state
 
 
-def _run(function, inputs, weights, final_weights, chunk):
+def _run(function, inputs, weights, final_weights, chunk, **options):
     leaves = {name: value.detach().clone().requires_grad_(True) for name, value in inputs.items() if value is not None}
     arguments = {name: leaves.get(name) for name in inputs}
-    output, final = function(**arguments, chunk=chunk)
+    output, final = function(**arguments, chunk=chunk, **options)
     loss = (output.double() * weights).sum()
     if final_weights is not None:
         loss = loss + (final.double() * final_weights).sum()
@@ -91,12 +98,14 @@ def _run(function, inputs, weights, final_weights, chunk):
     return output.detach(), final.detach(), {name: leaf.grad for name, leaf in leaves.items()}
 
 
-def _kernel(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk):
-    return mamba2_chunk_scan(hidden_states, dt, A, B, C, chunk, D, dt_bias, initial_states, dt_softplus=True)
+def _kernel(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk, softplus=True, dt_limit=(0.0, inf)):
+    return mamba2_chunk_scan(hidden_states, dt, A, B, C, chunk, D, dt_bias, initial_states, softplus, dt_limit)
 
 
-def test_the_kernel_matches_fp64(device, geometry, batch, length, chunk, initial: bool) -> None:
-    inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device)
+def test_the_kernel_matches_fp64(
+    device, geometry, batch, length, chunk, initial: bool, dtype=torch.bfloat16, bare=False, **options
+) -> None:
+    inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device, dtype=dtype, bare=bare)
     generator = torch.Generator(device=device).manual_seed(_SEED + 1)
     weights = torch.randn(*inputs["hidden_states"].shape, generator=generator, device=device, dtype=torch.float64)
     final_weights = None
@@ -104,8 +113,8 @@ def test_the_kernel_matches_fp64(device, geometry, batch, length, chunk, initial
         final_weights = torch.randn(
             *inputs["initial_states"].shape, generator=generator, device=device, dtype=torch.float64
         )
-    output, final, grads = _run(_kernel, inputs, weights, final_weights, chunk)
-    ref_output, ref_final, ref_grads = _run(_reference, inputs, weights, final_weights, chunk)
+    output, final, grads = _run(_kernel, inputs, weights, final_weights, chunk, **options)
+    ref_output, ref_final, ref_grads = _run(_reference, inputs, weights, final_weights, chunk, **options)
     assert output.dtype == inputs["hidden_states"].dtype and final.dtype == torch.float32
     errors = {"output": fro_rel_err(output, ref_output), "final": fro_rel_err(final, ref_final)}
     errors.update({f"d{name}": fro_rel_err(grads[name], ref_grads[name]) for name in ref_grads})
@@ -188,6 +197,11 @@ def run(ctx):
         checks,
         "the_kernel_matches_fp64[super_vl-2x700]",
         functools.partial(test_the_kernel_matches_fp64, device, _SUPER_VL, 2, 700, 128, False),
+    )
+    record_check(
+        checks,
+        "the_kernel_matches_fp64[head_dim80-fp16-bare-2x333-initial=True]",
+        functools.partial(test_the_kernel_matches_fp64, device, _HEAD_DIM_80, 2, 333, 128, True, **_BARE),
     )
     record_check(
         checks,

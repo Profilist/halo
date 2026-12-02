@@ -41,13 +41,13 @@ def _run(function, x, gate, weight, dout, dtype=None):
     return [out.detach()] + [leaf.grad for leaf in leaves]
 
 
-def test_the_kernel_matches_fp64(device, batch, length, features, group, x_dtype) -> None:
+def test_the_kernel_matches_fp64(device, batch, length, features, group, x_dtype, weight_dtype=torch.bfloat16) -> None:
     generator = torch.Generator(device=device).manual_seed(_SEED + length)
     x = torch.randn(batch, length, features, generator=generator, device=device).to(x_dtype)
     # The gate is a view into the projection's wider rows, as the mixer splits it.
     wide = torch.randn(batch, length, features + 72, generator=generator, device=device).bfloat16()
     gate = wide[..., :features]
-    weight = (1.0 + 0.1 * torch.randn(features, generator=generator, device=device)).bfloat16()
+    weight = (1.0 + 0.1 * torch.randn(features, generator=generator, device=device)).to(weight_dtype)
     dout = torch.randn(batch, length, features, generator=generator, device=device, dtype=torch.float64)
     norm = nemotron_modeling.NemotronHRMSNormGated(features, group_size=group, eps=_EPS).to(device)
     # A plain tensor in the parameter's place, so the eager form's weight gradient reaches the leaf passed in.
@@ -100,6 +100,12 @@ def run(ctx):
                 f"the_kernel_matches_fp64[{batch}x{length}x{features}-group{group}-{x_dtype}]",
                 functools.partial(test_the_kernel_matches_fp64, device, batch, length, features, group, x_dtype),
             )
+    # An fp32 weight over bf16 activations, as fp32 masters without a mixed-precision cast give.
+    record_check(
+        checks,
+        "the_kernel_matches_fp64[2x300x4096-group512-bf16-fp32_weight]",
+        functools.partial(test_the_kernel_matches_fp64, device, 2, 300, 4096, 512, torch.bfloat16, torch.float32),
+    )
     record_check(checks, "the_patched_norm_takes_the_kernel", lambda: test_the_patched_norm_takes_the_kernel(device))
     return {"checks": checks}
 
