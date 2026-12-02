@@ -6,9 +6,9 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fp32_matmul import linear_fp32
 from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.moe_gate_scale import gate_scaled
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -77,9 +77,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return self._expert_activation(gate_up)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them, on the tensor cores."""
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+            return linear_fp32(flat, self.gate.weight)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
