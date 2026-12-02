@@ -32,6 +32,8 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     _OPTIONAL_ROUTING_KNOBS = ("n_group", "num_group", "topk_group", "norm_topk_prob")
     # ``MuseSparkTopkRouter.norm_topk_prob_eps``.
     _TOPK_WEIGHT_NORM_EPS = 1e-15
+    # ``post_expert_norm`` reads the down projection's output and does not commute with the routing weight.
+    _FFN_ENDS_IN_DOWN_PROJECTION = False
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -53,7 +55,17 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             logits = F.linear(flat.float(), self.gate.weight.float())
         return logits * self.gate.output_multiplier
 
-    def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
+    def _glu_ffn(
+        self,
+        x: torch.Tensor,
+        proj: Callable[[torch.Tensor, str], torch.Tensor],
+        gate_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if gate_weights is not None:
+            raise ValueError(
+                f"{type(self).__name__} normalizes each expert output past its down projection, so a routing weight "
+                f"cannot move ahead of it; _FFN_ENDS_IN_DOWN_PROJECTION keeps the output skip off."
+            )
         return self.experts.post_expert_norm(super()._glu_ffn(x, proj))
 
     def _dispatch_compute_combine(
@@ -70,12 +82,15 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        output_unused: bool = False,
     ) -> torch.Tensor:
         """The expert outputs plus a zero reading a trainable ``post_expert_norm``: a rank whose experts received no
         token still takes its gradient, and fires its DP-average hook between the combine's backward and the
         dispatch's, as a rank that received tokens does. A term past the combine would run first in that rank's
         backward, so its all-reduce would wait on peers still inside DeepEP's combine."""
-        output = super()._compute_experts(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        output = super()._compute_experts(
+            tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+        )
         weight = self.experts.post_expert_norm.weight
         if not (weight.requires_grad and torch.is_grad_enabled()):
             return output

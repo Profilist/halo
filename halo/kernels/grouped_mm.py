@@ -32,10 +32,12 @@ class _GroupedMMFunction(Function):
     inside the expert compute's ``autocast`` scope, and ``backward`` hands ``grad_output`` on uncast."""
 
     @staticmethod
-    def forward(ctx, mat_a, mat_b, offs):
+    def forward(ctx, mat_a, mat_b, offs, output_unused):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
+        if output_unused:
+            return mat_a.new_empty((mat_a.shape[0], mat_b.shape[-1]))
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod
@@ -44,8 +46,15 @@ class _GroupedMMFunction(Function):
         grad_mat_a, grad_mat_b = grouped_mm_grads(
             mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         )
-        return grad_mat_a, grad_mat_b, None
+        return grad_mat_a, grad_mat_b, None, None
 
 
-def grouped_mm(mat_a, mat_b, *, offs=None):
-    return _GroupedMMFunction.apply(mat_a, mat_b, offs)
+def grouped_mm(mat_a, mat_b, *, offs=None, output_unused: bool = False):
+    """With ``output_unused`` the forward returns ``[rows, N]`` uninitialized and runs no GEMM, for a caller that reads
+    only the backward; it takes the expert layout, ``[rows, K]`` by ``[groups, K, N]``."""
+    if output_unused and (mat_a.dim(), mat_b.dim()) != (2, 3):
+        raise ValueError(
+            f"grouped_mm(output_unused=True) sizes its output for [rows, K] x [groups, K, N] operands, got "
+            f"{tuple(mat_a.shape)} x {tuple(mat_b.shape)}."
+        )
+    return _GroupedMMFunction.apply(mat_a, mat_b, offs, output_unused)

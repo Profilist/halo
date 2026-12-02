@@ -6,9 +6,11 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fp32_matmul import linear_fp32
+from halo.kernels.fused_glu import is_relu_squared_activation
+from halo.kernels.moe_gate_scale import gate_scaled
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -23,6 +25,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
+    # Latched off the adopted activation: relu2 fuses into the routing-weight kernel.
+    _relu_squared: bool = False
+
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
         """The latent; the router's input width is the hidden state's, which never reaches the wire."""
@@ -32,6 +37,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+        self._relu_squared = is_relu_squared_activation(self.act_fn)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -47,8 +53,22 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
-    def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
-        return proj(self._expert_activation(proj(x, "up_proj")), "down_proj")
+    def _gate_scaled_activation(self, tokens: torch.Tensor, gate_weights: torch.Tensor) -> torch.Tensor:
+        """The activation with each row scaled by its routing weight, in one kernel where the activation is relu2."""
+        if self._relu_squared:
+            return gate_scaled(tokens, gate_weights, relu_squared=True)
+        return gate_scaled(self._expert_activation(tokens), gate_weights)
+
+    def _glu_ffn(
+        self,
+        x: torch.Tensor,
+        proj: Callable[[torch.Tensor, str], torch.Tensor],
+        gate_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        hidden = proj(x, "up_proj")
+        if gate_weights is None:
+            return proj(self._expert_activation(hidden), "down_proj")
+        return proj(self._gate_scaled_activation(hidden, gate_weights), "down_proj")
 
     def _glu_combine_name(self) -> str:
         return "none (gateless)"
@@ -57,9 +77,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return self._expert_activation(gate_up)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them, on the tensor cores."""
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+            return linear_fp32(flat, self.gate.weight)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

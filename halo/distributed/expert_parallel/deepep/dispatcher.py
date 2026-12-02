@@ -244,6 +244,14 @@ class DeepEPDispatcher:
         slot["combined"] = combined.detach()
         return combined
 
+    def is_combine_input_unused(self) -> bool:
+        """Whether this pass's combine replays its cached output in a reentrant recompute, whose graph backward walks:
+        the expert output then matters only through its gradient path, never its value."""
+        if self._noop:
+            return False
+        scope = active_recompute_scope()
+        return scope is not None and scope.is_recompute and scope.is_reentrant
+
     def destroy(self, *, free_buffer: bool = True) -> None:
         """Drop this layer's claim (idempotent). With ``free_buffer``, COLLECTIVE over the EP group: freed once no
         layer on any rank claims it, so call only from a rank-synchronized point."""

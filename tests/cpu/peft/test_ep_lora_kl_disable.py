@@ -44,7 +44,7 @@ class _StubEPLayer(StubEPLayerBase):
                 setattr(self, f"{attr}_lora_B", b)
         self._expert_lora_attrs = frozenset(attrs) if with_lora else frozenset()
 
-    def _grouped_mm(self, mat_a, mat_b, *, offs=None, lowp=True):
+    def _grouped_mm(self, mat_a, mat_b, *, offs=None, lowp=True, output_unused=False):
         return torch.bmm(mat_a, mat_b)
 
 

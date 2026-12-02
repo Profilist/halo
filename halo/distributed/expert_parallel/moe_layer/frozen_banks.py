@@ -75,10 +75,11 @@ class EPFrozenBankMixin:
         return self.build_frozen_bank("down_proj").in_features
 
     def _expert_base_proj(
-        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, *, output_unused: bool
     ) -> torch.Tensor:
+        """A frozen bank computes its output whether or not it is used."""
         if not self.has_frozen_banks:
-            return super()._expert_base_proj(x, weight_attr, offs, out_dtype)
+            return super()._expert_base_proj(x, weight_attr, offs, out_dtype, output_unused=output_unused)
         return frozen_bank_grouped_mm(x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs)
 
     def _expert_base_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:

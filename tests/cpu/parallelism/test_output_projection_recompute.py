@@ -24,11 +24,11 @@ class _Layer(nn.Module):
         super().__init__()
         self.inner = nn.Linear(HIDDEN, INNER)
         self.out = nn.Linear(INNER, HIDDEN, bias=bias)
-        self.rebuilds_graph: list[bool] = []
+        self.skips_product: list[bool] = []
 
     def forward(self, x):
         scope = active_recompute_scope()
-        self.rebuilds_graph.append(scope is not None and scope.rebuilds_graph)
+        self.skips_product.append(scope is not None and scope.is_recompute and scope.is_reentrant)
         return x + output_projection(self.out, torch.tanh(self.inner(x)))
 
 
@@ -63,13 +63,13 @@ def test_a_reentrant_recompute_skips_the_projection_and_keeps_every_gradient():
         assert torch.equal(ours, theirs), "a gradient moved without the recompute's product"
 
 
-def test_only_a_reentrant_recompute_rebuilds_the_graph():
+def test_only_a_reentrant_recompute_skips_the_product():
     layer = _layer()
     _step(layer, _checkpoint(reentrant=True, scoped=True))
-    assert layer.rebuilds_graph == [False, True]
-    layer.rebuilds_graph.clear()
+    assert layer.skips_product == [False, True]
+    layer.skips_product.clear()
     _, _, products = _step(layer, _checkpoint(reentrant=False, scoped=True))
-    assert layer.rebuilds_graph == [False, False] and products == 4
+    assert layer.skips_product == [False, False] and products == 4
 
 
 @pytest.mark.parametrize("variant", ["bias", "forward_hook", "forward_pre_hook"])

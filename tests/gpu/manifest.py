@@ -603,6 +603,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_fused_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
+    "kernels/test_moe_gate_scale.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
+    "kernels/test_row_pad.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "ep", "moe"), timeout=600),
+    "kernels/test_linear_fp32.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600),
     "kernels/test_hyper_connection_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "deepseek_v4", "glm5"), timeout=900
     ),
@@ -1010,6 +1013,12 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "parallelism/ep/test_ep_replay_cache.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss"), timeout=1200
+    ),
+    "parallelism/ep/test_ep_recompute_skips_unused_output.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe", "gpt_oss"))),
+        timeout=900,
+        args_matrix=("--family nemotron_h", "--family qwen3_moe", "--family gpt_oss"),
     ),
     "parallelism/ep/test_ep_save_reload_roundtrip.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe"), timeout=1500

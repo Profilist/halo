@@ -32,6 +32,8 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.hardware import current_device
+from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -305,6 +307,11 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
         if built:
             self._log_built(self._arena.capacity, deterministic)
+            if self._needs_pad:
+                # Before the first dispatch, so no rank compiles inside DeepEP's barrier, at each dtype of DeepEP's
+                # 2-byte transport.
+                dtypes = (torch.bfloat16, torch.float16)
+                warm_row_pad_kernel(d.hidden_dim, self._padded_hidden, current_device(), dtypes)
 
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
@@ -396,11 +403,7 @@ class _ElasticBackend(DeepEPBackend):
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:
             return t
-        hidden = self._d.hidden_dim
-        out = t.new_empty((*t.shape[:-1], self._padded_hidden))
-        out[..., :hidden].copy_(t)
-        out[..., hidden:].zero_()
-        return out
+        return pad_rows(t, self._padded_hidden)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:
         """Drop the wire padding as a view: every consumer reads the padded row stride like a contiguous row."""

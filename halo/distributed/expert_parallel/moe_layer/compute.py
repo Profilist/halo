@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -16,6 +17,7 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.moe_gate_scale import gate_scaled
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -51,6 +53,10 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+
+    # Whether the expert FFN's output is its down projection's, linear in that projection's input, which leaving an
+    # unused output uncomputed rests on; False for a family that transforms it past the projection.
+    _FFN_ENDS_IN_DOWN_PROJECTION: ClassVar[bool] = True
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -200,8 +206,12 @@ class EPExpertComputeMixin:
                     tokens = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
                     offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32) * rows_per_expert
                     expert_ids = torch.arange(rows, device=device) // rows_per_expert
+                    # One pass in the replayed recompute's form, the routing weight scaling the activation.
+                    gate_weights = None
+                    if self._supports_output_skip and rows_per_expert == 1:
+                        gate_weights = torch.zeros(rows, device=device, dtype=dtype, requires_grad=True)
                     with torch.amp.autocast("cuda", dtype=dtype):
-                        out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
+                        out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype, gate_weights=gate_weights)
                     torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
             if self._lowp is not None and self._lowp.native and self._lowp.backward_precision == "fp8":
                 for _, bank in self._base_expert_named_params():
@@ -226,12 +236,26 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        output_unused: bool = False,
     ) -> torch.Tensor:
         """Grouped GEMM when enabled and non-empty, else the per-expert loop. ``experts``/``weights`` are
-        ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1."""
+        ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1.
+        ``output_unused``: the caller reads only the output's gradient path, which the grouped path may then build
+        without computing the output."""
         if self._use_grouped_mm and tokens.shape[0] > 0:
-            return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+            return self._compute_experts_grouped(
+                tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+            )
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+
+    @property
+    def _supports_output_skip(self) -> bool:
+        """Whether an unused expert output is left uncomputed: where the FFN ends in its down projection, at a dispatch
+        group, whose replayed combine ignores it, and off low precision, whose quantized down projection would round the
+        routing weight into its input."""
+        return (
+            self._FFN_ENDS_IN_DOWN_PROJECTION and self.ep_size > 1 and (self._lowp is None or not self._lowp.enabled)
+        )
 
     def _compute_experts_grouped(
         self,
@@ -241,12 +265,28 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        output_unused: bool = False,
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
-        so the FFN casts its weights to ``output_dtype``."""
+        so the FFN casts its weights to ``output_dtype``. With the output unused the routing weight scales the
+        activation instead, as ``(w·a)·W = w·(a·W)``: the backward then reads neither the down projection's output nor
+        the unpermute's, so neither is computed."""
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
+        if output_unused and self._supports_output_skip:
+            # The weights at the run dtype, as the unpermute applies them, so the gradients match the computed path's.
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                expert_out = self._grouped_expert_ffn(
+                    sorted_tokens,
+                    offs,
+                    sorted_expert_ids,
+                    output_dtype,
+                    gate_weights=sorted_weights.to(output_dtype),
+                    output_unused=True,
+                )
+            # An fp32 expert bias (GptOss under fp32_experts) widens the output, whose dtype the combine's gradient takes.
+            return MoEWeightedUnpermute.apply(expert_out.to(output_dtype), None, sorted_token_idx, inv_map, True)
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
@@ -261,9 +301,18 @@ class EPExpertComputeMixin:
         offs: torch.Tensor,
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
+        *,
+        gate_weights: torch.Tensor | None = None,
+        output_unused: bool = False,
     ) -> torch.Tensor:
-        """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
-        return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
+        """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends. ``gate_weights`` scale
+        each row's activation ahead of the down projection; ``output_unused`` leaves that projection's output
+        uncomputed."""
+
+        def proj(x: torch.Tensor, attr: str) -> torch.Tensor:
+            return self._expert_proj(x, attr, offs, output_dtype, output_unused=output_unused and attr == "down_proj")
+
+        return self._glu_ffn(sorted_tokens, proj, gate_weights)
 
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:
         """``recv_counts`` when it holds one count per local expert; at ``ep_size > 1`` it sizes the index reads."""
@@ -295,23 +344,33 @@ class EPExpertComputeMixin:
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(
-        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+        self,
+        x: torch.Tensor,
+        weight_attr: str,
+        offs: torch.Tensor,
+        out_dtype: torch.dtype,
+        *,
+        output_unused: bool = False,
     ) -> torch.Tensor:
-        """Grouped-GEMM expert projection ``x @ W[weight_attr]``, plus the LoRA delta where it is adapted."""
-        out = self._expert_base_proj(x, weight_attr, offs, out_dtype)
+        """Grouped-GEMM expert projection ``x @ W[weight_attr]``, plus the LoRA delta where it is adapted.
+        ``output_unused`` skips each GEMM whose output only the sum reads; the adapter's inner one feeds a backward."""
+        out = self._expert_base_proj(x, weight_attr, offs, out_dtype, output_unused=output_unused)
         if self._expert_adapters_enabled and weight_attr in self._expert_lora_attrs:
             # Adapters stay bf16 under lowp: block-scaling along rank r is unrepresentable (r < block size).
             lora_a = getattr(self, f"{weight_attr}_lora_A").to(out_dtype)
             lora_b = getattr(self, f"{weight_attr}_lora_B").to(out_dtype)
             hidden = self._grouped_mm(self.expert_lora_dropout(x), lora_a, offs=offs, lowp=False)
-            out = out + self.expert_lora_scaling * self._grouped_mm(hidden, lora_b, offs=offs, lowp=False)
+            # The scaling on the rank-r bottleneck rather than the output: an [N, r] multiply each way, not [N, out].
+            if self.expert_lora_scaling != 1.0:
+                hidden = hidden * self.expert_lora_scaling
+            out = out + self._grouped_mm(hidden, lora_b, offs=offs, lowp=False, output_unused=output_unused)
         return out
 
     def _expert_base_proj(
-        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, *, output_unused: bool
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs, output_unused=output_unused)
 
     def _grouped_mm(
         self,
@@ -320,6 +379,7 @@ class EPExpertComputeMixin:
         *,
         offs: torch.Tensor | None = None,
         lowp: bool = True,
+        output_unused: bool = False,
     ) -> torch.Tensor:
         """Grouped GEMM at this layer's quantization format; ``lowp=False`` keeps bf16 (the LoRA adapters).
         Expert biases go through ``MoEExpertBiasGather``, never a fused bias."""
@@ -329,6 +389,7 @@ class EPExpertComputeMixin:
             offs=offs,
             lowp=self._lowp if lowp else None,
             weight_cacheable=self._lowp_weight_cacheable,
+            output_unused=output_unused,
         )
 
     def _compute_experts_loop(
@@ -374,11 +435,19 @@ class EPExpertComputeMixin:
         """Whether the GLU halves are stored fused as ``gate_up_proj``, not apart (Qwen3, Bailing, any ETP run)."""
         return hasattr(self, "gate_up_proj")
 
-    def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
-        """The GLU FFN through ``proj(x, weight_attr)`` on either stored layout, for the loop and grouped paths."""
+    def _glu_ffn(
+        self,
+        x: torch.Tensor,
+        proj: Callable[[torch.Tensor, str], torch.Tensor],
+        gate_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The GLU FFN through ``proj(x, weight_attr)`` on either stored layout, for the loop and grouped paths;
+        ``gate_weights`` scale each row of the combine ahead of the down projection."""
         if self._stores_fused_glu:
-            return proj(self._glu_combine_packed(proj(x, "gate_up_proj")), "down_proj")
-        return proj(self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj")), "down_proj")
+            hidden = self._glu_combine_packed(proj(x, "gate_up_proj"))
+        else:
+            hidden = self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj"))
+        return proj(hidden if gate_weights is None else gate_scaled(hidden, gate_weights), "down_proj")
 
     def _expert_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         out = self._expert_base_proj_single(idx, x, weight_attr)

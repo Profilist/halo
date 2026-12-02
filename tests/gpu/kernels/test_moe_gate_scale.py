@@ -1,0 +1,102 @@
+#!/usr/bin/env python
+"""The routing-weight kernels match an fp64 reference, forward and backward: ``w * act(h)`` with ``act`` the identity
+or ReLU², the activation's gradient and the weight's, at the run dtypes, on row-strided operands and every row count."""
+
+import torch
+import torch.nn.functional as F
+
+from halo.kernels import moe_gate_scale
+from halo.kernels.moe_gate_scale import gate_scaled
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import fro_rel_err, max_abs_rel_err
+
+DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
+# One rounding of an fp32-accumulated result to bf16; a kernel rounding twice lands well above it.
+BF16_FLOOR_RATIO_MAX = 1.1
+# (rows, width): Lightning's expert width at its receive sizes, one past a block, and a width no block divides.
+SHAPES = ((3001, 1856), (1, 1025), (37, 100), (0, 1856))
+
+
+def _reference(hidden: torch.Tensor, weights: torch.Tensor, relu_squared: bool) -> torch.Tensor:
+    activated = torch.square(F.relu(hidden)) if relu_squared else hidden
+    return activated * weights.unsqueeze(-1)
+
+
+def _check(hidden, weights, grad, relu_squared: bool, tol: float) -> None:
+    hidden = hidden.detach().requires_grad_(True)
+    weights = weights.detach().requires_grad_(True)
+    out = gate_scaled(hidden, weights, relu_squared=relu_squared)
+    out.backward(grad)
+    ref_hidden = hidden.detach().double().requires_grad_(True)
+    ref_weights = weights.detach().double().requires_grad_(True)
+    expected = _reference(ref_hidden, ref_weights, relu_squared)
+    expected.backward(grad.double())
+    assert out.dtype == hidden.dtype and weights.grad.dtype == weights.dtype
+    if out.numel() == 0:
+        assert hidden.grad.shape == hidden.shape and weights.grad.shape == weights.shape
+        return
+    for got, want in ((out, expected), (hidden.grad, ref_hidden.grad), (weights.grad, ref_weights.grad)):
+        want = want.detach()
+        assert max_abs_rel_err(got, want) < tol, (max_abs_rel_err(got, want), tol)
+        if got.dtype == torch.bfloat16:
+            floor = fro_rel_err(want.to(torch.bfloat16), want)
+            assert fro_rel_err(got, want) <= BF16_FLOOR_RATIO_MAX * floor, (fro_rel_err(got, want), floor)
+
+
+def test_matches_fp64(dtype, tol, rows, width, relu_squared) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(rows * width + relu_squared)
+    hidden = torch.randn(rows, width, generator=generator, device="cuda", dtype=dtype)
+    # fp32 routing weights, as every family's routing hands them over.
+    weights = torch.rand(rows, generator=generator, device="cuda", dtype=torch.float32)
+    grad = torch.randn(rows, width, generator=generator, device="cuda", dtype=dtype)
+    _check(hidden, weights, grad, relu_squared, tol)
+
+
+def test_takes_row_strided_operands() -> None:
+    """The activation arrives as a view of a wider buffer, and the gradient at a row stride of its own."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    rows, width = 513, 1856
+    hidden = torch.randn(rows, width + 64, generator=generator, device="cuda", dtype=torch.bfloat16)[:, :width]
+    weights = torch.rand(rows, generator=generator, device="cuda")
+    grad = torch.randn(rows, width + 128, generator=generator, device="cuda", dtype=torch.bfloat16)[:, :width]
+    for relu_squared in (False, True):
+        _check(hidden, weights, grad, relu_squared, 2e-2)
+
+
+def test_one_compile_serves_every_row_count() -> None:
+    """The expert-sorted slot count changes every step; its class must select no new binary."""
+    kernels = (moe_gate_scale._gate_scale_fwd_kernel, moe_gate_scale._gate_scale_bwd_kernel)
+    device = torch.cuda.current_device()
+
+    def run(rows: int) -> None:
+        hidden = torch.randn(rows, 1856, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        weights = torch.rand(rows, device="cuda", requires_grad=True)
+        gate_scaled(hidden, weights, relu_squared=True).sum().backward()
+
+    for kernel in kernels:
+        kernel.device_caches.clear()
+    run(16)
+    warm = [len(kernel.device_caches[device][0]) for kernel in kernels]
+    for rows in (1, 3, 17, 24, 3001):
+        run(rows)
+    assert [len(kernel.device_caches[device][0]) for kernel in kernels] == warm, "a row count compiled a new binary"
+
+
+@gpu_test_main(exact_world_size=1, prefix="moe_gate_scale", partial_state=False)
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for dtype, tol in DTYPE_TOLS:
+        for rows, width in SHAPES:
+            for relu_squared in (False, True):
+                record_check(
+                    checks,
+                    f"matches_fp64[{dtype}-{rows}x{width}-{'relu2' if relu_squared else 'identity'}]",
+                    lambda: test_matches_fp64(dtype, tol, rows, width, relu_squared),
+                )
+    record_check(checks, "takes_row_strided_operands", test_takes_row_strided_operands)
+    record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

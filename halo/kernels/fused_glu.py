@@ -63,6 +63,11 @@ def is_gelu_tanh_activation(act_fn: object) -> bool:
     return _computes_exactly(act_fn, lambda x: torch.nn.functional.gelu(x, approximate="tanh"), "tanh-GELU")
 
 
+def is_relu_squared_activation(act_fn: object) -> bool:
+    """transformers' ``relu2``, as Nemotron-H's experts run it."""
+    return _computes_exactly(act_fn, lambda x: torch.square(torch.nn.functional.relu(x)), "ReLU²")
+
+
 def silu_mul_eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.silu(gate) * up
 

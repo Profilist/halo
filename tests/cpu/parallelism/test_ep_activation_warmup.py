@@ -47,6 +47,9 @@ class _RecordingDispatcher:
         self.events.append(("combine",))
         return output
 
+    def is_combine_input_unused(self) -> bool:
+        return False
+
 
 class _RecordingLayer(StubEPLayerBase):
     """Dispatch, compute, combine and warmup log to one list, so their order is the assertion."""
@@ -68,10 +71,10 @@ class _RecordingLayer(StubEPLayerBase):
         self.events: list[tuple] = []
         self.dispatcher = _RecordingDispatcher(self.events)
 
-    def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype):
+    def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype, **kwargs):
         """Only the warm-up calls the real FFN, the compute being stubbed."""
         self.events.append(("warm_gemm", sorted_tokens.shape[0] // self.experts_per_rank))
-        return super()._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+        return super()._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype, **kwargs)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         self.events.append(("warm", tuple(gate_up.shape), torch.is_grad_enabled()))
@@ -83,7 +86,7 @@ class _RecordingLayer(StubEPLayerBase):
     def _glu_combine(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return gate * up
 
-    def _compute_experts(self, tokens, experts, weights, output_dtype, *, recv_counts):
+    def _compute_experts(self, tokens, experts, weights, output_dtype, *, recv_counts, output_unused=False):
         self.events.append(("compute",))
         return tokens.to(output_dtype)
 
@@ -423,9 +426,9 @@ def test_the_adapter_check_fails_its_negative_control(monkeypatch):
     layer = gemm_layer("qwen3_moe", "ep2", "expert_lora")
     ffn = type(layer)._grouped_expert_ffn
 
-    def adapters_off(self, *args):
+    def adapters_off(self, *args, **kwargs):
         self._expert_adapters_enabled = False
-        return ffn(self, *args)
+        return ffn(self, *args, **kwargs)
 
     with monkeypatch.context() as patched:
         patched.setattr(type(layer), "_grouped_expert_ffn", adapters_off)
@@ -462,7 +465,7 @@ def test_the_native_fp8_backward_warms_each_trainable_banks_long_group_wgrad(mon
     monkeypatch.setattr(compute, "warm_fp8_wgrad", lambda *args: warmed.append(args))
     layer = gemm_layer(family, "ep2", "defaults")
     # The FFN itself needs the DeepGEMM wheel; its warm-up is the launch tests' above.
-    monkeypatch.setattr(type(layer), "_grouped_expert_ffn", lambda self, tokens, offs, expert_ids, dtype: tokens)
+    monkeypatch.setattr(type(layer), "_grouped_expert_ffn", lambda self, tokens, offs, expert_ids, dtype, **_: tokens)
     banks = [(name, bank) for name, bank in layer._base_expert_named_params() if bank.ndim == 3]
     assert len(banks) >= 2 and all(bank.requires_grad for _, bank in banks)
     banks[0][1].requires_grad_(False)
@@ -490,7 +493,7 @@ class _ScopeCachingLayer(_RecordingLayer):
         super().__init__()
         self.dispatcher = _ScopeCachingDispatcher(self.events)
 
-    def _compute_experts(self, tokens, experts, weights, output_dtype, *, recv_counts):
+    def _compute_experts(self, tokens, experts, weights, output_dtype, *, recv_counts, output_unused=False):
         # Without a saved tensor the non-reentrant checkpoint never recomputes and the replay path is never entered.
         return super()._compute_experts(tokens, experts, weights, output_dtype, recv_counts=recv_counts).sigmoid()
 
