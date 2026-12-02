@@ -360,8 +360,10 @@ class EPExpertComputeMixin:
             lora_a = getattr(self, f"{weight_attr}_lora_A").to(out_dtype)
             lora_b = getattr(self, f"{weight_attr}_lora_B").to(out_dtype)
             hidden = self._grouped_mm(self.expert_lora_dropout(x), lora_a, offs=offs, lowp=False)
-            delta = self._grouped_mm(hidden, lora_b, offs=offs, lowp=False, output_unused=output_unused)
-            out = out + self.expert_lora_scaling * delta
+            # The scaling on the rank-r bottleneck rather than the output: an [N, r] multiply each way, not [N, out].
+            if self.expert_lora_scaling != 1.0:
+                hidden = hidden * self.expert_lora_scaling
+            out = out + self._grouped_mm(hidden, lora_b, offs=offs, lowp=False, output_unused=output_unused)
         return out
 
     def _expert_base_proj(

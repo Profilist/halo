@@ -6,7 +6,10 @@ states for frozen parameters.
 It runs under DDP/FSDP, EP, attention-only CP and pure ETP; TP, EP+TP and PP reject it, and QLoRA runs only
 under DDP/FSDP and attention-only CP on dense models (full matrix and reasons: [Parallelism compatibility](#parallelism-compatibility)).
 Dense Qwen3.5/3.6 hybrid CP2 SFT rejects adapters and quantized weights ([dense hybrid SFT](../parallelism/context-parallelism.md#dense-hybrid-sft)).
-Under EP, LoRA targets both attention (via PEFT) and the MoE experts (via native grouped adapters).
+Under EP, LoRA targets both attention (via PEFT) and the MoE experts (via native grouped adapters). The grouped
+adapters apply `alpha/r` to the rank-`r` bottleneck, `(s·xA)B`, rather than to the projection's output, an `[N, r]`
+multiply each way where the output's is `[N, out]`; at the power-of-two scalings the recipes use (`alpha/r = 2`) it is
+the same value bit for bit.
 
 Offline GRPO under CP is full fine-tuning only and rejects every adapter shape; SFT and SMPO keep
 their CP adapter support. Most other configurations take it. The embedding trainer
