@@ -137,7 +137,7 @@ def test_the_family_dispatch(device) -> None:
     assert nemotron_h._document_chunk_scan(**arguments, initial_states=None, **options).dtype == torch.bfloat16
     fp32 = {key: value.float() for key, value in arguments.items()}
     assert nemotron_h._document_chunk_scan(**fp32, initial_states=None, **options).dtype == torch.float32
-    with patch.dict(os.environ, {"HALO_MAMBA2_SCAN_KERNEL": "0"}):
+    with patch.dict(os.environ, {"HALO_MAMBA2_KERNELS": "0"}):
         out = nemotron_h._document_chunk_scan(**arguments, initial_states=None, **options)
     assert out.dtype == torch.float32, "the knob off still took the kernel"
 

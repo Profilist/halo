@@ -17,6 +17,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.env import env_flag
+from halo.kernels.gated_rms_norm import gated_rms_norm
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -128,8 +129,8 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     return (output[:, :length] if pad_size > 0 else output), final_state
 
 
-def uses_triton_mamba2_scan() -> bool:
-    return env_flag("HALO_MAMBA2_SCAN_KERNEL", True)
+def uses_mamba2_kernels() -> bool:
+    return env_flag("HALO_MAMBA2_KERNELS", True)
 
 
 def _triton_scan(*arguments):
@@ -150,7 +151,7 @@ def _triton_scan(*arguments):
     if output is None:
         raise RuntimeError(
             "Nemotron-H's Mamba scan: the checkpoint recompute found no first-pass output to replay, so the first "
-            "pass took another path (the fp32 body, or HALO_MAMBA2_SCAN_KERNEL changed between the passes)."
+            "pass took another path (the fp32 body, or HALO_MAMBA2_KERNELS changed between the passes)."
         )
     return mamba2_chunk_scan(*arguments, output=output)
 
@@ -158,7 +159,7 @@ def _triton_scan(*arguments):
 def _chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
     """The Triton scan where it takes the layer, returning the input's dtype; the fp32 body otherwise, with autocast
     off, as it would run that body's state contractions in bf16."""
-    if uses_triton_mamba2_scan() and supports_triton_chunk_scan(hidden_states, B, chunk_size):
+    if uses_mamba2_kernels() and supports_triton_chunk_scan(hidden_states, B, chunk_size):
         return _triton_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit)
     with torch.autocast(hidden_states.device.type, enabled=False):
         return _grouped_chunk_scan(
@@ -235,26 +236,37 @@ def _document_chunk_scan(
 
 
 def _mamba_layouts(model: nn.Module) -> set[tuple]:
-    """``(device, dtype, heads, head_dim, groups, state, chunk)`` of each CUDA Mamba mixer of ``model``, in the dtype its
-    scan takes: its parameters' where the kernel takes that dtype, else bf16, which mixed precision computes in."""
+    """``(device, dtype, norm dtype, heads, head_dim, groups, state, chunk, norm group, norm eps)`` of each CUDA Mamba
+    mixer of ``model``, in the dtype its scan takes: its parameters' where the kernel takes that dtype, else bf16,
+    which mixed precision computes in."""
     layouts = set()
     for module in model.modules():
         if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and module.D.device.type == "cuda":
             dtype = module.D.dtype if module.D.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
             shape = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size, module.chunk_size)
-            layouts.add((module.D.device, dtype, *shape))
+            norm = (module.norm.group_size, module.norm.variance_epsilon)
+            layouts.add((module.D.device, dtype, module.norm.weight.dtype, *shape, *norm))
     return layouts
 
 
-def warm_mamba2_scan(model: nn.Module) -> None:
-    """Compile the scan kernels each CUDA Mamba mixer of ``model`` runs, so no step compiles one. Rank-local, no
-    collective; a no-op with the knob off or a geometry the kernel does not take."""
-    if not uses_triton_mamba2_scan():
+def warm_mamba2_kernels(model: nn.Module) -> None:
+    """Compile the scan and gated-norm kernels each CUDA Mamba mixer of ``model`` runs, forward and backward, so no step
+    compiles one. Rank-local, no collective; a no-op with the knob off, and the scan's for a geometry it does not
+    take."""
+    if not uses_mamba2_kernels():
         return
-    for device, dtype, heads, head_dim, groups, state, chunk in sorted(_mamba_layouts(model), key=str):
+    for device, dtype, norm_dtype, heads, head_dim, groups, state, chunk, group, eps in sorted(
+        _mamba_layouts(model), key=str
+    ):
         probe = torch.empty(1, 1, heads, head_dim, device=device, dtype=dtype)
         if supports_triton_chunk_scan(probe, probe.new_empty(1, 1, groups, state), chunk):
             warm_mamba2_scan_kernels(device, dtype, heads, head_dim, groups, state, chunk)
+        else:
+            dtype = torch.float32
+        x = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype, requires_grad=True)
+        gate = torch.zeros(1, 2, heads * head_dim, device=device, dtype=probe.dtype, requires_grad=True)
+        weight = torch.ones(heads * head_dim, device=device, dtype=norm_dtype, requires_grad=True)
+        torch.autograd.grad(gated_rms_norm(x, gate, weight, eps, group).float().sum(), (x, gate, weight))
 
 
 def _no_fused_scan(*_args, **_kwargs) -> None:
@@ -284,6 +296,21 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
+
+
+def _patch_gated_norm() -> None:
+    """The gated norm on its kernel where it takes a gate on CUDA: the eager form keeps four fp32 copies of the
+    scan's output for its backward and launches about nine kernels a pass."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if gate is None or not hidden_states.is_cuda or not uses_mamba2_kernels():
+            return original_forward(self, hidden_states, gate)
+        return gated_rms_norm(hidden_states, gate, self.weight, self.variance_epsilon, self.group_size)
+
+    patch_layer_forward(norm_cls, forward)
 
 
 def _require_peft_mamba_target_check():
@@ -374,18 +401,22 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
-    register_kernel_warmup(warm_mamba2_scan)
+    register_kernel_warmup(warm_mamba2_kernels)
     if is_global_main_process():
-        scan = "on the Triton kernel" if uses_triton_mamba2_scan() else "per group in fp32"
+        scan = "on the Triton kernels" if uses_mamba2_kernels() else "per group in fp32"
         logger.info(
-            f"Patched Nemotron-H's Mamba scan ({scan} where it takes the layer) and per document, its time-step "
-            "limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            f"Patched Nemotron-H's Mamba scan and gated norm ({scan} where they take the layer), the scan per "
+            "document, its time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )
