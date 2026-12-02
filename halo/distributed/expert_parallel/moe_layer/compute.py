@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -52,6 +53,10 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+
+    # Whether the expert FFN's output is its down projection's, linear in that projection's input, which leaving an
+    # unused output uncomputed rests on; False for a family that transforms it past the projection.
+    _FFN_ENDS_IN_DOWN_PROJECTION: ClassVar[bool] = True
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -245,9 +250,12 @@ class EPExpertComputeMixin:
 
     @property
     def _supports_output_skip(self) -> bool:
-        """Whether an unused expert output is left uncomputed: at a dispatch group, whose replayed combine ignores it,
-        and off low precision, whose quantized down projection would round the routing weight into its input."""
-        return self.ep_size > 1 and (self._lowp is None or not self._lowp.enabled)
+        """Whether an unused expert output is left uncomputed: where the FFN ends in its down projection, at a dispatch
+        group, whose replayed combine ignores it, and off low precision, whose quantized down projection would round the
+        routing weight into its input."""
+        return (
+            self._FFN_ENDS_IN_DOWN_PROJECTION and self.ep_size > 1 and (self._lowp is None or not self._lowp.enabled)
+        )
 
     def _compute_experts_grouped(
         self,
