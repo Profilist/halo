@@ -45,6 +45,13 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# A forward of at most this many tokens per device is bound by host time, where each group's hooks cost more than the
+# overlap of its gather and reduce saves. Its ZeRO-2 units grow to this many bytes of parameters, which bounds the
+# transient gather buffer and the unsharded gradients a unit holds until its reduce.
+SHORT_FORWARD_TOKENS = 4096
+SHORT_FORWARD_UNIT_BYTES = 1 << 30
+# Nothing overlaps the first unit's gather or the last unit's reduce, so a short forward keeps at least this many units.
+SHORT_FORWARD_MIN_UNITS = 4
 
 
 class IdentityParamSet:
@@ -190,6 +197,15 @@ def _unshard_with_layer(layer: nn.Module, split: list[nn.Module]) -> None:
     layer.register_forward_pre_hook(_pre_forward)
 
 
+def _unit_param_bytes(layer: nn.Module, left_out: "IdentityParamSet", split: list[nn.Module]) -> int:
+    """Bytes this rank's parameters of ``layer`` (a TP shard's local part) bring to its unit's group, in their storage
+    dtype: all but ``left_out`` and its ``split`` groups'."""
+    in_split = IdentityParamSet(p for module in split for p in module.parameters())
+    return sum(
+        to_local(p).numel() * p.element_size() for p in layer.parameters() if p not in left_out and p not in in_split
+    )
+
+
 def _layer_units(
     layers: Sequence[nn.Module],
     splits: list[list[nn.Module]],
@@ -218,8 +234,19 @@ def _layer_units(
     return units
 
 
-def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+def layers_per_shard_group(
+    reshard_after_forward: bool, forward_tokens: int = 0, layer_bytes: int = 0, num_layers: int = 0
+) -> int:
+    """One under ZeRO-3; under ZeRO-2 :data:`LAYERS_PER_UNIT`, or, on a forward of at most
+    :data:`SHORT_FORWARD_TOKENS` declared tokens, as many of ``num_layers`` layers of ``layer_bytes`` parameters (the
+    largest layer's) as :data:`SHORT_FORWARD_UNIT_BYTES` holds, within :data:`SHORT_FORWARD_MIN_UNITS` units and
+    never fewer than the default. ``forward_tokens`` 0 is undeclared."""
+    if reshard_after_forward:
+        return 1
+    if 0 < forward_tokens <= SHORT_FORWARD_TOKENS and layer_bytes > 0:
+        widest = -(-num_layers // SHORT_FORWARD_MIN_UNITS)
+        return max(LAYERS_PER_UNIT, min(SHORT_FORWARD_UNIT_BYTES // layer_bytes, widest))
+    return LAYERS_PER_UNIT
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -331,8 +358,10 @@ def apply_fsdp2_per_layer(
     ignored_params: "IdentityParamSet",
     *,
     layers_per_unit: int | None = None,
+    forward_tokens: int = 0,
 ) -> int:
-    """Apply FSDP2 per unit of consecutive decoder layers, then to the backbone and the root; returns the group count.
+    """Apply FSDP2 per unit of consecutive decoder layers (:func:`layers_per_shard_group` of ``forward_tokens`` unless
+    ``layers_per_unit`` is given), then to the backbone and the root; returns the group count.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
     runs past every trunk layer from the backbone's forward hook, and in a shared group a reshard frees the weights its
     backward reads before the gradient reaches the hidden state that would re-gather them."""
@@ -374,7 +403,17 @@ def apply_fsdp2_per_layer(
         layers = trunk if head is None else [*trunk, head]
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
-        per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        if layers_per_unit is None:
+            width = len(trunk)
+            layer_bytes = max(
+                map(_unit_param_bytes, trunk, left_out[:width], splits[:width]),
+                default=0,
+            )
+            per_unit = layers_per_shard_group(reshard_after_forward, forward_tokens, layer_bytes, width)
+        else:
+            per_unit = layers_per_unit
+        if is_global_main_process():
+            logger.info(f"    - Decoder layers per shard group: {per_unit}")
         layer_calls = module_calls(model)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
@@ -420,6 +459,7 @@ def _apply_fsdp2(
     topology: str,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    forward_tokens: int = 0,
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -433,7 +473,6 @@ def _apply_fsdp2(
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:
@@ -445,6 +484,7 @@ def _apply_fsdp2(
         mp_policy,
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
+        forward_tokens=forward_tokens,
     )
 
     if is_global_main_process():
@@ -506,11 +546,12 @@ def apply_fsdp2_for_dp(
     reshard_after_forward: bool = False,
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
+    forward_tokens: int = 0,
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
     ``ignored_params_replicated`` declares each a whole copy on every DP rank. ``dp_replicate_size > 1`` shards within
-    a domain, replicates across (HSDP)."""
+    a domain, replicates across (HSDP). ``forward_tokens``, the declared tokens per forward, sizes the units."""
     if dp_size <= 1:
         if is_global_main_process():
             logger.info("  Single GPU — skipping FSDP2")
@@ -531,6 +572,7 @@ def apply_fsdp2_for_dp(
         ),
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        forward_tokens=forward_tokens,
     )
     replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)
@@ -548,10 +590,11 @@ def apply_fsdp2_for_tp(
     dp_size: int,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    forward_tokens: int = 0,
 ) -> bool:
     """Wrap the DP dimension of a TP run over ``device_mesh``, the one its params are sharded on; returns whether it
     ran. ``dp_size`` is the caller's ``data_parallel_size``, never ``world // tp_size``. ``ignored_params`` are EP
-    modules, which sync themselves."""
+    modules, which sync themselves. ``forward_tokens``, the declared tokens per forward, sizes the units."""
     if dp_size <= 1:
         logger.info("  DP=1 under TP: no FSDP2 wrap (DTensor and EP sync carry the gradients)")
         return False
@@ -573,6 +616,7 @@ def apply_fsdp2_for_tp(
         topology=f"DP×TP {dp_size}×{device_mesh[MeshDim.TP].size()}",
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        forward_tokens=forward_tokens,
     )
     return True
 

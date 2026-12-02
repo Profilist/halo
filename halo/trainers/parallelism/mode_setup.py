@@ -199,6 +199,7 @@ class ModeSetupMixin:
             fp32_reduce=config.fsdp_reduces_in_fp32,
             dp_size=config.data_parallel_size,
             reshard_after_forward=config.fsdp_reshard_after_forward,
+            forward_tokens=config.forward_token_budget,
         )
 
     def _apply_ep_fsdp2(self) -> None:
@@ -226,6 +227,7 @@ class ModeSetupMixin:
             dp_size=config.data_parallel_size,
             ignored_params=self._fsdp_excluded_params(),
             reshard_after_forward=config.fsdp_reshard_after_forward,
+            forward_tokens=config.forward_token_budget,
         )
 
     def _apply_cp_fsdp2(self) -> None:
@@ -285,6 +287,7 @@ class ModeSetupMixin:
             ignored_params=excluded_params or None,
             dp_group=dp_group,
             reshard_after_forward=config.fsdp_reshard_after_forward,
+            forward_tokens=config.forward_token_budget,
             dp_replicate_size=dp_replicate_size,
             # No expert is distributed, so whatever the wrap leaves out is a whole copy on every DP rank.
             ignored_params_replicated=config.ep_group_size == 1,
