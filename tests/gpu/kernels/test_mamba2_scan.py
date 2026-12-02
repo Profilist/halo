@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The Triton Mamba-2 scan against an fp64 chunked reference: output, final state and every gradient, at Nemotron-H's
-geometries and on ragged lengths, with and without an entering state; repeat calls bit-identical and finite; and the
-Nemotron-H dispatch taking the kernel for bf16 and the fp32 body for fp32."""
+geometries and on ragged lengths, with and without an entering state; repeat calls bit-identical and finite; the
+Nemotron-H dispatch taking the kernel for bf16 and the fp32 body for fp32; and a scoped checkpoint's recompute
+replaying the first pass's output to the same gradients."""
 
 import functools
 import os
@@ -9,9 +10,11 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan
 from halo.models.families import nemotron_h
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
@@ -139,6 +142,37 @@ def test_the_family_dispatch(device) -> None:
     assert out.dtype == torch.float32, "the knob off still took the kernel"
 
 
+def test_the_recompute_replays_the_first_pass(device) -> None:
+    """Under a scoped reentrant checkpoint the recompute takes the first pass's output, and every gradient equals the
+    plain checkpoint's bit for bit."""
+    inputs = _inputs(2, 700, _LIGHTNING, 128, initial=False, device=device)
+    fixed = {"A": inputs["A"], "D": inputs["D"], "dt_bias": inputs["dt_bias"]}
+    options = {"chunk_size": 128, "dt_softplus": True, "dt_limit": (0.0, float("inf")), "return_final_states": False}
+    weights = torch.randn_like(inputs["hidden_states"], dtype=torch.float32)
+    replayed = []
+    stock = nemotron_h.mamba2_chunk_scan
+
+    def spy(*arguments, output=None):
+        replayed.append(output is not None)
+        return stock(*arguments, output=output)
+
+    def layer(hidden_states, dt, B, C):
+        return nemotron_h._document_chunk_scan(hidden_states, dt, B=B, C=C, initial_states=None, **fixed, **options)
+
+    results = []
+    for wrap in (lambda function: function, scoped_checkpoint_func):
+        leaves = [inputs[key].detach().clone().requires_grad_(True) for key in ("hidden_states", "dt", "B", "C")]
+        with patch.object(nemotron_h, "mamba2_chunk_scan", spy):
+            output = wrap(functools.partial(checkpoint, use_reentrant=True))(layer, *leaves)
+            (output.float() * weights).sum().backward()
+        results.append((output.detach(), [leaf.grad for leaf in leaves]))
+    assert replayed == [False, False, False, True], f"replayed per call: {replayed}"
+    (plain, plain_grads), (replay, replay_grads) = results
+    assert torch.equal(plain, replay)
+    for name, ours, theirs in zip(("hidden_states", "dt", "B", "C"), replay_grads, plain_grads, strict=True):
+        assert torch.equal(ours, theirs), f"d{name} moved under the replay"
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba2_scan")
 def run(ctx):
     device = ctx.device
@@ -161,6 +195,9 @@ def run(ctx):
         functools.partial(test_repeat_calls_are_identical, device, _LIGHTNING, 1, 2048),
     )
     record_check(checks, "the_family_dispatch", lambda: test_the_family_dispatch(device))
+    record_check(
+        checks, "the_recompute_replays_the_first_pass", lambda: test_the_recompute_replays_the_first_pass(device)
+    )
     return {"checks": checks}
 
 

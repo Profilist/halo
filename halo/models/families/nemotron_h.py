@@ -19,7 +19,7 @@ from torch import nn
 from halo.env import env_flag
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -132,13 +132,34 @@ def uses_triton_mamba2_scan() -> bool:
     return env_flag("HALO_MAMBA2_SCAN_KERNEL", True)
 
 
+def _triton_scan(*arguments):
+    """Inside a gradient-driven checkpoint the first pass keeps its output and the recompute returns it instead of
+    running the output kernel again. The kept outputs are in the input's dtype, 2 bytes a value at bf16, which keeps
+    every layer's held at once under the transient the kernel saves against the fp32 body in each recompute."""
+    scope = active_recompute_scope()
+    if scope is None or not scope.grad_enabled:
+        return mamba2_chunk_scan(*arguments)
+    cache = scope.slot(_triton_scan, "output")
+    if not scope.is_recompute:
+        output, final_state = mamba2_chunk_scan(*arguments)
+        # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
+        # the checkpoint's backward again from inside itself.
+        cache["output"] = output.detach()
+        return output, final_state
+    output = cache.pop("output", None)
+    if output is None:
+        raise RuntimeError(
+            "Nemotron-H's Mamba scan: the checkpoint recompute found no first-pass output to replay, so the first "
+            "pass took another path (the fp32 body, or HALO_MAMBA2_SCAN_KERNEL changed between the passes)."
+        )
+    return mamba2_chunk_scan(*arguments, output=output)
+
+
 def _chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
     """The Triton scan where it takes the layer, returning the input's dtype; the fp32 body otherwise, with autocast
     off, as it would run that body's state contractions in bf16."""
     if uses_triton_mamba2_scan() and supports_triton_chunk_scan(hidden_states, B, chunk_size):
-        return mamba2_chunk_scan(
-            hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
-        )
+        return _triton_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit)
     with torch.autocast(hidden_states.device.type, enabled=False):
         return _grouped_chunk_scan(
             hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
