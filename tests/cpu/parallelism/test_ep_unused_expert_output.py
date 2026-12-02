@@ -106,6 +106,15 @@ def test_off_a_dispatch_group_or_under_low_precision_the_output_is_computed(fami
         assert torch.equal(unused[name], grad), name
 
 
+def test_an_fp32_expert_bias_leaves_the_unused_output_at_the_run_dtype():
+    """GptOss under fp32_experts keeps fp32 bias masters, which would widen the output; the combine's gradient takes its
+    dtype, and with it the unpermute's backward would launch a binary the warm-up never built."""
+    layer = gemm_layer("gpt_oss", "ep2", "fp32_experts")
+    tokens, experts, weights, counts = routed_receive(layer, ROWS_PER_EXPERT)
+    out = layer._compute_experts(tokens, experts, weights, torch.bfloat16, recv_counts=counts, output_unused=True)
+    assert out.dtype == torch.bfloat16
+
+
 def test_the_gradient_check_fails_without_the_routing_weight_gradient():
     """The negative control: a routing weight detached from the moved scaling loses its gradient."""
     layer = _layer("qwen3_moe", "ep2", "defaults")

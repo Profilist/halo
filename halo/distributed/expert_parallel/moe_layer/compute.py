@@ -203,8 +203,8 @@ class EPExpertComputeMixin:
                     expert_ids = torch.arange(rows, device=device) // rows_per_expert
                     # One pass in the replayed recompute's form, the routing weight scaling the activation.
                     gate_weights = None
-                    if self._skips_unused_output and rows_per_expert == 1:
-                        gate_weights = torch.zeros(rows, device=device, dtype=torch.float32, requires_grad=True)
+                    if self._supports_output_skip and rows_per_expert == 1:
+                        gate_weights = torch.zeros(rows, device=device, dtype=dtype, requires_grad=True)
                     with torch.amp.autocast("cuda", dtype=dtype):
                         out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype, gate_weights=gate_weights)
                     torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
@@ -244,7 +244,7 @@ class EPExpertComputeMixin:
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
     @property
-    def _skips_unused_output(self) -> bool:
+    def _supports_output_skip(self) -> bool:
         """Whether an unused expert output is left uncomputed: at a dispatch group, whose replayed combine ignores it,
         and off low precision, whose quantized down projection would round the routing weight into its input."""
         return self.ep_size > 1 and (self._lowp is None or not self._lowp.enabled)
@@ -266,17 +266,19 @@ class EPExpertComputeMixin:
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
-        if output_unused and self._skips_unused_output:
+        if output_unused and self._supports_output_skip:
+            # The weights at the run dtype, as the unpermute applies them, so the gradients match the computed path's.
             with torch.amp.autocast("cuda", dtype=output_dtype):
                 expert_out = self._grouped_expert_ffn(
                     sorted_tokens,
                     offs,
                     sorted_expert_ids,
                     output_dtype,
-                    gate_weights=sorted_weights,
+                    gate_weights=sorted_weights.to(output_dtype),
                     output_unused=True,
                 )
-            return MoEWeightedUnpermute.apply(expert_out, None, sorted_token_idx, inv_map, True)
+            # An fp32 expert bias (GptOss under fp32_experts) widens the output, whose dtype the combine's gradient takes.
+            return MoEWeightedUnpermute.apply(expert_out.to(output_dtype), None, sorted_token_idx, inv_map, True)
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)

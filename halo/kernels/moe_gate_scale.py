@@ -31,7 +31,8 @@ def _gate_scale_fwd_kernel(
     mask = row_mask[:, None] & (cols < width)[None, :]
     h = tl.load(hidden_ptr + rows[:, None] * hidden_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     if RELU_SQUARED:
-        h = tl.maximum(h, 0.0)
+        # A comparison keeps NaN, which tl.maximum would turn into 0.
+        h = tl.where(h < 0, 0.0, h)
         h = h * h
     w = tl.load(weight_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
     out = (h * w[:, None]).to(out_ptr.dtype.element_ty)
@@ -64,7 +65,7 @@ def _gate_scale_bwd_kernel(
         g = tl.load(grad_ptr + rows[:, None] * grad_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         h = tl.load(hidden_ptr + rows[:, None] * hidden_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         if RELU_SQUARED:
-            r = tl.maximum(h, 0.0)
+            r = tl.where(h < 0, 0.0, h)
             activated = r * r
             grad_h = g * w[:, None] * (2.0 * r)
         else:

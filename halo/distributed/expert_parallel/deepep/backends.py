@@ -43,9 +43,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The token dtypes DeepEP's 2-byte transport carries.
-_WIRE_DTYPES = (torch.bfloat16, torch.float16)
-
 # ``warn_once`` scope of the knob warnings: every MoE layer builds its own backend.
 _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
@@ -311,8 +308,10 @@ class _ElasticBackend(DeepEPBackend):
         if built:
             self._log_built(self._arena.capacity, deterministic)
             if self._needs_pad:
-                # Before the first dispatch, so no rank compiles inside DeepEP's barrier; 2-byte tokens only.
-                warm_row_pad_kernel(d.hidden_dim, self._padded_hidden, current_device(), _WIRE_DTYPES)
+                # Before the first dispatch, so no rank compiles inside DeepEP's barrier, at each dtype of DeepEP's
+                # 2-byte transport.
+                dtypes = (torch.bfloat16, torch.float16)
+                warm_row_pad_kernel(d.hidden_dim, self._padded_hidden, current_device(), dtypes)
 
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""

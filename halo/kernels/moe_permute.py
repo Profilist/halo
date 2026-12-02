@@ -157,11 +157,12 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         if weights is not None:
             weights = weights.contiguous()
         ctx.weight_grad = weights is not None and ctx.needs_input_grad[1]
-        saved_out = expert_out.contiguous() if ctx.weight_grad else None
-        ctx.save_for_backward(saved_out, weights, sorted_token_idx.contiguous())
+        if ctx.weight_grad or not output_unused:
+            expert_out = expert_out.contiguous()
+        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
         if output_unused:
             return expert_out.new_empty((inv_map.shape[0], expert_out.shape[-1]))
-        return gather_reduce_rows(expert_out.contiguous(), inv_map, weights)
+        return gather_reduce_rows(expert_out, inv_map, weights)
 
     @staticmethod
     def backward(ctx, grad_out):

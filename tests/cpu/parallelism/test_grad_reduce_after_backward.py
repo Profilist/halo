@@ -62,6 +62,20 @@ def _worker(rank: int, segments: int, reentrant: bool, params: int, cap_bytes: i
         torch.testing.assert_close(weight.grad, reference / WORLD_SIZE, rtol=1e-5, atol=1e-5)
 
 
+def _outside_backward_worker(rank: int) -> None:
+    grad = _rank_input(rank, 0)
+    reference = grad.clone()
+    dist.all_reduce(reference)
+    reduce_grad_after_backward(grad, divisor=WORLD_SIZE, fp32=True)
+    assert not grad_reduce._pending_grads, "a reduce outside a backward has no backward to wait for"
+    torch.testing.assert_close(grad, reference / WORLD_SIZE, rtol=1e-5, atol=1e-5)
+
+
+def test_outside_a_backward_the_reduce_finishes_in_place():
+    """A hook driven by hand, as the EP bitwise harness probes one, has no backward to finish it."""
+    run_gloo_ranks(_outside_backward_worker, WORLD_SIZE)
+
+
 @pytest.mark.parametrize(
     ("segments", "reentrant", "params", "cap_bytes"),
     (
