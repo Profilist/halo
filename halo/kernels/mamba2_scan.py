@@ -19,8 +19,6 @@ _MIN_DOT = 16
 _CHUNKS = (64, 128)
 _MAX_HEAD_DIM = 128
 _MAX_STATE = 256
-# Compute capability majors the tiles were swept on for NaN and repeatability: Hopper, and Blackwell's SM100 and SM103.
-_SWEPT_MAJORS = (9, 10)
 # CUDA's limit on a launch grid's second and third axes, which take the batch.
 MAX_GRID_YZ = 65535
 # Heads one program of the time-step kernels takes: four programs per chunk at 64 heads.
@@ -44,10 +42,15 @@ class _Tiles(NamedTuple):
     passing_warps: int
 
 
-# Pinned, as no autotuning may run inside a training step: 200k forward and backward calls at the release's shapes on
-# B200 and H100 gave no call differing from the first and no non-finite value. The dCB kernel holds one fp32 tile of its
-# rows by the chunk per live value, so half the rows keep them in registers.
-_TILES = _Tiles(rows=64, warps=4, dcb_rows=32, dcb_warps=4, dx_warps=8, db_warps=8, passing_block=256, passing_warps=2)
+# Pinned per compute capability major (Hopper, and Blackwell's SM100 and SM103), the GPUs the scan is offered on, as no
+# autotuning may run inside a training step: 200k forward and backward calls at the release's shapes on B200 and on H100
+# gave no call differing from the first and no non-finite value. The dCB kernel holds one fp32 tile of its rows by the
+# chunk per live value, so half the rows keep them in registers; Hopper's dx kernel runs 1.6x slower at eight warps,
+# Blackwell's 1.3x faster.
+_TILES = {
+    9: _Tiles(rows=64, warps=4, dcb_rows=32, dcb_warps=4, dx_warps=4, db_warps=4, passing_block=256, passing_warps=2),
+    10: _Tiles(rows=64, warps=4, dcb_rows=32, dcb_warps=4, dx_warps=8, db_warps=8, passing_block=256, passing_warps=2),
+}
 
 
 class SavedChunkScan(NamedTuple):
@@ -76,6 +79,15 @@ def _softplus(value):
     return tl.where(value > _SOFTPLUS_THRESHOLD, value, libdevice.log1p(tl.exp(value)))
 
 
+@triton.jit
+def _load_decay_rate(a_ptr, heads_, in_head, LOG_A: tl.constexpr):
+    """``A`` per head in fp32, from ``A_log`` as ``-exp(A_log)`` where ``LOG_A``."""
+    a = tl.load(a_ptr + heads_, mask=in_head, other=0.0).to(tl.float32)
+    if LOG_A:
+        a = -libdevice.exp(a)
+    return a
+
+
 @triton.jit(do_not_specialize=["length", "chunks"])
 def _time_step_fwd_kernel(
     dt_ptr,
@@ -91,6 +103,7 @@ def _time_step_fwd_kernel(
     dt_max,
     HAS_BIAS: tl.constexpr,
     SOFTPLUS: tl.constexpr,
+    LOG_A: tl.constexpr,
     CHUNK: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -108,7 +121,7 @@ def _time_step_fwd_kernel(
     if SOFTPLUS:
         dt = _softplus(dt)
     dt = tl.where(in_seq[:, None], tl.minimum(tl.maximum(dt, dt_min), dt_max), 0.0)
-    a = tl.load(a_ptr + heads_, mask=in_head, other=0.0).to(tl.float32)
+    a = _load_decay_rate(a_ptr, heads_, in_head, LOG_A)
     cumsum = tl.cumsum(dt * a[None, :], axis=0)
     out = (batch * heads + heads_[None, :]) * (chunks * CHUNK) + steps[:, None]
     tl.store(dt_out_ptr + out, dt, mask=in_head[None, :])
@@ -764,12 +777,14 @@ def _time_step_bwd_kernel(
     dt_max,
     HAS_BIAS: tl.constexpr,
     SOFTPLUS: tl.constexpr,
+    LOG_A: tl.constexpr,
     CHUNK: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ROW_TILES: tl.constexpr,
 ):
     """Gathers ``d(A·dt)`` per step, each term summed where its decays depend on the step, then the raw time step's
-    gradient through the clamp and softplus, and this chunk's parts of ``dA`` and ``d dt_bias``."""
+    gradient through the clamp and softplus, and this chunk's parts of ``dA`` (of ``dA_log = dA·A`` where ``LOG_A``)
+    and ``d dt_bias``."""
     chunk, batch, head_block = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
     local = tl.arange(0, CHUNK)
     steps = chunk * CHUNK + local
@@ -788,11 +803,14 @@ def _time_step_bwd_kernel(
     last = (batch * heads + heads_) * chunks + chunk
     dcumsum += tl.load(dlast_ptr + last, mask=in_head, other=0.0)[None, :]
     dt = tl.load(dt_ptr + offset, mask=mask, other=0.0)
-    a = tl.load(a_ptr + heads_, mask=in_head, other=0.0).to(tl.float32)
+    a = _load_decay_rate(a_ptr, heads_, in_head, LOG_A)
     ddt = tl.load(ddt_x_ptr + offset, mask=mask, other=0.0) + a[None, :] * dcumsum
     ddt = tl.where(in_seq[:, None], ddt, 0.0)
     out = (batch * chunks + chunk) * heads + heads_
-    tl.store(da_ptr + out, tl.sum(dt * dcumsum, axis=0), mask=in_head)
+    da = tl.sum(dt * dcumsum, axis=0)
+    if LOG_A:
+        da *= a
+    tl.store(da_ptr + out, da, mask=in_head)
     rows = batch * length + steps
     raw_mask = in_seq[:, None] & in_head[None, :]
     raw = tl.load(dt_raw_ptr + rows[:, None] * stride_dt_row + heads_[None, :], mask=raw_mask, other=0.0)
@@ -826,7 +844,7 @@ def supports_triton_scan(device: torch.device, dtype: torch.dtype, chunk_size: i
     tiles were swept on, and a chunk, head and state those tiles hold."""
     return (
         device.type == "cuda"
-        and torch.cuda.get_device_capability(device)[0] in _SWEPT_MAJORS
+        and torch.cuda.get_device_capability(device)[0] in _TILES
         and dtype in _DOT_DTYPES
         and chunk_size in _CHUNKS
         and _MIN_DOT <= head_dim <= _MAX_HEAD_DIM
@@ -842,15 +860,18 @@ def supports_triton_chunk_scan(hidden_states: torch.Tensor, B: torch.Tensor, chu
     )
 
 
-def chunk_scan_forward(x, dt_raw, A, B, C, D, dt_bias, initial_states, chunk, softplus, dt_limit, output):
-    """The scan's kernels on prepared inputs (any row stride, contiguous last axes, batch rows that merge; fp32 ``A``,
-    ``D``, ``dt_bias`` and entering state). Returns the output, or ``output`` itself when given, the fp32 final state
-    and what the backward reads."""
+def chunk_scan_forward(
+    x, dt_raw, A, B, C, D, dt_bias, initial_states, chunk, softplus, dt_limit, output, log_a: bool = False
+):
+    """The scan's kernels on prepared inputs (any row stride, contiguous last axes, batch rows that merge; ``A``, or
+    ``A_log`` where ``log_a``, ``D``, ``dt_bias`` and the entering state read in fp32). Returns the output, or ``output``
+    itself when given, the fp32 final state and what the backward reads."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
     padded = chunks * chunk
-    rows = min(_TILES.rows, chunk)
+    tiles = _TILES[torch.cuda.get_device_capability(x.device)[0]]
+    rows = min(tiles.rows, chunk)
     block_p, block_n = triton.next_power_of_2(head_dim), triton.next_power_of_2(state)
     heads_per_group = heads // groups
     fp32 = {"device": x.device, "dtype": torch.float32}
@@ -859,25 +880,25 @@ def chunk_scan_forward(x, dt_raw, A, B, C, D, dt_bias, initial_states, chunk, so
     block_h = min(_TIME_STEP_HEADS, triton.next_power_of_2(heads))
     _time_step_fwd_kernel[(chunks, batch, triton.cdiv(heads, block_h))](
         dt_raw, dt_bias, A, dt, cumsum, length, chunks, heads, dt_raw.stride(1), float(dt_limit[0]),
-        float(dt_limit[1]), HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, CHUNK=chunk, BLOCK_H=block_h,
-        num_warps=4,
+        float(dt_limit[1]), HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, LOG_A=log_a, CHUNK=chunk,
+        BLOCK_H=block_h, num_warps=4,
     )  # fmt: skip
     cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
     _cb_fwd_kernel[(groups, chunks, batch)](
         C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
-        STATE=state, BLOCK_N=block_n, num_warps=_TILES.warps, num_stages=1,
+        STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
     )  # fmt: skip
     states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
     _chunk_state_fwd_kernel[(heads, chunks, batch)](
         x, B, dt, cumsum, states, length, chunks, heads, x.stride(1), x.stride(2), B.stride(1), B.stride(2),
         HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-        BLOCK_N=block_n, num_warps=_TILES.warps, num_stages=1,
+        BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
     )  # fmt: skip
     final = torch.empty(batch, heads, head_dim, state, **fp32)
     size = head_dim * state
-    _state_passing_fwd_kernel[(triton.cdiv(size, _TILES.passing_block), heads, batch)](
-        states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size, BLOCK=_TILES.passing_block,
-        HAS_INITIAL=initial_states is not None, num_warps=_TILES.passing_warps, num_stages=1,
+    _state_passing_fwd_kernel[(triton.cdiv(size, tiles.passing_block), heads, batch)](
+        states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size, BLOCK=tiles.passing_block,
+        HAS_INITIAL=initial_states is not None, num_warps=tiles.passing_warps, num_stages=1,
     )  # fmt: skip
     if output is not None:
         return output, final, SavedChunkScan(dt, cumsum, cb, states)
@@ -885,29 +906,45 @@ def chunk_scan_forward(x, dt_raw, A, B, C, D, dt_bias, initial_states, chunk, so
     _chunk_out_fwd_kernel[(heads, chunks * (chunk // rows), batch)](
         x, C, cb, states, dt, cumsum, D, y, length, chunks, heads, groups, x.stride(1), x.stride(2), C.stride(1),
         C.stride(2), HAS_D=D is not None, HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim,
-        STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=_TILES.warps, num_stages=1,
+        STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps, num_stages=1,
     )  # fmt: skip
     return y, final, SavedChunkScan(dt, cumsum, cb, states)
 
 
 def chunk_scan_backward(
-    dy, dfinal, x, dt_raw, A, B, C, D, dt_bias, initial_states, scan, chunk, softplus, dt_limit, gradients=None
+    dy,
+    dfinal,
+    x,
+    dt_raw,
+    A,
+    B,
+    C,
+    D,
+    dt_bias,
+    initial_states,
+    scan,
+    chunk,
+    softplus,
+    dt_limit,
+    gradients=None,
+    log_a: bool = False,
 ):
     """The scan's backward kernels on :func:`chunk_scan_forward`'s inputs and saved state. ``gradients`` takes ``dx``,
     ``ddt``, ``dB`` and ``dC`` in views laid out as the forward's inputs, in place of new tensors. Returns the gradients
-    of ``x, dt, A, B, C, D, dt_bias, initial_states``."""
+    of ``x, dt, A`` (``A_log`` where ``log_a``) ``, B, C, D, dt_bias, initial_states``."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
     padded = chunks * chunk
-    rows = min(_TILES.rows, chunk)
+    tiles = _TILES[torch.cuda.get_device_capability(x.device)[0]]
+    rows = min(tiles.rows, chunk)
     row_tiles = chunk // rows
-    dcb_rows = min(_TILES.dcb_rows, chunk)
+    dcb_rows = min(tiles.dcb_rows, chunk)
     dcb_tiles = chunk // dcb_rows
     block_p, block_n = triton.next_power_of_2(head_dim), triton.next_power_of_2(state)
     heads_per_group = heads // groups
     size = head_dim * state
-    state_blocks = triton.cdiv(size, _TILES.passing_block)
+    state_blocks = triton.cdiv(size, tiles.passing_block)
     fp32 = {"device": x.device, "dtype": torch.float32}
     dy = dy.contiguous()
     dfinal = None if dfinal is None else dfinal.contiguous()
@@ -916,14 +953,14 @@ def chunk_scan_backward(
     _entering_state_bwd_kernel[(heads, chunks, batch)](
         dy, C, scan.cumsum, dstates, length, chunks, heads, C.stride(1), C.stride(2),
         HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-        BLOCK_N=block_n, num_warps=_TILES.warps, num_stages=1,
+        BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
     )  # fmt: skip
     dlast = torch.empty(batch, heads, chunks, state_blocks, **fp32)
     dinitial = None if initial_states is None else torch.empty(batch, heads, head_dim, state, **fp32)
     _state_passing_bwd_kernel[(state_blocks, heads, batch)](
         dstates, scan.states, scan.cumsum, dfinal, dinitial, dlast, chunks, heads, CHUNK=chunk, SIZE=size,
-        BLOCK=_TILES.passing_block, HAS_DFINAL=dfinal is not None, HAS_INITIAL=initial_states is not None,
-        num_warps=_TILES.passing_warps, num_stages=1,
+        BLOCK=tiles.passing_block, HAS_DFINAL=dfinal is not None, HAS_INITIAL=initial_states is not None,
+        num_warps=tiles.passing_warps, num_stages=1,
     )  # fmt: skip
 
     if gradients is None:
@@ -941,7 +978,7 @@ def chunk_scan_backward(
         x, B, dy, scan.cb, dstates, scan.dt, scan.cumsum, D, dx, ddt_x, dstate_cumsum, dd, length, chunks, heads,
         groups, x.stride(1), x.stride(2), B.stride(1), B.stride(2), dx.stride(1), HAS_D=D is not None,
         HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-        BLOCK_N=block_n, ROWS=rows, num_warps=_TILES.dx_warps, num_stages=1,
+        BLOCK_N=block_n, ROWS=rows, num_warps=tiles.dx_warps, num_stages=1,
     )  # fmt: skip
 
     dcb = torch.empty_like(scan.cb)
@@ -949,19 +986,19 @@ def chunk_scan_backward(
     _dcb_bwd_kernel[(groups, chunks * dcb_tiles, batch)](
         x, dy, scan.cb, scan.dt, scan.cumsum, dcb, dintra, length, chunks, heads, groups, x.stride(1), x.stride(2),
         HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p, ROWS=dcb_rows,
-        num_warps=_TILES.dcb_warps, num_stages=1,
+        num_warps=tiles.dcb_warps, num_stages=1,
     )  # fmt: skip
     dout_cumsum = torch.empty_like(ddt_x)
     _dc_bwd_kernel[(groups, chunks * row_tiles, batch)](
         C, B, dy, dcb, scan.states, scan.cumsum, dC, dout_cumsum, length, chunks, heads, groups, C.stride(1),
         C.stride(2), B.stride(1), B.stride(2), dC.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk,
-        HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=_TILES.warps,
+        HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps,
         num_stages=1,
     )  # fmt: skip
     _db_bwd_kernel[(groups, chunks * row_tiles, batch)](
         x, C, dcb, dstates, scan.dt, scan.cumsum, dB, length, chunks, heads, groups, x.stride(1), x.stride(2),
         C.stride(1), C.stride(2), dB.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim,
-        STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=_TILES.db_warps, num_stages=1,
+        STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.db_warps, num_stages=1,
     )  # fmt: skip
 
     da = torch.empty(batch, chunks, heads, **fp32)
@@ -970,7 +1007,8 @@ def chunk_scan_backward(
     _time_step_bwd_kernel[(chunks, batch, triton.cdiv(heads, block_h))](
         dt_raw, dt_bias, A, scan.dt, ddt_x, dstate_cumsum, dout_cumsum, dintra, dlast.sum(-1), ddt_raw, da, dbias,
         length, chunks, heads, dt_raw.stride(1), ddt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]),
-        HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, CHUNK=chunk, BLOCK_H=block_h, ROW_TILES=dcb_tiles,
+        HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, LOG_A=log_a, CHUNK=chunk, BLOCK_H=block_h,
+        ROW_TILES=dcb_tiles,
         num_warps=4,
     )  # fmt: skip
     dD = None if D is None else dd.sum((0, 1, 2)).to(D.dtype)
@@ -1026,7 +1064,7 @@ def mamba2_chunk_scan(
     groups = B.shape[2]
     if not supports_triton_chunk_scan(hidden_states, B, chunk_size):
         raise ValueError(
-            f"mamba2_chunk_scan takes bf16 or fp16 inputs on compute capability {_SWEPT_MAJORS}, chunk in {_CHUNKS}, "
+            f"mamba2_chunk_scan takes bf16 or fp16 inputs on compute capability {tuple(_TILES)}, chunk in {_CHUNKS}, "
             f"head_dim and state in [{_MIN_DOT}, {_MAX_HEAD_DIM}] and [{_MIN_DOT}, {_MAX_STATE}], not "
             f"{hidden_states.dtype} on {hidden_states.device}, chunk {chunk_size}, head_dim {head_dim}, state "
             f"{B.shape[-1]}: run the eager scan."

@@ -69,8 +69,6 @@ def _gated_norm_bwd_kernel(
     stride_dout,
     stride_x,
     stride_gate,
-    stride_dx,
-    stride_dgate,
     HIDDEN: tl.constexpr,
     GROUP: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -100,53 +98,13 @@ def _gated_norm_bwd_kernel(
         dnormed = (dout * weight[None, :]).to(x.dtype).to(tl.float32)
         dgated = rstd[:, None] * (dnormed - normed * (tl.sum(dnormed * normed, axis=1) / GROUP)[:, None])
         tl.store(
-            dx_ptr + row[:, None] * stride_dx + col[None, :],
+            dx_ptr + row[:, None] * HIDDEN + col[None, :],
             (dgated * gate * sigmoid).to(dx_ptr.dtype.element_ty),
             mask=mask,
         )
         dgate = dgated * xf * sigmoid * (1.0 + gate * (1.0 - sigmoid))
-        tl.store(
-            dgate_ptr + row[:, None] * stride_dgate + col[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask
-        )
+        tl.store(dgate_ptr + row[:, None] * HIDDEN + col[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
     tl.store(dweight_ptr + program.to(tl.int64) * HIDDEN + col, dweight, mask=in_group)
-
-
-def gated_rms_norm_forward(
-    x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float, group: int, out_dtype: torch.dtype
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The kernel on ``[rows, hidden]`` views with contiguous features, fp32 ``weight``. Returns the contiguous output
-    and the fp32 ``rstd [rows, hidden // group]`` the backward reads."""
-    rows, hidden = x.shape
-    out = torch.empty(rows, hidden, device=x.device, dtype=out_dtype)
-    rstd = torch.empty(rows, hidden // group, device=x.device, dtype=torch.float32)
-    _gated_norm_fwd_kernel[(triton.cdiv(rows, _ROWS), hidden // group)](
-        x, gate, weight, out, rstd, rows, x.stride(0), gate.stride(0), eps, HIDDEN=hidden, GROUP=group,
-        BLOCK=triton.next_power_of_2(group), ROWS=_ROWS, num_warps=_WARPS,
-    )  # fmt: skip
-    return out, rstd
-
-
-def gated_rms_norm_backward(
-    dout: torch.Tensor,
-    x: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor,
-    rstd: torch.Tensor,
-    group: int,
-    dx: torch.Tensor,
-    dgate: torch.Tensor,
-) -> torch.Tensor:
-    """Writes the gradients of ``x`` and ``gate`` into ``dx`` and ``dgate``, ``[rows, hidden]`` views with contiguous
-    features as every argument; returns the fp32 weight gradient."""
-    rows, hidden = x.shape
-    programs = triton.cdiv(rows, _BWD_ROWS * _BWD_STEPS)
-    dweight = torch.empty(programs, hidden, device=x.device, dtype=torch.float32)
-    _gated_norm_bwd_kernel[(programs, hidden // group)](
-        dout, x, gate, weight, rstd, dx, dgate, dweight, rows, dout.stride(0), x.stride(0), gate.stride(0),
-        dx.stride(0), dgate.stride(0), HIDDEN=hidden, GROUP=group, BLOCK=triton.next_power_of_2(group),
-        ROWS=_BWD_ROWS, STEPS=_BWD_STEPS, num_warps=_BWD_WARPS,
-    )  # fmt: skip
-    return dweight.sum(0)
 
 
 def _rows_of(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
@@ -160,22 +118,35 @@ class _GatedRMSNorm(torch.autograd.Function):
     def forward(ctx, x, gate, weight, eps, group, out_dtype):
         hidden = x.shape[-1]
         x_rows, gate_rows = _rows_of(x, hidden), _rows_of(gate, hidden)
-        out, rstd = gated_rms_norm_forward(x_rows, gate_rows, weight, eps, group, out_dtype)
+        rows = x_rows.shape[0]
+        out = torch.empty(x.shape, device=x.device, dtype=out_dtype)
+        rstd = torch.empty(rows, hidden // group, device=x.device, dtype=torch.float32)
+        grid = (triton.cdiv(rows, _ROWS), hidden // group)
+        _gated_norm_fwd_kernel[grid](
+            x_rows, gate_rows, weight, out, rstd, rows, x_rows.stride(0), gate_rows.stride(0), eps, HIDDEN=hidden,
+            GROUP=group, BLOCK=triton.next_power_of_2(group), ROWS=_ROWS, num_warps=_WARPS,
+        )  # fmt: skip
         ctx.save_for_backward(x_rows, gate_rows, weight, rstd)
         ctx.shapes = (x.shape, gate.shape, group)
-        return out.view(x.shape)
+        return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dout):
         x_rows, gate_rows, weight, rstd = ctx.saved_tensors
         x_shape, gate_shape, group = ctx.shapes
-        dx = torch.empty(x_rows.shape, device=dout.device, dtype=x_rows.dtype)
-        dgate = torch.empty(gate_rows.shape, device=dout.device, dtype=gate_rows.dtype)
-        dweight = gated_rms_norm_backward(
-            _rows_of(dout, x_rows.shape[1]), x_rows, gate_rows, weight, rstd, group, dx, dgate
-        )
-        return dx.view(x_shape), dgate.view(gate_shape), dweight, None, None, None
+        rows, hidden = x_rows.shape
+        dout = _rows_of(dout, hidden)
+        dx = torch.empty(x_shape, device=dout.device, dtype=x_rows.dtype)
+        dgate = torch.empty(gate_shape, device=dout.device, dtype=gate_rows.dtype)
+        programs = triton.cdiv(rows, _BWD_ROWS * _BWD_STEPS)
+        dweight = torch.empty(programs, hidden, device=dout.device, dtype=torch.float32)
+        _gated_norm_bwd_kernel[(programs, hidden // group)](
+            dout, x_rows, gate_rows, weight, rstd, dx, dgate, dweight, rows, dout.stride(0), x_rows.stride(0),
+            gate_rows.stride(0), HIDDEN=hidden, GROUP=group, BLOCK=triton.next_power_of_2(group),
+            ROWS=_BWD_ROWS, STEPS=_BWD_STEPS, num_warps=_BWD_WARPS,
+        )  # fmt: skip
+        return dx, dgate, dweight.sum(0).to(weight.dtype), None, None, None
 
 
 def gated_rms_norm(
@@ -191,6 +162,7 @@ def gated_rms_norm(
             f"of group_size: got x {tuple(x.shape)} on {x.device}, gate {tuple(gate.shape)}, weight "
             f"{tuple(weight.shape)}, group_size {group_size}."
         )
-    # The weight goes in as fp32, so its storage dtype selects no kernel; the output keeps the eager form's dtype.
+    # The output keeps the eager form's dtype; the weight's own dtype selects a kernel variant, both of which the mixer's
+    # warm-up compiles (the weight as stored and cast to the compute dtype).
     out_dtype = torch.promote_types(weight.dtype, x.dtype)
-    return _GatedRMSNorm.apply(x, gate, weight.float().contiguous(), eps, group_size, out_dtype)
+    return _GatedRMSNorm.apply(x, gate, weight.contiguous(), eps, group_size, out_dtype)

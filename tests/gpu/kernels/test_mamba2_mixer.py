@@ -43,7 +43,6 @@ _OUTPUT_TOL = 1.5e-2
 _GRAD_TOL = 3e-2
 _REPEATS = 30
 _SEED = 0
-_PARAMETERS = ("conv_weight", "conv_bias", "A", "D", "dt_bias", "norm_weight")
 
 
 def _inputs(batch, length, geometry, device, conv_width=4):
@@ -60,14 +59,15 @@ def _inputs(batch, length, geometry, device, conv_width=4):
         "projected": projected,
         "conv_weight": randn(channels, 1, conv_width, scale=0.5).bfloat16(),
         "conv_bias": randn(channels, scale=0.1).bfloat16(),
-        "A": -torch.exp(torch.linspace(-4.0, 2.5, geometry.heads, device=device)),
+        # Decays from barely any over a row to most of one chunk's worth per step, as the scan's test spans them.
+        "A_log": torch.linspace(-4.0, 2.5, geometry.heads, device=device).bfloat16(),
         "D": randn(geometry.heads).bfloat16(),
         "dt_bias": randn(geometry.heads, scale=0.5).bfloat16(),
         "norm_weight": randn(geometry.inner, scale=0.1, shift=1.0).bfloat16(),
     }
 
 
-def _unfused(projected, conv_weight, conv_bias, A, D, dt_bias, norm_weight, geometry):
+def _unfused(projected, conv_weight, conv_bias, A_log, D, dt_bias, norm_weight, geometry):
     """The kernels the mixer ran before: causal-conv1d, the scan on split views, the gated norm."""
     batch, length, _ = projected.shape
     inner, width = geometry.inner, geometry.groups * geometry.state
@@ -77,7 +77,7 @@ def _unfused(projected, conv_weight, conv_bias, A, D, dt_bias, norm_weight, geom
     y, _ = mamba2_chunk_scan(
         x.reshape(batch, length, geometry.heads, geometry.head_dim),
         dt,
-        A,
+        -torch.exp(A_log.float()),
         B.reshape(batch, length, geometry.groups, geometry.state),
         C.reshape(batch, length, geometry.groups, geometry.state),
         geometry.chunk,
@@ -90,15 +90,15 @@ def _unfused(projected, conv_weight, conv_bias, A, D, dt_bias, norm_weight, geom
     return gated_rms_norm(y.reshape(batch, length, inner), gate, norm_weight, _NORM_EPS, inner // geometry.groups)
 
 
-def _fused(projected, conv_weight, conv_bias, A, D, dt_bias, norm_weight, geometry):
+def _fused(projected, conv_weight, conv_bias, A_log, D, dt_bias, norm_weight, geometry):
     batch, length, _ = projected.shape
-    y, gate = mamba2_conv_scan(projected, conv_weight, conv_bias, A, D, dt_bias, geometry)
+    y, gate = mamba2_conv_scan(projected, conv_weight, conv_bias, A_log, D, dt_bias, geometry)
     group = geometry.inner // geometry.groups
     return gated_rms_norm(y.reshape(batch, length, -1), gate, norm_weight, _NORM_EPS, group)
 
 
-def _fp64(projected, conv_weight, conv_bias, A, D, dt_bias, norm_weight, geometry):
-    reference = (projected, conv_weight, conv_bias, A, D, dt_bias, norm_weight, geometry)
+def _fp64(projected, conv_weight, conv_bias, A_log, D, dt_bias, norm_weight, geometry):
+    reference = (projected, conv_weight, conv_bias, -torch.exp(A_log.double()), D, dt_bias, norm_weight, geometry)
     return mamba2_mixer_reference(*reference, geometry.inner // geometry.groups, _NORM_EPS)
 
 

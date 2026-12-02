@@ -272,7 +272,10 @@ def _takes_fused_path(mixer: nn.Module, hidden_states: torch.Tensor, cache, atte
         and mixer.activation in ("silu", "swish")
         and _hook_free(mixer.conv1d)
         # The parameters the kernels read take the variant the load-time warm-up compiles in the compute dtype.
-        and all(parameter.dtype == hidden_states.dtype for parameter in (mixer.conv1d.weight, mixer.D, mixer.dt_bias))
+        and all(
+            parameter.dtype == hidden_states.dtype
+            for parameter in (mixer.conv1d.weight, mixer.A_log, mixer.D, mixer.dt_bias)
+        )
         and uses_mamba2_kernels()
         and not torch.is_autocast_enabled(hidden_states.device.type)
         and supports_mamba2_conv_scan(
@@ -292,7 +295,7 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
         projected,
         mixer.conv1d.weight,
         mixer.conv1d.bias,
-        -torch.exp(mixer.A_log.float()),
+        mixer.A_log,
         mixer.D,
         mixer.dt_bias,
         _geometry(mixer),

@@ -88,7 +88,7 @@ def _scan_views(rows: torch.Tensor, geometry: Mamba2Geometry) -> tuple[torch.Ten
 
 class _ConvScan(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, projected, conv_weight, conv_bias, A, D, dt_bias, output, geometry):
+    def forward(ctx, projected, conv_weight, conv_bias, A_log, D, dt_bias, output, geometry):
         batch, length, _ = projected.shape
         inner, channels = geometry.inner, geometry.conv_channels
         conv_out = torch.empty(batch, length, channels, device=projected.device, dtype=projected.dtype)
@@ -98,9 +98,9 @@ class _ConvScan(torch.autograd.Function):
         x, B, C = _scan_views(conv_out, geometry)
         dt = projected[..., inner + channels :]
         y, _, saved = chunk_scan_forward(
-            x, dt, A, B, C, D, dt_bias, None, geometry.chunk, True, geometry.dt_limit, output
+            x, dt, A_log, B, C, D, dt_bias, None, geometry.chunk, True, geometry.dt_limit, output, log_a=True
         )
-        ctx.save_for_backward(projected, conv_out, conv_weight, conv_bias, A, D, dt_bias, *saved)
+        ctx.save_for_backward(projected, conv_out, conv_weight, conv_bias, A_log, D, dt_bias, *saved)
         ctx.geometry = geometry
         ctx.set_materialize_grads(False)
         return y, projected[..., :inner]
@@ -108,7 +108,7 @@ class _ConvScan(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy, dgate):
-        projected, conv_out, conv_weight, conv_bias, A, D, dt_bias, *saved = ctx.saved_tensors
+        projected, conv_out, conv_weight, conv_bias, A_log, D, dt_bias, *saved = ctx.saved_tensors
         geometry = ctx.geometry
         batch, length, _ = projected.shape
         inner, channels = geometry.inner, geometry.conv_channels
@@ -118,9 +118,9 @@ class _ConvScan(torch.autograd.Function):
             dy = projected.new_zeros(batch, length, geometry.heads, geometry.head_dim)
         x, B, C = _scan_views(conv_out, geometry)
         dx, dB, dC = _scan_views(dconv_out, geometry)
-        _, _, dA, _, _, dD, ddt_bias, _ = chunk_scan_backward(
-            dy, None, x, projected[..., inner + channels :], A, B, C, D, dt_bias, None, SavedChunkScan(*saved),
-            geometry.chunk, True, geometry.dt_limit, ScanGradients(dx, ddt, dB, dC),
+        _, _, dA_log, _, _, dD, ddt_bias, _ = chunk_scan_backward(
+            dy, None, x, projected[..., inner + channels :], A_log, B, C, D, dt_bias, None, SavedChunkScan(*saved),
+            geometry.chunk, True, geometry.dt_limit, ScanGradients(dx, ddt, dB, dC), log_a=True,
         )  # fmt: skip
         # Allocated once the scan's backward has released its state, as the eager path's joined gradient is.
         dprojected = torch.empty_like(projected)
@@ -139,7 +139,7 @@ class _ConvScan(torch.autograd.Function):
         )
         dconv_weight = dconv_weight.reshape(conv_weight.shape).to(conv_weight.dtype)
         dconv_bias = None if dconv_bias is None else dconv_bias.to(conv_bias.dtype)
-        return dprojected, dconv_weight, dconv_bias, dA, dD, ddt_bias, None, None
+        return dprojected, dconv_weight, dconv_bias, dA_log, dD, ddt_bias, None, None
 
 
 def supports_mamba2_conv_scan(
@@ -158,25 +158,26 @@ def mamba2_conv_scan(
     projected: torch.Tensor,
     conv_weight: torch.Tensor,
     conv_bias: torch.Tensor | None,
-    A: torch.Tensor,
+    A_log: torch.Tensor,
     D: torch.Tensor,
     dt_bias: torch.Tensor,
     geometry: Mamba2Geometry,
     output: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """From the contiguous projection ``[batch, length, gate | x | B | C | dt]``: ``silu(conv(x, B, C))``, then the
-    chunked scan with softplussed, clamped time steps from no entering state, as transformers' Mamba-2 mixers compute
-    them. ``conv_weight [channels, 1, width]`` and ``conv_bias`` as ``nn.Conv1d`` holds them; ``A``, ``D``, ``dt_bias
-    [heads]``, each read in fp32 whatever its dtype, which selects the kernel variant. Returns the scan's output
-    ``[batch, length, heads, head_dim]`` in the projection's dtype, or ``output``, a first pass's output of the same
-    inputs, in its place, and the gate ``[batch, length, heads * head_dim]``, a view of the projection whose gradient
-    the backward writes beside the others. Raises on a layout or geometry :func:`supports_mamba2_conv_scan` refuses."""
+    chunked scan with softplussed, clamped time steps from no entering state and ``A = -exp(A_log)`` in fp32, as
+    transformers' Mamba-2 mixers compute them. ``conv_weight [channels, 1, width]`` and ``conv_bias`` as ``nn.Conv1d``
+    holds them; ``A_log``, ``D``, ``dt_bias [heads]``; each parameter is read in fp32, and its dtype selects the kernel
+    variant. Returns the scan's output ``[batch, length, heads, head_dim]`` in the projection's dtype, or ``output``, a
+    first pass's output of the same inputs, in its place, and the gate ``[batch, length, heads * head_dim]``, a view of
+    the projection whose gradient the backward writes beside the others. Raises on a layout or geometry
+    :func:`supports_mamba2_conv_scan` refuses."""
     batch, length, width = projected.shape
     channels = geometry.conv_channels
     expected = {
         "projected": (width, geometry.inner + channels + geometry.heads),
         "conv_weight": (tuple(conv_weight.shape[:2]), (channels, 1)),
-        "A, D, dt_bias": ({tuple(value.shape) for value in (A, D, dt_bias)}, {(geometry.heads,)}),
+        "A_log, D, dt_bias": ({tuple(value.shape) for value in (A_log, D, dt_bias)}, {(geometry.heads,)}),
     }
     mismatched = {name: pair for name, pair in expected.items() if pair[0] != pair[1]}
     if conv_bias is not None and conv_bias.shape != (channels,):
@@ -196,7 +197,9 @@ def mamba2_conv_scan(
             f"mamba2_conv_scan does not take {projected.dtype} on {projected.device} for {geometry} and a conv "
             f"{conv_weight.shape[-1]} wide: run the mixer's eager path."
         )
-    parameters = [None if value is None else value.contiguous() for value in (conv_weight, conv_bias, A, D, dt_bias)]
+    parameters = [
+        None if value is None else value.contiguous() for value in (conv_weight, conv_bias, A_log, D, dt_bias)
+    ]
     return _ConvScan.apply(projected, *parameters, output, geometry)
 
 
@@ -212,7 +215,7 @@ def warm_mamba2_conv_scan(
     parameters = [
         torch.randn(channels, 1, conv_width, dtype=dtype, **options),
         torch.randn(channels, dtype=dtype, **options) if conv_bias else None,
-        (-torch.rand(geometry.heads, device=device)).requires_grad_(True),
+        torch.randn(geometry.heads, dtype=dtype, **options),
         torch.randn(geometry.heads, dtype=dtype, **options),
         torch.randn(geometry.heads, dtype=dtype, **options),
     ]
