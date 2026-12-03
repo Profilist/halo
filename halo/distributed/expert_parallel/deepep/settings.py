@@ -23,3 +23,9 @@ DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
 EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 8192)
 # The expert weight-gradient GEMMs computed while the dispatch's backward combine transfers, not before it.
 EP_WGRAD_OVERLAP = env_flag("HALO_EP_WGRAD_OVERLAP", True)
+# A forward of at most HALO_CHECKPOINT_GRAPH_TOKENS tokens per rank dispatches with its receive counts kept on the
+# device, the receive sized for the worst case: no host wait per layer, and the layer can replay as a CUDA graph.
+EP_SYNC_FREE_DISPATCH = env_flag("HALO_EP_SYNC_FREE_DISPATCH", True)
+# The block of an EP layer that dispatches sync-free replays its reentrant checkpoint as CUDA graphs, as the Mamba and
+# attention blocks do up to HALO_CHECKPOINT_GRAPH_TOKENS tokens.
+EP_CHECKPOINT_GRAPHS = env_flag("HALO_EP_CHECKPOINT_GRAPHS", True)

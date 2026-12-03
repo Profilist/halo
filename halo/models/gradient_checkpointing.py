@@ -75,6 +75,11 @@ class RecomputeScope:
             slots.append({})
         return slots[index]
 
+    def held(self) -> list:
+        """Every value the passes have cached so far, for a caller that keeps them alive past the scope (a CUDA graph's
+        first pass, whose results its backward graph reads)."""
+        return [value for slots in self._slots.values() for slot in slots for value in slot.values()]
+
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
         if self._pass == 1:

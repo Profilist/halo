@@ -14,7 +14,11 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
-from halo.distributed.expert_parallel.deepep.settings import EP_OVERLAP_MIN_TOKENS
+from halo.distributed.expert_parallel.deepep.settings import (
+    EP_CHECKPOINT_GRAPHS,
+    EP_OVERLAP_MIN_TOKENS,
+    EP_SYNC_FREE_DISPATCH,
+)
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
@@ -24,7 +28,9 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_optional_flag
 from halo.hardware import current_device
-from halo.models.gradient_checkpointing import active_recompute_scope, output_sum
+from halo.models.checkpoint_graphs import CollectiveGraphHooks, graph_tokens
+from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
+from halo.models.moe.balancing import has_expert_load_token_weights
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -70,6 +76,10 @@ class EPMoELayerBase(
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
+
+    # Whether the family registers its block graph-safe (``register_graph_safe_layer``), so short forwards dispatch with
+    # the receive counts on the device and the block replays its reentrant checkpoint as CUDA graphs.
+    _CHECKPOINT_GRAPHS: ClassVar[bool] = False
 
     # Whether the block adds this layer's output to its residual stream as the block's output, with no op reading its
     # value in between: a reentrant recompute, whose backward reads only that output's graph, then leaves the routed +
@@ -354,9 +364,10 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        sync_free = self.dispatches_sync_free(flat.shape[0])
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
+                flat, experts, weights, owner=self, sync_free=sync_free
             )
 
         with self._perf("ep.expert_compute"):
@@ -366,6 +377,7 @@ class EPMoELayerBase(
                 recv_topk_weights,
                 input_dtype,
                 recv_counts=recv_counts,
+                valid_rows=self.dispatcher.valid_receive_rows(handle) if sync_free else None,
                 output_unused=self.dispatcher.is_combine_input_unused(),
             )
 
@@ -378,6 +390,61 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def collective_graph_hooks(self) -> CollectiveGraphHooks | None:
+        """How this layer's block replays its reentrant checkpoint as CUDA graphs (``HALO_EP_CHECKPOINT_GRAPHS``), or
+        None where it cannot: without a sync-free dispatch, or with its experts sharded by FSDP2. Every parameter of an
+        EP layer is left out of FSDP2, so the graphs read them in place."""
+        if not (EP_CHECKPOINT_GRAPHS and EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device()):
+            return None
+        return CollectiveGraphHooks(
+            group=self.dispatcher.dispatch_group,
+            prepare=self._prepare_graph_call,
+            state=self._graph_mutated_state,
+            scope=RecomputeScope,
+            pinned=frozenset(id(param) for param in self.parameters()),
+        )
+
+    def checkpoint_graph_refusal(self) -> str | None:
+        """Why a call of this layer's block runs its eager checkpoint, or None: state a graph would bake in."""
+        if self.collective_graph_hooks() is None:
+            return "a dispatch that reads its receive counts on the host"
+        if self._forced_topk_indices is not None:
+            return "routing replay"
+        if self._capture_routing:
+            return "routing capture"
+        if self._expert_lora_attrs:
+            return "expert adapters, which a reference forward turns off"
+        if has_expert_load_token_weights():
+            return "expert load weighted per token"
+        return None
+
+    def _prepare_graph_call(self, tokens: int) -> tuple[int, int]:
+        """The dispatch's per-forward collective; the transport buffer and expert-load counter a capture bakes in."""
+        buffer = self.dispatcher.prepare_dispatch(tokens, self.top_k)
+        return id(buffer), id(getattr(self, "expert_load_counter", None))
+
+    def _graph_mutated_state(self) -> list[torch.Tensor]:
+        counter = getattr(self, "expert_load_counter", None)
+        return [] if counter is None else [counter]
+
+    def dispatches_sync_free(self, tokens: int) -> bool:
+        """Whether a forward of ``tokens`` tokens on this rank dispatches without waiting for its receive counts: the
+        short forwards a graph-replaying block captures, which are bound by the host."""
+        return EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device() and tokens <= graph_tokens()
+
+    def _dispatch_stays_on_device(self) -> bool:
+        """A family whose block replays as CUDA graphs, at a dispatch group, on the grouped bf16 path DeepEP V2 feeds
+        with device-side counts, its experts out of FSDP2."""
+        return (
+            self._CHECKPOINT_GRAPHS
+            and self.ep_size > 1
+            and self.dispatcher.supports_sync_free
+            and self._use_grouped_mm
+            and self.expert_tp_size == 1
+            and not self.ep_config.experts_fsdp_managed
+            and (self._lowp is None or not self._lowp.enabled)
+        )
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

@@ -243,10 +243,19 @@ class DeepEPBackend(ABC):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
 
+    # Whether the dispatch can keep its receive counts on the device (``dispatch_forward(sync_free=True)``).
+    SUPPORTS_SYNC_FREE: bool = False
+
     @abstractmethod
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free: bool = False):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
-        host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
+        host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1. With
+        ``sync_free`` the host waits for nothing: the receive is sized for the most any rank can send, the rows past
+        :meth:`valid_receive_rows` hold garbage, and ``recv_counts`` is None."""
+
+    def valid_receive_rows(self, handle) -> torch.Tensor:
+        """The received row count of a sync-free dispatch, as a one-element int32 CUDA tensor."""
+        raise NotImplementedError(f"{type(self).__name__} has no sync-free dispatch")
 
     @abstractmethod
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under: Callable[[], None] | None = None):
@@ -271,6 +280,8 @@ class DeepEPBackend(ABC):
 class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
     256 on the wire and sliced back before results re-enter autograd."""
+
+    SUPPORTS_SYNC_FREE = True
 
     _arena: _ElasticArena | None
 
@@ -367,7 +378,7 @@ class _ElasticBackend(DeepEPBackend):
             f"{det_info}"
         )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
             self._pad(x),
             topk_idx=topk_idx,
@@ -376,9 +387,14 @@ class _ElasticBackend(DeepEPBackend):
             num_max_tokens_per_rank=self._arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
+            do_cpu_sync=not sync_free,
         )
-        recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
+        recv_counts = None if sync_free else tuple(handle.num_recv_tokens_per_expert_list)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    def valid_receive_rows(self, handle) -> torch.Tensor:
+        # Inclusive prefix sum over the source ranks: its last element is every row received.
+        return handle.psum_num_recv_tokens_per_scaleup_rank[-1:]
 
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
@@ -483,7 +499,9 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
+        if sync_free:
+            raise NotImplementedError("The legacy V1 buffer has no sync-free dispatch")
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )

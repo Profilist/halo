@@ -1,0 +1,140 @@
+#!/usr/bin/env python
+"""Nemotron-H's EP MoE blocks replayed as CUDA graphs under the scoped reentrant checkpoint, their dispatch keeping the
+receive counts on the device: over steps of fresh routings with an optimizer step between them, every loss, gradient
+and expert-load count equals the eager checkpoint's on the same sync-free dispatch bit for bit, and the host-synced
+dispatch's to the loss checks' tolerance; the MoE blocks replay from the second step. Ranks whose second calls differ
+in shape capture on none of them and keep the eager checkpoint, with no rank left in a collective.
+
+The negative control replays the forward graph of one step's first pass for the next step's input, which the loss check
+must catch.
+"""
+
+import contextlib
+from unittest import mock
+
+import torch
+from transformers.trainer_utils import enable_full_determinism
+
+from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models import checkpoint_graphs
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from tests.common.ep_reference import random_token_batch
+from tests.common.harness import gpu_test_main
+from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+SEED = 42
+BATCH, SEQ = 2, 128
+STEPS = 6
+BIAS_SCALE = 0.05
+# The kit's loss check at step 1, for the host-synced dispatch, whose grouped GEMMs take other tile shapes.
+LOSS_REL_TOL = 1e-2
+
+
+def _model(ctx):
+    torch.manual_seed(SEED)
+    model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"]).to(ctx.device, torch.bfloat16)
+    apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
+    generator = torch.Generator().manual_seed(SEED)
+    for _, layer in named_ep_layers(model):
+        if layer.enable_bias_balancing():
+            layer.balancing_biases = (torch.randn(layer.num_experts, generator=generator) * BIAS_SCALE).to(ctx.device)
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    return model.train()
+
+
+def _moe_nodes(outputs) -> list[str]:
+    return [type(output.grad_fn).__name__ for output in outputs]
+
+
+def _train(ctx, mode: str, *, seq_by_step=None, control: bool = False):
+    """``mode``: ``graphs`` (sync-free dispatch, MoE blocks graphed), ``sync_free`` (sync-free dispatch, eager) or
+    ``synced`` (host-synced dispatch, eager). Per step: the loss, the gradients, the expert-load counts and the MoE
+    blocks' backward nodes."""
+    records = []
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", mode == "graphs"))
+        stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", mode != "synced"))
+        model = _model(ctx)
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3, foreach=False)
+        moe_blocks = [block for block in model.model.layers if isinstance(block.mixer, ep_layer.EPMoELayerBase)]
+        vocab = model.get_input_embeddings().num_embeddings
+        for step in range(STEPS):
+            seq = seq_by_step(step) if seq_by_step is not None else SEQ
+            ids, labels = random_token_batch(vocab, BATCH, seq, ctx.device, SEED + step)
+            outputs = []
+            hooks = [
+                block.register_forward_hook(lambda _m, _a, out, sink=outputs: sink.append(out)) for block in moe_blocks
+            ]
+            if control and step == STEPS - 1:
+                # The last step replays with the previous batch's hidden states left in the graphs' static inputs.
+                stack.enter_context(
+                    mock.patch.object(checkpoint_graphs._CapturedLayer, "_load", lambda self, call: None)
+                )
+            loss = model(input_ids=ids, labels=labels).loss
+            for hook in hooks:
+                hook.remove()
+            loss.backward()
+            counts = [layer.expert_load_counter.clone() for _, layer in named_ep_layers(model)]
+            records.append(
+                {
+                    "loss": loss.detach(),
+                    "grads": {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None},
+                    "counts": counts,
+                    "nodes": _moe_nodes(outputs),
+                }
+            )
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            for _, layer in named_ep_layers(model):
+                layer.expert_load_counter.zero_()
+    return records
+
+
+def _differing(a: dict, b: dict) -> list[str]:
+    if a.keys() != b.keys():
+        return sorted(a.keys() ^ b.keys())
+    return [name for name in a if not torch.equal(a[name], b[name])]
+
+
+@gpu_test_main(exact_world_size=2, prefix="ep_checkpoint_graphs")
+def run(ctx):
+    enable_full_determinism(SEED)
+    checks, metrics = {}, {}
+    graphs = _train(ctx, "graphs")
+    eager = _train(ctx, "sync_free")
+    synced = _train(ctx, "synced")
+    for step, (g, e, s) in enumerate(zip(graphs, eager, synced, strict=True)):
+        differing = _differing(g["grads"], e["grads"])
+        same_counts = all(torch.equal(a, b) for a, b in zip(g["counts"], e["counts"], strict=True))
+        rel = abs(g["loss"].item() - s["loss"].item()) / abs(s["loss"].item())
+        log(
+            f"step {step + 1}: loss graphs {g['loss'].item():.6f} eager {e['loss'].item():.6f} synced "
+            f"{s['loss'].item():.6f}; {len(differing)} gradients differ {differing[:3]}; counts equal {same_counts}; "
+            f"MoE nodes {g['nodes']}"
+        )
+        checks[f"step{step + 1}_loss_matches_eager_bitwise"] = torch.equal(g["loss"], e["loss"])
+        checks[f"step{step + 1}_grads_match_eager_bitwise"] = not differing
+        checks[f"step{step + 1}_expert_load_matches_eager"] = same_counts
+        checks[f"step{step + 1}_loss_matches_synced_dispatch"] = rel <= LOSS_REL_TOL
+        expected = "CheckpointFunctionBackward" if step == 0 else "_GraphedCheckpointBackward"
+        checks[f"step{step + 1}_moe_blocks_{'eager' if step == 0 else 'replay'}"] = bool(g["nodes"]) and all(
+            node == expected for node in g["nodes"]
+        )
+        checks[f"step{step + 1}_eager_runs_eager"] = all(node == "CheckpointFunctionBackward" for node in e["nodes"])
+        metrics[f"step{step + 1}_loss_rel_vs_synced"] = rel
+    # Rank 1's second call is shorter: no rank captures, and every step completes.
+    differ = _train(ctx, "graphs", seq_by_step=lambda step: SEQ // 2 if step == 1 and ctx.rank == 1 else SEQ)
+    checks["differing_second_calls_capture_on_no_rank"] = all(
+        node == "CheckpointFunctionBackward" for record in differ for node in record["nodes"]
+    )
+    control = _train(ctx, "graphs", control=True)
+    checks["control_stale_inputs_fail_the_loss_check"] = not torch.equal(control[-1]["loss"], eager[-1]["loss"])
+    return {"checks": checks, "metrics": metrics}
+
+
+if __name__ == "__main__":
+    run()

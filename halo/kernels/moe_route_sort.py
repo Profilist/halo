@@ -1,5 +1,6 @@
 """Expert-sorted routing for the grouped-GEMM MoE compute. On CUDA a counting sort in three Triton launches, sized by
-the dispatch's host-side receive counts or, at ``ep_size`` 1, by every slot; off CUDA the torch construction."""
+the dispatch's host-side receive counts, by every slot at ``ep_size`` 1, or by every slot of a receive whose valid row
+count stays on the device; off CUDA the torch construction."""
 
 from __future__ import annotations
 
@@ -24,15 +25,28 @@ NONLOCAL_EXPERT_ID_MESSAGE = (
 
 
 @triton.jit
-def _block_slots(experts_ptr, n_rows, n_local, TOP_K: tl.constexpr, K_PAD: tl.constexpr, ROWS: tl.constexpr):
-    # This program's ROWS rows as ROWS * K_PAD lanes in slot order; lanes past TOP_K or the last row hold no slot.
+def _block_slots(
+    experts_ptr,
+    valid_rows_ptr,
+    n_rows,
+    n_local,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    ROWS: tl.constexpr,
+    DEVICE_ROWS: tl.constexpr,
+):
+    # This program's ROWS rows as ROWS * K_PAD lanes in slot order; lanes past TOP_K or the last row hold no slot. With
+    # DEVICE_ROWS the rows from the count at valid_rows_ptr on are padding: in the tensors, holding no local slot.
     lane = tl.arange(0, ROWS * K_PAD)
     row = tl.program_id(0).to(tl.int64) * ROWS + lane // K_PAD
     k = lane % K_PAD
     exists = (row < n_rows) & (k < TOP_K)
     slot = row * TOP_K + k
-    expert = tl.load(experts_ptr + slot, mask=exists, other=-1)
-    local = exists & (expert >= 0) & (expert < n_local)
+    read = exists
+    if DEVICE_ROWS:
+        read = exists & (row < tl.load(valid_rows_ptr))
+    expert = tl.load(experts_ptr + slot, mask=read, other=-1)
+    local = read & (expert >= 0) & (expert < n_local)
     return lane, slot, exists, expert, local
 
 
@@ -40,6 +54,7 @@ def _block_slots(experts_ptr, n_rows, n_local, TOP_K: tl.constexpr, K_PAD: tl.co
 @triton.jit(do_not_specialize=["n_rows"])
 def _histogram_kernel(
     experts_ptr,
+    valid_rows_ptr,
     hist_ptr,
     n_rows,
     n_local,
@@ -47,9 +62,12 @@ def _histogram_kernel(
     K_PAD: tl.constexpr,
     ROWS: tl.constexpr,
     E_PAD: tl.constexpr,
+    DEVICE_ROWS: tl.constexpr,
 ):
     # hist[b, e] = the local slots of block b routed to expert e.
-    _, _, _, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
+    _, _, _, expert, local = _block_slots(
+        experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS, DEVICE_ROWS
+    )
     counts = tl.histogram(tl.where(local, expert, 0).to(tl.int32), E_PAD, mask=local)
     tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
 
@@ -85,6 +103,7 @@ def _scan_kernel(
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
 def _place_kernel(
     experts_ptr,
+    valid_rows_ptr,
     weights_ptr,
     shift_ptr,
     dest_ptr,
@@ -100,8 +119,11 @@ def _place_kernel(
     ROWS: tl.constexpr,
     E_PAD: tl.constexpr,
     LANE_BITS: tl.constexpr,
+    DEVICE_ROWS: tl.constexpr,
 ):
-    lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
+    lane, slot, exists, expert, local = _block_slots(
+        experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS, DEVICE_ROWS
+    )
     pid = tl.program_id(0).to(tl.int64)
     # The block's slots by expert, in slot order within one: (expert, lane) packed in one int64 and sorted, the
     # non-local slots keyed past every expert. A sorted lane's position is its index ``lane``.
@@ -130,7 +152,12 @@ class _CountingSort(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None,
     ):
         n_rows, top_k = experts.shape
         device = experts.device
@@ -145,19 +172,26 @@ class _CountingSort(torch.autograd.Function):
         offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
         ok = torch.empty(1, dtype=torch.int32, device=device)
         dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
-        sorted_token_idx = torch.empty(n_valid, dtype=torch.long, device=device)
-        sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
-        sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+        # Under a device row count the local slots fill only a prefix: zeros past it keep the row indices in range and
+        # the routing weights finite for kernels that run over every position.
+        alloc = torch.empty if valid_rows is None else torch.zeros
+        sorted_token_idx = alloc(n_valid, dtype=torch.long, device=device)
+        sorted_weights = alloc(n_valid, dtype=weights.dtype, device=device)
+        sorted_expert_ids = alloc(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
-        block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+        block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad, "DEVICE_ROWS": valid_rows is not None}
+        rows_ptr = offs if valid_rows is None else valid_rows
+        _histogram_kernel[(n_blocks,)](experts, rows_ptr, hist, n_rows, num_local_experts, **block)
         _scan_kernel[(1,)](
             hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
         )
-        # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-        torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
+        # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short. A
+        # device row count sizes them for every slot and expects the padding's ids off the local range.
+        if valid_rows is None:
+            torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
         _place_kernel[(n_blocks,)](
             experts,
+            rows_ptr,
             weights,
             shift,
             dest,
@@ -181,21 +215,25 @@ class _CountingSort(torch.autograd.Function):
     @staticmethod
     def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
         if sorted_weights_grad is None:
-            return None, None, None, None
+            return None, None, None, None, None
         (dest,) = ctx.saved_tensors
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None
+        return grad.view(ctx.weights_shape), None, None, None, None
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
 # that change every step.
 @torch.compiler.disable
 def _counting_sort(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    valid_rows: torch.Tensor | None = None,
 ):
-    return _CountingSort.apply(weights, experts, num_local_experts, counts)
+    return _CountingSort.apply(weights, experts, num_local_experts, counts, valid_rows)
 
 
 def _argsort_routing(
@@ -228,27 +266,38 @@ def _argsort_routing(
 
 
 def sort_routing_by_expert(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    valid_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
     ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
-    local; a size that disagrees with the ids trips a device-side assert. On CUDA nothing is read back and the kernels
-    take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort picks kernels
-    by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the pinned pool. Both
-    paths return the same integers in the same order."""
+    local; a size that disagrees with the ids trips a device-side assert. ``valid_rows``, a one-element int32 CUDA
+    tensor in place of ``counts``, marks the rows from it on as padding: the outputs then hold every slot, the local
+    ones first, zeros after ``offs[-1]``. On CUDA nothing is read back and the kernels take only unspecialized launch
+    scalars, so one compile serves every receive, where the torch argsort picks kernels by slot count. A per-sort copy
+    of the counts would stage through a pinned host block and grow the pinned pool. Both paths return the same integers
+    in the same order."""
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+    if valid_rows is not None and (counts is not None or not experts.is_cuda):
+        raise ValueError("A device row count replaces the host counts and takes the CUDA sort")
     if experts.is_cuda:
-        return _counting_sort(experts, weights, num_local_experts, counts)
+        return _counting_sort(experts, weights, num_local_experts, counts, valid_rows)
     return _argsort_routing(experts, weights, num_local_experts, counts)
 
 
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
-    """Sort one synthetic receive forward and backward with grad enabled; one call covers every receive size, with
-    counts or without. The ids and weights carry the dtypes the expert compute is handed: int64 (DeepEP's
+    """Sort one synthetic receive forward and backward with grad enabled, under host counts and under a device row
+    count; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed: int64 (DeepEP's
     ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts to it)."""
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
     sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
+    torch.autograd.grad(sorted_weights.sum(), weights)
+    valid_rows = torch.ones(1, dtype=torch.int32, device=device)
+    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)

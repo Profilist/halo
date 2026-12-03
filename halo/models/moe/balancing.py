@@ -262,6 +262,10 @@ def expert_load_token_weights(weights: torch.Tensor | None) -> Iterator[None]:
         _expert_load_weights.reset(token)
 
 
+def has_expert_load_token_weights() -> bool:
+    return _expert_load_weights.get() is not None
+
+
 def resolve_expert_load_weights(indices: torch.Tensor) -> torch.Tensor | None:
     weights = _expert_load_weights.get()
     if weights is None:

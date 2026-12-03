@@ -80,6 +80,8 @@ def _step(ctx, family: str, checkpointing: bool | None, *, overlap: bool, contro
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(ep_layer, "_SHARED_OVERLAP", None if overlap else False))
         stack.enter_context(mock.patch.object(ep_layer, "EP_OVERLAP_MIN_TOKENS", 0))
+        # The host-synced dispatch the overlaps run on from 8,192 tokens, eager: these rows are below the graphs' budget.
+        stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", False))
         stack.enter_context(mock.patch.object(dispatcher, "EP_WGRAD_OVERLAP", overlap))
         stack.enter_context(mock.patch.object(dispatcher, "EP_OVERLAP_MIN_TOKENS", 0))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.quack))

@@ -265,15 +265,23 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None = None,
         output_unused: bool = False,
     ) -> torch.Tensor:
         """Grouped GEMM when enabled and non-empty, else the per-expert loop. ``experts``/``weights`` are
         ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1.
-        ``output_unused``: the caller reads only the output's gradient path, which the grouped path may then build
-        without computing the output."""
-        if self._use_grouped_mm and tokens.shape[0] > 0:
+        ``valid_rows`` replaces them for a sync-free receive (grouped path only): the received row count on the
+        device, the rows past it padding whose output rows hold zeros. ``output_unused``: the caller reads only the
+        output's gradient path, which the grouped path may then build without computing the output."""
+        if valid_rows is not None or (self._use_grouped_mm and tokens.shape[0] > 0):
             return self._compute_experts_grouped(
-                tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+                tokens,
+                experts,
+                weights,
+                output_dtype,
+                recv_counts=recv_counts,
+                valid_rows=valid_rows,
+                output_unused=output_unused,
             )
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
@@ -294,18 +302,19 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None = None,
         output_unused: bool = False,
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``. With the output unused the routing weight scales the
         activation instead, as ``(w·a)·W = w·(a·W)``: the backward then reads neither the down projection's output nor
         the unpermute's, so neither is computed."""
-        if self._runs_quack_expert_ffn(tokens, experts, output_dtype, recv_counts):
+        if valid_rows is None and self._runs_quack_expert_ffn(tokens, experts, output_dtype, recv_counts):
             return self._compute_experts_quack(
                 tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
             )
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
+            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts, valid_rows=valid_rows)
         )
         if output_unused and self._supports_output_skip:
             # The weights at the run dtype, as the unpermute applies them, so the gradients match the computed path's.
@@ -410,13 +419,15 @@ class EPExpertComputeMixin:
         weights: torch.Tensor,
         *,
         recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None = None,
     ):
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
-        counts size the sort, so it reads nothing back from the device."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        counts size the sort, or under ``valid_rows`` every slot does, the rows past ``offs[-1]`` left to padding that
+        the GEMMs skip and nothing gathers back; either way it reads nothing back from the device."""
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 and valid_rows is None else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
+            experts, weights, self.experts_per_rank, counts, valid_rows
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.

@@ -76,13 +76,13 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     """DeepEP dispatch; its backward is a combine. The handle and receive counts pass through as non-tensor outputs."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
+    def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, sync_free):
         x = x.contiguous()
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
-            x, topk_idx, topk_weights
+            x, topk_idx, topk_weights, sync_free=sync_free
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -92,7 +92,7 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle, grad_recv_counts):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None
+        return grad_x, None, grad_topk_weights, None, None
 
 
 class DeepEPCombineFunction(torch.autograd.Function):
@@ -181,11 +181,24 @@ class DeepEPDispatcher:
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
-    def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
+    @property
+    def supports_sync_free(self) -> bool:
+        return self.backend is not None and self.backend.SUPPORTS_SYNC_FREE
+
+    def dispatch(
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        owner: nn.Module,
+        sync_free: bool = False,
+    ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
-        DeepEP dispatch invalidates the original backward's handle and corrupts every gradient."""
+        DeepEP dispatch invalidates the original backward's handle and corrupts every gradient. ``sync_free``: see
+        :meth:`DeepEPBackend.dispatch_forward`."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -211,7 +224,7 @@ class DeepEPDispatcher:
             return (*replayed, slot["recv_counts"])
         self._ensure_buffer(x.shape[0], topk_idx.shape[1])
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
-            x, topk_idx, topk_weights, self
+            x, topk_idx, topk_weights, self, sync_free
         )
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
@@ -224,6 +237,16 @@ class DeepEPDispatcher:
                 recv_counts=recv_counts,
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    def prepare_dispatch(self, num_tokens: int, num_topk: int) -> object:
+        """COLLECTIVE over the EP group, once per forward: build or grow the buffer a dispatch of ``num_tokens`` tokens
+        by ``num_topk`` experts takes, as the dispatch does first; returns that buffer."""
+        self._ensure_buffer(num_tokens, num_topk)
+        return self.backend.buffer
+
+    def valid_receive_rows(self, handle) -> torch.Tensor:
+        """A sync-free dispatch's received row count, on the device."""
+        return self.backend.valid_receive_rows(handle)
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""

@@ -27,6 +27,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # ``NemotronHBlock`` adds the MoE's output to its residual and returns the sum.
     _OUTPUT_IS_RESIDUAL_TERM = True
 
+    # The Nemotron-H patches register ``NemotronHBlock`` graph-safe.
+    _CHECKPOINT_GRAPHS = True
+
     # ``NemotronHTopkRouter`` computes its logits in fp32 from the bf16 weight; ``linear_fp32`` keeps that on the
     # tensor cores.
     _LINEAR_FP32_ROUTER = True
