@@ -16,7 +16,9 @@ from halo.kernels.moe_permute import gather_reduce_rows
 
 # quack activation names, by the activation Halo detects on the experts.
 EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
-_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
+# Opt-in: on 8x B200 a full Lightning step hit an illegal memory access in a varlen-K weight-gradient launch of this
+# path's warm-up (third MoE layer, one row per expert), which no one- or two-GPU run reproduced.
+EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", False)
 # Below this many rows per expert on average a layer keeps torch's grouped GEMMs: quack builds a launch plan per new
 # operand shape, which every routing is, ~0.5 ms of host time per layer step, more than the GPU time it saves there
 # (0.07 ms at ~380 rows on a B200, 0.14 ms at ~1.5k, 0.5 ms at ~3k), and short rows are bound by host time.
@@ -98,9 +100,9 @@ def _configs(capability: tuple[int, int]) -> dict | None:
 
 
 def supports_quack_expert_ffn(device: torch.device, activation: str | None) -> bool:
-    """Whether :func:`expert_ffn` runs here: a CUDA device with pinned configs (SM100/SM103), quack installed, an
-    activation it fuses, and ``HALO_EP_QUACK_EXPERT_FFN`` on."""
-    if not _ENABLED or activation not in EXPERT_FFN_ACTIVATIONS or device.type != "cuda":
+    """Whether :func:`expert_ffn` can run here: a CUDA device with pinned configs (SM100/SM103), quack installed and an
+    activation it fuses."""
+    if activation not in EXPERT_FFN_ACTIVATIONS or device.type != "cuda":
         return False
     return _quack() is not None and _configs(torch.cuda.get_device_capability(device)) is not None
 

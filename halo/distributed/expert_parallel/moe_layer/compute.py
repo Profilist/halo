@@ -18,6 +18,7 @@ from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_expert_ffn import (
+    EXPERT_FFN_ENABLED,
     EXPERT_FFN_MIN_ROWS_PER_GROUP,
     expert_ffn,
     supports_quack_expert_ffn,
@@ -179,7 +180,8 @@ class EPExpertComputeMixin:
             return
         self._expert_kernels_warmed = True
         self._quack_expert_ffn = (
-            grouped
+            EXPERT_FFN_ENABLED
+            and grouped
             and dtype == torch.bfloat16
             and not self.ep_config.experts_fsdp_managed
             and supports_quack_expert_ffn(device, self._expert_ffn_activation)

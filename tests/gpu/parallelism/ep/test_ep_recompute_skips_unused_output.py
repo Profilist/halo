@@ -2,8 +2,8 @@
 """A reentrant recompute of an EP layer, whose replayed combine never reads the expert output, builds the output's
 backward without computing it: no down-projection GEMM runs, and the loss and every gradient match the same step
 without checkpointing. A non-reentrant recompute refills the original graph, so it computes the output as before.
-GEMMs are counted on torch's grouped path and on the quack expert FFN, which Nemotron-H takes on B200/B300 here at
-any receive size.
+GEMMs are counted on torch's grouped path and on the quack expert FFN, which Nemotron-H takes here on B200/B300, opted
+in at any receive size.
 
 The negative control drops the routing weight's gradient from the recompute's activation scaling (the quack FFN's
 routing weights), which the gradient check must catch.
@@ -85,6 +85,7 @@ def _step(ctx, family: str, checkpointing: bool | None, *, control: bool = False
     ids, labels = random_token_batch(model.get_input_embeddings().num_embeddings, BATCH, SEQ, ctx.device, SEED)
     counter = _GroupedGemmCounter()
     with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", True))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         if control:
             for module in GATE_SCALE_IMPORTERS:
