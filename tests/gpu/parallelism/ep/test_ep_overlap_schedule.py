@@ -2,7 +2,7 @@
 """An EP layer's compute beside DeepEP: the expert weight gradients wait for the dispatch's backward and run while its
 combine transfers, and the shared expert runs on its side stream, built after the routed output in a reentrant
 recompute. The loss and every gradient match the same step with both overlaps off bit for bit, without checkpointing
-and under a reentrant one.
+and under a reentrant one. ``--quack`` forces Nemotron-H's experts onto the quack expert FFN at any receive size.
 
 The negative control queues the weight gradients and never accumulates them, which the gradient check must catch.
 """
@@ -15,11 +15,12 @@ import torch
 from transformers.trainer_utils import enable_full_determinism
 
 from halo.distributed.expert_parallel.deepep import backends, dispatcher
+from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels import deferred_weight_grads, grouped_mm
+from halo.kernels import deferred_weight_grads, grouped_mm, moe_expert_ffn
 from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
 from tests.common.ep_reference import random_token_batch
 from tests.common.harness import gpu_test_main
@@ -31,13 +32,14 @@ BATCH, SEQ = 2, 128
 
 
 class _Trace:
-    """What the step did: weight gradients deferred, combines started asynchronously, and per pass the order of the
-    shared expert and the dispatch with the stream each ran on."""
+    """What the step did: weight gradients deferred, combines started asynchronously, per pass the order of the shared
+    expert and the dispatch with the stream each ran on, and whether every layer latched the quack expert FFN."""
 
     def __init__(self):
         self.deferred = 0
         self.async_combines = 0
         self.events: list[tuple[str, str, bool]] = []
+        self.quack = False
 
     def defer(self, *args, **kwargs):
         queued = deferred_weight_grads.defer_weight_grad(*args, **kwargs)
@@ -78,13 +80,16 @@ def _step(ctx, family: str, checkpointing: bool | None, *, overlap: bool, contro
         stack.enter_context(mock.patch.object(ep_layer, "EP_OVERLAP_MIN_TOKENS", 0))
         stack.enter_context(mock.patch.object(dispatcher, "EP_WGRAD_OVERLAP", overlap))
         stack.enter_context(mock.patch.object(dispatcher, "EP_OVERLAP_MIN_TOKENS", 0))
+        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.quack))
+        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         if control:
-            stack.enter_context(mock.patch.object(deferred_weight_grads, "_accumulate", lambda weight, compute: None))
+            stack.enter_context(mock.patch.object(deferred_weight_grads, "_accumulate", lambda weight, gradient: None))
         for traced in (False, True):
             model.zero_grad(set_to_none=True)
             with contextlib.ExitStack() as tracing:
                 if traced:
-                    tracing.enter_context(mock.patch.object(grouped_mm, "defer_weight_grad", trace.defer))
+                    for module in (grouped_mm, moe_expert_ffn):
+                        tracing.enter_context(mock.patch.object(module, "defer_weight_grad", trace.defer))
                     elastic = backends._ElasticBackend
                     tracing.enter_context(
                         mock.patch.object(elastic, "dispatch_backward", trace.wrap_combine(elastic.dispatch_backward))
@@ -104,6 +109,7 @@ def _step(ctx, family: str, checkpointing: bool | None, *, overlap: bool, contro
                 loss = model(input_ids=ids, labels=labels).loss
                 loss.backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    trace.quack = all(ep._quack_expert_ffn for _, ep in named_ep_layers(model))
     return loss.detach(), grads, trace, len(named_ep_layers(model))
 
 
@@ -119,6 +125,7 @@ def _order(trace: _Trace, phase: str) -> list[str]:
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--family", choices=sorted(TINY_MOE_FAMILIES), default="nemotron_h")
+parser.add_argument("--quack", action="store_true", help="the quack expert FFN at every receive size")
 ARGS = parser.parse_args()
 
 
@@ -138,6 +145,8 @@ def run(ctx):
             f"recompute {_order(trace, 'recompute')[:4]}"
         )
         checks[f"{label}_has_ep_layers"] = layers > 0
+        if ARGS.quack:
+            checks[f"{label}_runs_the_quack_expert_ffn"] = trace.quack
         checks[f"{label}_defers_every_expert_weight_gradient"] = trace.deferred == expert_grads > 0
         checks[f"{label}_combines_every_layer_async"] = trace.async_combines == layers
         checks[f"{label}_loss_matches_bitwise"] = torch.equal(loss, ref_loss)
