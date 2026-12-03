@@ -1,0 +1,243 @@
+#!/usr/bin/env python
+"""The quack routed-expert FFN against fp64, output and every gradient, no further off than the eager bf16 loop, at
+Lightning's widths and a small one with empty experts, on DeepEP's row-strided input; without its output the gradients
+are the same, frozen banks take none, quack's per-shape plan caches stay bounded, and each weight gradient's B operand
+keeps the rows quack's varlen-K GEMM reads past it. The control drops the routing-weight gradient the down projection's
+epilogue reduces."""
+
+import functools
+import sys
+from unittest.mock import patch
+
+import torch
+import torch.nn.functional as F
+
+from halo.kernels import moe_expert_ffn
+from halo.kernels.moe_expert_ffn import expert_ffn, supports_quack_expert_ffn, warm_expert_ffn
+from halo.kernels.moe_route_sort import sort_routing_by_expert
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import fro_rel_err
+from tests.common.rank_log import log
+
+_SEED = 0
+_TOP_K = 6
+# (received rows, local experts, hidden, expert width, experts left empty): Lightning's widths at ~4 rows per slot of a
+# 1k-token rank, and a small layout with a third of the experts empty.
+_SHAPES = ((1500, 16, 2688, 1856, 0), (300, 12, 512, 384, 4))
+# The kernel against fp64, over the eager bf16 loop against fp64; the floor covers results both get exactly.
+_ERROR_RATIO_MAX = 1.5
+_ERROR_FLOOR = 1e-6
+_WIRE_PAD = 128
+
+
+def _routing(rows, groups, empty, generator, device):
+    """Each received row's local picks among ``groups`` experts, -1 elsewhere, as DeepEP's receive hands them over."""
+    live = groups - empty
+    picks = torch.rand(rows, _TOP_K, generator=generator, device=device).argsort(dim=1)[:, :_TOP_K]
+    experts = torch.where(picks < live, picks, torch.full_like(picks, -1))
+    experts[:, 0] = picks[:, 0] % live  # every received row has a local pick
+    weights = torch.rand(rows, _TOP_K, generator=generator, device=device)
+    counts = tuple(int((experts == e).sum()) for e in range(groups))
+    return experts, weights, counts
+
+
+def _eager(x, weights, experts, up_w, down_w):
+    """The per-expert loop at the operands' dtype."""
+    out = torch.zeros(x.shape[0], down_w.shape[-1], device=x.device, dtype=x.dtype)
+    for e in range(up_w.shape[0]):
+        rows, slot = torch.where(experts == e)
+        if rows.numel():
+            y = torch.square(F.relu(x[rows] @ up_w[e])) @ down_w[e]
+            out = out.index_add(0, rows, y * weights[rows, slot, None].to(x.dtype))
+    return out
+
+
+def _kernel(x, weights, experts, up_w, down_w, counts, *, output_unused=False):
+    sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+        experts, weights, up_w.shape[0], counts
+    )
+    return expert_ffn(
+        x, sorted_weights, up_w, down_w, sorted_token_idx, offs, inv_map, "relu_sq", output_unused=output_unused
+    )
+
+
+def _operands(shape, device):
+    rows, groups, hidden, width, empty = shape
+    generator = torch.Generator(device=device).manual_seed(_SEED + rows)
+    experts, weights, counts = _routing(rows, groups, empty, generator, device)
+    wire = torch.randn(rows, hidden + _WIRE_PAD, generator=generator, device=device)
+    up_w = torch.randn(groups, hidden, width, generator=generator, device=device) / hidden**0.5
+    down_w = torch.randn(groups, width, hidden, generator=generator, device=device) / width**0.5
+    dout = torch.randn(rows, hidden, generator=generator, device=device, dtype=torch.float64)
+    return wire, weights, experts, up_w, down_w, counts, dout
+
+
+def _run(function, wire, weights, up_w, down_w, dout, dtype, hidden, *, trains_banks=True):
+    """Output and gradients of ``function(x, weights, up_w, down_w)``, ``x`` a row-strided view of ``wire``."""
+    wire = wire.detach().to(dtype)
+    x = wire[:, :hidden].requires_grad_(True)
+    w = weights.detach().clone().requires_grad_(True)  # the routing weights stay fp32, as DeepEP hands them over
+    banks = [b.detach().to(dtype).requires_grad_(trains_banks) for b in (up_w, down_w)]
+    out = function(x, w, *banks)
+    out.backward(dout.to(out.dtype))
+    return [out.detach(), x.grad, w.grad, *(b.grad for b in banks)]
+
+
+def test_the_kernel_matches_fp64(device, shape) -> None:
+    wire, weights, experts, up_w, down_w, counts, dout = _operands(shape, device)
+    hidden = shape[2]
+    eager = functools.partial(lambda x, w, u, d: _eager(x, w, experts, u, d))
+    results = {
+        "kernel": _run(
+            lambda x, w, u, d: _kernel(x, w, experts, u, d, counts),
+            wire,
+            weights,
+            up_w,
+            down_w,
+            dout,
+            torch.bfloat16,
+            hidden,
+        ),
+        "eager": _run(eager, wire, weights, up_w, down_w, dout, torch.bfloat16, hidden),
+        "fp64": _run(eager, wire, weights.double(), up_w, down_w, dout, torch.float64, hidden),
+    }
+    assert results["kernel"][0].dtype == torch.bfloat16
+    for index, name in enumerate(("out", "dx", "dweights", "dup", "ddown")):
+        ours = fro_rel_err(results["kernel"][index], results["fp64"][index])
+        eager_error = fro_rel_err(results["eager"][index], results["fp64"][index])
+        log(f"  {name}: kernel {ours:.2e}, eager bf16 {eager_error:.2e}")
+        assert ours <= max(_ERROR_RATIO_MAX * eager_error, _ERROR_FLOOR), f"{name}: {ours:.3e} vs {eager_error:.3e}"
+
+
+def test_without_its_output_the_gradients_are_the_same(device, shape) -> None:
+    wire, weights, experts, up_w, down_w, counts, dout = _operands(shape, device)
+    computed, unused = (
+        _run(
+            lambda x, w, u, d, o=o: _kernel(x, w, experts, u, d, counts, output_unused=o),
+            wire,
+            weights,
+            up_w,
+            down_w,
+            dout,
+            torch.bfloat16,
+            shape[2],
+        )
+        for o in (False, True)
+    )
+    for name, a, b in zip(("dx", "dweights", "dup", "ddown"), computed[1:], unused[1:], strict=True):
+        assert torch.equal(a, b), f"{name} differs without the output: {fro_rel_err(b, a):.3e}"
+
+
+def test_frozen_banks_take_no_gradient(device, shape) -> None:
+    wire, weights, experts, up_w, down_w, counts, dout = _operands(shape, device)
+    run = functools.partial(
+        _run,
+        lambda x, w, u, d: _kernel(x, w, experts, u, d, counts),
+        wire,
+        weights,
+        up_w,
+        down_w,
+        dout,
+        torch.bfloat16,
+        shape[2],
+    )
+    trained, frozen = run(), run(trains_banks=False)
+    assert frozen[3] is None and frozen[4] is None, "a frozen bank got a gradient"
+    for name, a, b in zip(("dx", "dweights"), trained[1:3], frozen[1:3], strict=True):
+        assert torch.equal(a, b), f"{name} changed with the banks frozen"
+
+
+def test_the_plan_caches_stay_bounded(device) -> None:
+    """Every routing is a new shape, and each would add a plan to quack's caches for the rest of the run."""
+    bound, steps = 3, 6
+    with patch.object(moe_expert_ffn, "_MAX_CACHED_PLANS", bound):
+        for rows in range(200, 200 + steps):
+            wire, weights, experts, up_w, down_w, counts, dout = _operands((rows, 12, 512, 384, 0), device)
+            _run(
+                lambda x, w, u, d: _kernel(x, w, experts, u, d, counts),
+                wire,
+                weights,
+                up_w,
+                down_w,
+                dout,
+                torch.bfloat16,
+                512,
+            )
+    # A step adds at most five plain-GEMM plans (up, down, dgrad and two weight gradients) after the bound's check.
+    sizes = [len(cache) for cache in moe_expert_ffn._plan_caches("relu_sq")]
+    assert max(sizes) <= bound + 5, f"plan caches {sizes} grew past the bound {bound}"
+
+
+def test_weight_gradient_operands_keep_a_tail(device) -> None:
+    """quack's varlen-K GEMM reads its B operand past the end, furthest at one row per expert (the warm-up's): each B the
+    backward hands it has allocated rows after it, else one ending just before unmapped memory faults."""
+    stock = moe_expert_ffn._gemm
+    tails = []
+
+    def gemm(a, b, out, config, **kwargs):
+        if kwargs.get("cu_seqlens_k") is not None:
+            allocated = b.untyped_storage().nbytes() // b.element_size() - b.storage_offset()
+            tails.append(allocated // b.stride(0) - b.shape[0])
+        return stock(a, b, out, config, **kwargs)
+
+    with patch.object(moe_expert_ffn, "_gemm", gemm):
+        warm_expert_ffn(16, 2688, 1856, _TOP_K, "relu_sq", device)
+    assert len(tails) == 4, f"{len(tails)} weight-gradient GEMMs, not 4"
+    assert min(tails) >= moe_expert_ffn._VARLEN_K_B_TAIL_ROWS, f"rows after each B: {tails}"
+
+
+def test_the_control_without_the_weight_gradient_fails(device, shape) -> None:
+    """The routing-weight gradient is the reduce in the down projection's epilogue: dropping it must fail the check."""
+    stock = moe_expert_ffn._quack()
+
+    def dact_without_reduce(*args, **kwargs):
+        grad_preact, weighted_act, grad_weights = stock.gemm_dact(*args, **kwargs)
+        return grad_preact, weighted_act, torch.zeros_like(grad_weights)
+
+    with patch.object(moe_expert_ffn, "_quack", lambda: stock._replace(gemm_dact=dact_without_reduce)):
+        try:
+            test_the_kernel_matches_fp64(device, shape)
+        except AssertionError:
+            return
+    raise AssertionError("the check passed with the routing-weight gradient dropped")
+
+
+@gpu_test_main(exact_world_size=1, prefix="moe_expert_ffn")
+def run(ctx):
+    device = ctx.device
+    checks: dict[str, bool] = {}
+    warm_expert_ffn(16, 2688, 1856, _TOP_K, "relu_sq", device)
+    for shape in _SHAPES:
+        tag = "x".join(map(str, shape[:4])) + f"-empty{shape[4]}"
+        record_check(
+            checks, f"the_kernel_matches_fp64[{tag}]", functools.partial(test_the_kernel_matches_fp64, device, shape)
+        )
+        record_check(
+            checks,
+            f"without_its_output_the_gradients_are_the_same[{tag}]",
+            functools.partial(test_without_its_output_the_gradients_are_the_same, device, shape),
+        )
+        record_check(
+            checks,
+            f"frozen_banks_take_no_gradient[{tag}]",
+            functools.partial(test_frozen_banks_take_no_gradient, device, shape),
+        )
+    record_check(checks, "the_plan_caches_stay_bounded", functools.partial(test_the_plan_caches_stay_bounded, device))
+    record_check(
+        checks,
+        "weight_gradient_operands_keep_a_tail",
+        functools.partial(test_weight_gradient_operands_keep_a_tail, device),
+    )
+    record_check(
+        checks,
+        "the_control_without_the_weight_gradient_fails",
+        functools.partial(test_the_control_without_the_weight_gradient_fails, device, _SHAPES[1]),
+    )
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    if not supports_quack_expert_ffn(torch.device("cuda"), "relu_sq"):
+        log("SKIP: the quack expert FFN pins configs for SM100/SM103 (B200, B300) only")
+        sys.exit(0)
+    run()

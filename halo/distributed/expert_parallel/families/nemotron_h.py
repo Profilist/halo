@@ -44,6 +44,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
         self._relu_squared = is_relu_squared_activation(self.act_fn)
+        self._expert_ffn_activation = "relu_sq" if self._relu_squared else None
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
