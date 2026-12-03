@@ -473,7 +473,10 @@ FSDP2's unit hooks fire as before. MoE blocks stay eager, as DeepEP sizes its bu
 
 `test_nemotron_h_checkpoint_graphs.py` holds every step's loss and gradients to the eager checkpoint's bit for bit,
 with and without FSDP2 units, and checks which calls replay. On one B200 a Lightning Mamba block's step takes 0.16 ms
-of host time against 1.33 ms at 1,024 tokens, and an attention block's 0.13 ms against 0.99 ms.
+of host time against 1.33 ms at 1,024 tokens, and an attention block's 0.13 ms against 0.99 ms. On Nemotron 3.5
+Lightning's reference row ([Nemotron-H → Lightning](../models/nemotron-h.md#lightning)) the second step captures, in
+about 1.1 s more than an eager step, and the static copies of the parameters and their gradients add about 4 GiB of
+peak allocated memory.
 
 ## Kernels
 
