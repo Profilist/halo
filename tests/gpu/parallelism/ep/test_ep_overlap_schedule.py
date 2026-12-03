@@ -33,13 +33,15 @@ BATCH, SEQ = 2, 128
 
 class _Trace:
     """What the step did: weight gradients deferred, combines started asynchronously, per pass the order of the shared
-    expert and the dispatch with the stream each ran on, and whether every layer latched the quack expert FFN."""
+    expert and the dispatch with the stream each ran on, whether every layer latched the quack expert FFN, and how many
+    expert weights train."""
 
     def __init__(self):
         self.deferred = 0
         self.async_combines = 0
         self.events: list[tuple[str, str, bool]] = []
         self.quack = False
+        self.expert_weights = 0
 
     def defer(self, *args, **kwargs):
         queued = deferred_weight_grads.defer_weight_grad(*args, **kwargs)
@@ -110,6 +112,9 @@ def _step(ctx, family: str, checkpointing: bool | None, *, overlap: bool, contro
                 loss.backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
     trace.quack = all(ep._quack_expert_ffn for _, ep in named_ep_layers(model))
+    trace.expert_weights = sum(
+        param.requires_grad for _, ep in named_ep_layers(model) for _, param in ep.expert_named_params()
+    )
     return loss.detach(), grads, trace, len(named_ep_layers(model))
 
 
@@ -137,7 +142,6 @@ def run(ctx):
         ref_loss, ref_grads, _, layers = _step(ctx, ARGS.family, checkpointing, overlap=False)
         loss, grads, trace, _ = _step(ctx, ARGS.family, checkpointing, overlap=True)
         differing = _differing(grads, ref_grads)
-        expert_grads = sum(name.endswith(("up_proj", "down_proj", "gate_up_proj")) for name in grads)
         log(
             f"{ARGS.family} {label}: {layers} EP layers, {trace.deferred} weight gradients deferred, "
             f"{trace.async_combines} combines async, loss {loss.item():.6f} vs {ref_loss.item():.6f}, "
@@ -147,7 +151,7 @@ def run(ctx):
         checks[f"{label}_has_ep_layers"] = layers > 0
         if ARGS.quack:
             checks[f"{label}_runs_the_quack_expert_ffn"] = trace.quack
-        checks[f"{label}_defers_every_expert_weight_gradient"] = trace.deferred == expert_grads > 0
+        checks[f"{label}_defers_every_expert_weight_gradient"] = trace.deferred == trace.expert_weights > 0
         checks[f"{label}_combines_every_layer_async"] = trace.async_combines == layers
         checks[f"{label}_loss_matches_bitwise"] = torch.equal(loss, ref_loss)
         checks[f"{label}_grads_match_bitwise"] = not differing
