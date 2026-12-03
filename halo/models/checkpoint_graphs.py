@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import logging
 import weakref
 from collections.abc import Callable, Iterator
@@ -100,6 +101,20 @@ def _submodule_refusal(layer: nn.Module) -> str | None:
         if isinstance(module, nn.modules.dropout._DropoutNd) and module.training and module.p > 0:
             return f"dropout in its {type(module).__name__}"
     return None
+
+
+@contextlib.contextmanager
+def _collector_paused() -> Iterator[None]:
+    """No cyclic garbage collection inside a capture: one that frees a CUDA graph (another layer's, of a model dropped
+    earlier in the process) destroys its executable mid-capture, which invalidates the capture."""
+    if not gc.isenabled():
+        yield
+        return
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
 
 
 @contextlib.contextmanager
@@ -198,11 +213,14 @@ class _CapturedLayer:
         self.output = torch.empty_like(output)
         self.gradients = [None if gradient is None else torch.empty_like(gradient) for gradient in gradients]
         self.first_graph, self.backward_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.first_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"):
-            self.output.copy_(self._first_pass())
-        with torch.cuda.graph(self.backward_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"):
-            computed = [gradient for gradient in self._recompute_backward() if gradient is not None]
-            torch._foreach_copy_([buffer for buffer in self.gradients if buffer is not None], computed)
+        with _collector_paused():
+            with torch.cuda.graph(self.first_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"):
+                self.output.copy_(self._first_pass())
+            with torch.cuda.graph(
+                self.backward_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"
+            ):
+                computed = [gradient for gradient in self._recompute_backward() if gradient is not None]
+                torch._foreach_copy_([buffer for buffer in self.gradients if buffer is not None], computed)
 
     def _load(self, call: _Call) -> None:
         with torch.no_grad():

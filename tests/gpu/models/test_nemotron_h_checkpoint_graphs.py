@@ -2,9 +2,10 @@
 """Nemotron-H's Mamba and attention blocks replayed as CUDA graphs under the scoped reentrant checkpoint, on a short
 model at Lightning's Mamba geometry and inside FSDP2 ZeRO-2 units (which re-gather the parameters every step): every
 step's loss and gradients equal the eager checkpoint's bit for bit, the graphs replay from the second step, and each
-refused call runs the eager checkpoint."""
+refused call runs the eager checkpoint, and a cyclic collection due inside a capture waits for its end."""
 
 import functools
+import gc
 import os
 
 import torch
@@ -177,6 +178,48 @@ def test_refused_calls_run_eager(device: torch.device) -> None:
     assert node() == "_GraphedCheckpointBackward", "back on the captured shape"
 
 
+def test_collection_waits_for_the_capture(device: torch.device) -> None:
+    """A cyclic collection due inside a capture, which would free a dropped model's CUDA graph there and so invalidate
+    the capture, runs after it: the block still captures and replays."""
+    model, _ = _model(device, fsdp=False)
+    block = next(
+        layer for layer in model.model.layers if isinstance(layer.mixer, nemotron_modeling.NemotronHMamba2Mixer)
+    )
+    hidden = torch.randn(1, _TOKENS, _CONFIG["hidden_size"], device=device, dtype=torch.bfloat16, requires_grad=True)
+    dropped = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(dropped):
+        torch.zeros(1, device=device)
+    pending = [dropped]
+    del dropped
+    in_proj = block.mixer.in_proj.forward
+
+    def in_proj_dropping_a_graph(states: torch.Tensor) -> torch.Tensor:
+        if pending and torch.cuda.is_current_stream_capturing():
+            cycle = [pending.pop()]
+            cycle.append(cycle)
+            del cycle
+            thresholds = gc.get_threshold()
+            gc.set_threshold(1)
+            try:
+                [[] for _ in range(10_000)]  # enough tracked allocations for an enabled collector to run here
+            finally:
+                gc.set_threshold(*thresholds)
+        return in_proj(states)
+
+    block.mixer.in_proj.forward = in_proj_dropping_a_graph
+
+    def node() -> str:
+        output = block(hidden)
+        output.float().sum().backward()
+        return type(output.grad_fn).__name__
+
+    assert node() == "CheckpointFunctionBackward", "the first call warms up eagerly"
+    assert node() == "_GraphedCheckpointBackward", "the second captures and replays"
+    assert not pending, "the capture dropped the graph"
+    gc.collect()
+    assert node() == "_GraphedCheckpointBackward", "replays after the dropped graph is freed"
+
+
 @gpu_test_main(exact_world_size=1, prefix="nemotron_h_checkpoint_graphs")
 def run(ctx):
     apply_nemotron_h_patches()
@@ -188,6 +231,7 @@ def run(ctx):
             functools.partial(test_graphs_equal_eager_and_replay, ctx.device, fsdp),
         )
     record_check(checks, "refused_calls_run_eager", lambda: test_refused_calls_run_eager(ctx.device))
+    record_check(checks, "collection_waits_for_the_capture", lambda: test_collection_waits_for_the_capture(ctx.device))
     return {"checks": checks, "metrics": {}}
 
 

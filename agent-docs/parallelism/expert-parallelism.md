@@ -461,8 +461,10 @@ FSDP2's unit hooks fire as before. MoE blocks stay eager, as DeepEP sizes its bu
 
 - **Capture.** A layer's first eligible call runs the scoped checkpoint, which warms every kernel at the step's shapes.
   The second captures, after three passes of each function on a capture stream with host syncs raising, so a forward
-  that reads the device back is refused before capture. A shape first seen later, a second forward before the first's
-  backward, and every refused call run the scoped checkpoint, each reason logged once on rank 0.
+  that reads the device back is refused before capture. Python's cyclic collector is paused during the captures: a
+  collection there that frees another graph (a dropped model's) destroys it mid-capture, which invalidates the capture.
+  A shape first seen later, a second forward before the first's backward, and every refused call run the scoped
+  checkpoint, each reason logged once on rank 0.
 - **Static buffers.** The graphs read static copies of the input, of each keyword tensor and of the parameters, which
   each first pass refreshes, as FSDP2 frees the unsharded parameters after backward and may gather them elsewhere.
   Keyword scalars and every shape belong to the captured key. Outputs are written outside the graphs' one pool per
