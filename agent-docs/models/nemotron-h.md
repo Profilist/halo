@@ -80,6 +80,10 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 - **Online and async GRPO, online SDPG:** refused ([RL weight sync](#rl-weight-sync)).
 - **Reward, classification, embedding:** no row; transformers has no sequence-classification class for the family.
 
+## Block norm
+
+On a forward of more than 8,192 tokens, each block's pre-norm runs on `halo/kernels/residual_rms_norm.py`: `weight * x * rsqrt(mean(x²) + eps)` in fp32, rounded once to the input's dtype as `NemotronHRMSNorm` does, as one autograd function that also hands back the block's residual. Its backward adds the residual's gradient to the norm's input gradient in the same pass, where autograd would sum them in a kernel of its own, and leaves per-program partials of the weight's gradient, summed after; a program walks a strip of rows with the next row's loads in flight, and no kernel takes an atomic. The residual add is an output sum (`output_sum`), so a reentrant recompute leaves the block's output unwritten, as the backward never reads it. On one B200 at 49,152 tokens a block's norm, its backward and the residual's gradient take 0.32 ms of kernels against 0.65 ms on torch's fused `rms_norm` with autograd's sum, and at 16,384 tokens 0.13 against 0.20 ms. At 8,192 tokens or fewer the host cost of two Triton launches and a Python autograd function outweighs the GPU time it saves, and short rows are bound by the host, so the block takes upstream's norm and add. A hook on the norm, a weight in another dtype or `HALO_NEMOTRON_H_BLOCK_NORM=0` keep upstream's forward.
+
 ## Mamba layers
 
 `apply_nemotron_h_patches` (`halo/models/families/nemotron_h.py`) runs the mixer's training forward on Halo's kernels and replaces upstream's module-level scan for every other forward:
