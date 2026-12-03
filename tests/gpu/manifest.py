@@ -510,6 +510,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_moe_expert_ffn.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
     ),
+    "kernels/test_residual_rms_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
     # 900s: FA4 JIT-compiles the 16:1 and head_dim-80 kernels per form, forward and backward, causal and flipped.
     "kernels/test_nemotron_attention_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900

@@ -106,6 +106,8 @@ def _single_group_sweep(expert_grad: torch.Tensor | None) -> nn.Parameter:
         _top_level_model=lambda: model,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._param_id_caches = {}
+    host._memoized_param_ids = MethodType(DistributedTrainerMixin._memoized_param_ids, host)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
     return expert
 

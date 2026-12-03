@@ -1,9 +1,8 @@
 """Triton kernels for Mamba-2's chunked scan (SSD), forward and backward, as one autograd function: C·Bᵀ once per
-group, time steps, cumulative decays, every exponential and the state passing in fp32, bf16 or fp16 operands into
-fp32-accumulating dots. Every decay is the exponential of a direct sum of its steps' increments, never of a difference
-of two prefix sums, which cancels and can turn positive in fp32. No dot reduces inside a loop, no kernel pipelines one,
-and none takes an atomic, so a run is repeatable and stays clear of the register-operand races Triton 3.6 has with
-pipelined dots on Hopper and Blackwell."""
+group, time steps, decays and the state passing in fp32, bf16 or fp16 operands into fp32-accumulating dots. Every decay
+is the exponential of a direct sum of its steps' increments, never of a difference of prefix sums, which cancels in
+fp32. No dot reduces inside a loop, no kernel pipelines one and none takes an atomic, so a run is repeatable and clear
+of the register-operand races Triton 3.6 has with pipelined dots on Hopper and Blackwell."""
 
 from __future__ import annotations
 
@@ -32,6 +31,10 @@ _SOFTPLUS_THRESHOLD = tl.constexpr(20.0)
 # Steps per block of the intra-chunk decay mask, which the time-step kernel stores as per-step, per-block-pair and
 # within-block factors, so the kernels that apply it take no exponential.
 _DECAY_GROUP = 8
+# The dCB kernel's narrowest causal band (:func:`_dcb_bands`), and the programs a band's grid needs before the bands
+# pay: fewer leave the GPU idle between the bands' launches.
+_NARROWEST_BAND = 32
+_BANDED_PROGRAMS = 256
 
 
 class _Tiles(NamedTuple):
@@ -58,6 +61,14 @@ _TILES = {
     9: _Tiles(rows=64, warps=4, dcb_rows=32, dcb_warps=4, dx_warps=4, db_warps=4, passing_block=256, passing_warps=2),
     10: _Tiles(rows=64, warps=4, dcb_rows=32, dcb_warps=4, dx_warps=8, db_warps=8, passing_block=256, passing_warps=2),
 }
+
+
+class _Band(NamedTuple):
+    """Row blocks ``first + [0, blocks)`` of a chunk, launched together over the ``width`` columns they all reach."""
+
+    first: int
+    blocks: int
+    width: int
 
 
 class SavedChunkScan(NamedTuple):
@@ -119,17 +130,19 @@ def _target_decays(
     within_ptr,
     first_row,
     ROWS: tl.constexpr,
+    SOURCES: tl.constexpr,
     CHUNK: tl.constexpr,
     GROUP: tl.constexpr,
 ):
-    """``exp(Σ_{s<k≤t} A·dt_k)`` for targets ``t`` in ``first_row + [0, ROWS)`` by every source ``s`` of the chunk, zero
-    where ``s > t``, as ``[ROWS, CHUNK]``, from the chunk's block factors (:func:`_time_step_fwd_kernel`): below the
-    diagonal blocks the product of the decays into ``t`` from its block's start, across the blocks between and out of
-    ``s`` to its block's end, as the mask is rank one there; on them, the within-block decay."""
+    """``exp(Σ_{s<k≤t} A·dt_k)`` for targets ``t`` in ``first_row + [0, ROWS)`` by the chunk's first ``SOURCES``
+    sources ``s``, zero where ``s > t``, as ``[ROWS, SOURCES]``, from the chunk's block factors
+    (:func:`_time_step_fwd_kernel`): below the diagonal blocks the product of the decays into ``t`` from its block's
+    start, across the blocks between and out of ``s`` to its block's end, as the mask is rank one there; on them, the
+    within-block decay."""
     ROW_GROUPS: tl.constexpr = ROWS // GROUP
     GROUPS: tl.constexpr = CHUNK // GROUP
     target_group = first_row // GROUP + tl.arange(0, ROW_GROUPS)
-    source_group, member = tl.arange(0, GROUPS), tl.arange(0, GROUP)
+    source_group, member = tl.arange(0, SOURCES // GROUP), tl.arange(0, GROUP)
     targets = target_group[:, None] * GROUP + member[None, :]
     into = tl.load(into_ptr + targets)[:, :, None, None]
     # Block g's factor across blocks h + 1 to g - 1 sits at (g, h + 1); zero where h >= g.
@@ -140,7 +153,7 @@ def _target_decays(
     within = tl.load(within_ptr + targets[:, :, None] * GROUP + member[None, None, :])[:, :, None, :]
     diagonal = source_group[None, None, :, None] == target_group[:, None, None, None]
     decays = into * between * out_of + tl.where(diagonal, within, 0.0)
-    return tl.reshape(decays, (ROWS, CHUNK))
+    return tl.reshape(decays, (ROWS, SOURCES))
 
 
 @triton.jit
@@ -483,7 +496,7 @@ def _chunk_out_fwd_kernel(
     table = ((batch * heads + head) * chunks + chunk) * (CHUNK // GROUP) * (CHUNK // GROUP)
     decay = _target_decays(
         into_ptr + sequence, out_of_ptr + sequence, between_ptr + table, within_ptr + sequence * GROUP,
-        row_block * ROWS, ROWS, CHUNK, GROUP,
+        row_block * ROWS, ROWS, CHUNK, CHUNK, GROUP,
     )  # fmt: skip
     weights = cb * decay * tl.load(dt_ptr + sequence + source)[None, :]
     x_source = tl.load(
@@ -734,17 +747,21 @@ def _dcb_bwd_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_P: tl.constexpr,
     ROWS: tl.constexpr,
+    FIRST_BLOCK: tl.constexpr,
+    BAND_BLOCKS: tl.constexpr,
+    SOURCES: tl.constexpr,
     GROUP: tl.constexpr,
 ):
-    """For ``ROWS`` target rows of a chunk and group: ``dCB`` summed over the group's heads, and per head the
-    intra-chunk term of ``d(A·dt)_k = Σ_{t≥k} Σ_{s<k} dM_ts·M_ts``, summed over the rectangle by an exclusive scan of
-    each row: a difference of row and column sums, or an inclusive scan less its own term, cancels in fp32 wherever one
-    term dominates the ones before it, as the next source does under strong decay."""
+    """For ``ROWS`` target rows of a chunk and group, in row blocks ``FIRST_BLOCK + [0, BAND_BLOCKS)`` whose sources
+    all lie in the chunk's first ``SOURCES``: ``dCB`` summed over the group's heads (zero past those sources), and per
+    head the intra-chunk term of ``d(A·dt)_k = Σ_{t≥k} Σ_{s<k} dM_ts·M_ts`` for the steps through the last row,
+    summed over the rectangle by an exclusive scan of each row: a difference of row and column sums, or an inclusive
+    scan less its own term, cancels in fp32 wherever one term dominates the ones before it, as the next source does
+    under strong decay."""
     group, tile, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
-    tiles = CHUNK // ROWS
-    chunk, row_block = tile // tiles, tile % tiles
+    chunk, row_block = tile // BAND_BLOCKS, FIRST_BLOCK + tile % BAND_BLOCKS
     target = row_block * ROWS + tl.arange(0, ROWS)
-    source = tl.arange(0, CHUNK)
+    source = tl.arange(0, SOURCES)
     dim = tl.arange(0, BLOCK_P)
     in_dim = dim < HEAD_DIM
     target_steps, source_steps = chunk * CHUNK + target, chunk * CHUNK + source
@@ -753,7 +770,7 @@ def _dcb_bwd_kernel(
     causal = target[:, None] >= source[None, :]
     cb_offset = ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK + target[:, None] * CHUNK + source[None, :]
     cb = tl.load(cb_ptr + cb_offset)
-    dcb = tl.zeros((ROWS, CHUNK), dtype=tl.float32)
+    dcb = tl.zeros((ROWS, SOURCES), dtype=tl.float32)
     padded = chunks * CHUNK
     plane = row_block * (tl.num_programs(2).to(tl.int64) * heads * padded)
     for member in range(0, HEADS_PER_GROUP):
@@ -773,7 +790,7 @@ def _dcb_bwd_kernel(
         table = ((batch * heads + head) * chunks + chunk) * (CHUNK // GROUP) * (CHUNK // GROUP)
         decay = _target_decays(
             into_ptr + sequence, out_of_ptr + sequence, between_ptr + table, within_ptr + sequence * GROUP,
-            row_block * ROWS, ROWS, CHUNK, GROUP,
+            row_block * ROWS, ROWS, SOURCES, CHUNK, GROUP,
         )  # fmt: skip
         dweights = tl.dot(dy, tl.trans(x.to(dy.dtype))) * decay * dt_source[None, :]
         dcb += dweights
@@ -781,6 +798,14 @@ def _dcb_bwd_kernel(
         preceding, _ = tl.associative_scan((tl.zeros_like(product), product), 1, _exclusive_sum)
         tl.store(dintra_ptr + plane + sequence + source, tl.sum(tl.where(causal, preceding, 0.0), axis=0))
     tl.store(dcb_ptr + cb_offset, dcb)
+    if SOURCES < CHUNK:
+        rest = tl.arange(0, CHUNK)
+        rows_offset = ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK + target * CHUNK
+        tl.store(
+            dcb_ptr + rows_offset[:, None] + rest[None, :],
+            tl.zeros((ROWS, CHUNK), dtype=tl.float32),
+            mask=(rest >= SOURCES)[None, :],
+        )
 
 
 @triton.jit(do_not_specialize=["length", "chunks"])
@@ -967,6 +992,7 @@ def _time_step_bwd_kernel(
     CHUNK: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ROW_TILES: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
 ):
     """Gathers ``d(A·dt)`` per step, each term summed where its decays depend on the step, then the raw time step's
     gradient through the clamp and softplus, and this chunk's parts of ``dA`` (of ``dA_log = dA·A`` where ``LOG_A``)
@@ -981,8 +1007,10 @@ def _time_step_bwd_kernel(
     plane = tl.num_programs(1).to(tl.int64) * heads * padded
     mask = in_head[None, :]
     dcumsum = tl.zeros((CHUNK, BLOCK_H), dtype=tl.float32)
+    # A tile of target rows adds to steps up to its last row only, and its plane holds nothing past them.
     for row_tile in range(0, ROW_TILES):
-        dcumsum += tl.load(dintra_ptr + row_tile * plane + offset, mask=mask, other=0.0)
+        within = mask & (local < (row_tile + 1) * TILE_ROWS)[:, None]
+        dcumsum += tl.load(dintra_ptr + row_tile * plane + offset, mask=within, other=0.0)
     dout = tl.load(dout_cumsum_ptr + offset, mask=mask, other=0.0)
     # Each step's chunk-state share sums over the steps before it, read one step behind rather than subtracted.
     dstate_before = tl.load(dstate_cumsum_ptr + offset - 1, mask=mask & (local[:, None] > 0), other=0.0)
@@ -1015,6 +1043,22 @@ def _time_step_bwd_kernel(
         mask=raw_mask,
     )
     tl.store(dbias_ptr + out, tl.sum(ddt, axis=0), mask=in_head)
+
+
+def _dcb_bands(chunk: int, rows: int, groups: int, chunk_rows: int) -> tuple[_Band, ...]:
+    """The dCB kernel's blocks of ``rows`` target rows grouped by the power-of-two width of the sources through their
+    last row, at least :data:`_NARROWEST_BAND`, one launch per band, so the masked part of the chunk is not computed;
+    one band over the whole chunk where the narrowest band's grid would hold under :data:`_BANDED_PROGRAMS`."""
+    if groups * chunk_rows < _BANDED_PROGRAMS:
+        return (_Band(0, chunk // rows, chunk),)
+    bands: list[_Band] = []
+    for block in range(chunk // rows):
+        width = max(triton.next_power_of_2((block + 1) * rows), min(_NARROWEST_BAND, chunk))
+        if bands and bands[-1].width == width:
+            bands[-1] = bands[-1]._replace(blocks=bands[-1].blocks + 1)
+        else:
+            bands.append(_Band(block, 1, width))
+    return tuple(bands)
 
 
 def _token_rows(tensor: torch.Tensor) -> torch.Tensor:
@@ -1176,11 +1220,13 @@ def chunk_scan_backward(
 
     dcb = torch.empty_like(scan.cb)
     dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
-    _dcb_bwd_kernel[(groups, chunks * dcb_tiles, batch)](
-        x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1), x.stride(2),
-        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p, ROWS=dcb_rows,
-        GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
-    )  # fmt: skip
+    for band in _dcb_bands(chunk, dcb_rows, groups, batch * chunks):
+        _dcb_bwd_kernel[(groups, chunks * band.blocks, batch)](
+            x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1), x.stride(2),
+            HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p, ROWS=dcb_rows,
+            FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width, GROUP=_DECAY_GROUP,
+            num_warps=tiles.dcb_warps, num_stages=1,
+        )  # fmt: skip
     dout_cumsum = torch.empty_like(ddt_x)
     _dc_bwd_kernel[(groups, chunks * row_tiles, batch)](
         C, B, dy, dcb, scan.states, scan.cumsum, dC, dout_cumsum, length, chunks, heads, groups, C.stride(1),
@@ -1201,8 +1247,7 @@ def chunk_scan_backward(
         dt_raw, dt_bias, A, scan.dt, ddt_x, dstate_cumsum, dout_cumsum, dintra, dlast.sum(-1), ddt_raw, da, dbias,
         length, chunks, heads, dt_raw.stride(1), ddt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]),
         HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, LOG_A=log_a, CHUNK=chunk, BLOCK_H=block_h,
-        ROW_TILES=dcb_tiles,
-        num_warps=4,
+        ROW_TILES=dcb_tiles, TILE_ROWS=dcb_rows, num_warps=4,
     )  # fmt: skip
     dD = None if D is None else dd.sum((0, 1, 2)).to(D.dtype)
     ddt_bias = None if dt_bias is None else dbias.sum((0, 1)).to(dt_bias.dtype)
@@ -1317,19 +1362,20 @@ def mamba2_chunk_scan(
 def warm_mamba2_scan_kernels(
     device: torch.device, dtype: torch.dtype, heads: int, head_dim: int, groups: int, state: int, chunk_size: int
 ) -> None:
-    """Compile every forward and backward kernel for one layer geometry, with and without an entering state, on a
-    ragged two-chunk row, so no step compiles one. Rank-local."""
-    for initial in (False, True):
-        length = chunk_size + chunk_size // 2 + 1
+    """Compile every forward and backward kernel for one layer geometry, with and without an entering state, on ragged
+    two-chunk rows, one row and as many as the dCB kernel's bands take, so no step compiles one. Rank-local."""
+    length = chunk_size + chunk_size // 2 + 1
+    banded_rows = triton.cdiv(_BANDED_PROGRAMS, groups * 2)
+    for batch, initial in ((1, False), (1, True), (banded_rows, False)):
         options = {"device": device, "requires_grad": True}
-        x = torch.randn(1, length, heads, head_dim, dtype=dtype, **options)
-        dt = torch.randn(1, length, heads, dtype=dtype, **options)
+        x = torch.randn(batch, length, heads, head_dim, dtype=dtype, **options)
+        dt = torch.randn(batch, length, heads, dtype=dtype, **options)
         A = (-torch.rand(heads, device=device)).requires_grad_(True)
-        B = torch.randn(1, length, groups, state, dtype=dtype, **options)
-        C = torch.randn(1, length, groups, state, dtype=dtype, **options)
+        B = torch.randn(batch, length, groups, state, dtype=dtype, **options)
+        C = torch.randn(batch, length, groups, state, dtype=dtype, **options)
         D = torch.randn(heads, dtype=dtype, **options)
         dt_bias = torch.randn(heads, dtype=dtype, **options)
-        entering = torch.randn(1, heads, head_dim, state, **options) if initial else None
+        entering = torch.randn(batch, heads, head_dim, state, **options) if initial else None
         y, final = mamba2_chunk_scan(x, dt, A, B, C, chunk_size, D, dt_bias, entering, True)
         leaves = [x, dt, A, B, C, D, dt_bias] + ([entering] if initial else [])
         torch.autograd.grad((y.float().sum() + final.sum()) if initial else y.float().sum(), leaves)

@@ -301,10 +301,12 @@ need logits for log-probs.
 
 Liger chunks the rows so the logits alive at once are about as large as the hidden states, and every chunk re-reads and
 re-writes the whole `lm_head` gradient. Halo's fused loss (`build_lce_forward` and `fused_head_ce_sum`,
-`halo/model_loading/liger/cross_entropy.py`) runs one chunk instead while its `[rows, vocab]` logits fit
-`FUSED_LOSS_ONE_CHUNK_LOGITS` (2^30 elements, 2 GiB in bf16: 8,192 rows at Nemotron's 131,072 vocabulary), through
-Liger's `chunk_mem_const`, and keeps Liger's chunks above it. The `lm_head` gradient then sums in one GEMM instead of a
-bf16 accumulation over 32 chunks, so it differs from the chunked one in its low bits (closer to fp64). A loss with
+`halo/model_loading/liger/cross_entropy.py`) instead takes, through Liger's `chunk_mem_const`, the fewest chunks whose
+`[chunk, vocab]` logits each fit `FUSED_LOSS_CHUNK_LOGITS` (2^30 elements, 2 GiB in bf16: 8,192 rows at Nemotron's
+131,072 vocabulary), a budget 80 GB GPUs keep beside the largest batches: one chunk up to 8,192 rows, six at 49,152
+where Liger takes 48. The `lm_head` gradient then sums over fewer bf16 accumulations, so it differs from the chunked one
+in its low bits (closer to fp64). On one B200 at Lightning's head the loss's forward and backward take 86.0 ms at
+49,152 rows against 93.8 ms in Liger's chunks, and 57.3 against 61.5 ms at 32,768, with 1.75 GiB more transient. A loss with
 `use_token_scaling` (SFT's `dft`) keeps Liger's chunks, since Liger then copies each chunk's logits. Liger's backward
 compares `grad_output` with a one it builds from a host scalar to skip scaling the gradients, a pageable copy that
 waits for the stream to drain at the start of every backward (10 ms at 1024 tokens on 8× B200). Halo replaces that

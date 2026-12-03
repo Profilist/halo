@@ -1,6 +1,7 @@
 """Liger's fused linear cross-entropy without its host sync and chunk loop on short rows
 (``halo/model_loading/liger/cross_entropy.py``): the backward scales its gradients unconditionally with Liger's own
-kernel, never building a device tensor from a host scalar, and a short row's loss runs in one chunk."""
+kernel, never building a device tensor from a host scalar, and the loss runs in as few chunks as the logits budget
+allows, one on a short row."""
 
 import inspect
 
@@ -10,7 +11,7 @@ import torch
 import triton
 
 from halo.model_loading.liger.cross_entropy import (
-    FUSED_LOSS_ONE_CHUNK_LOGITS,
+    FUSED_LOSS_CHUNK_LOGITS,
     fused_loss_chunk_budget,
     patch_liger_flce_backward,
 )
@@ -64,25 +65,39 @@ def test_liger_backward_reaches_the_replacement(patched):
     assert liger_flce_ops.fused_linear_cross_entropy_backward.__module__ == "halo.model_loading.liger.cross_entropy"
 
 
-def _liger_chunks(rows: int, vocab: int, hidden: int, chunk_mem_const: int) -> int:
-    """How many chunks Liger 0.8.4's forward splits ``rows`` into (``fused_linear_cross_entropy_forward``)."""
+def _liger_chunk_size(rows: int, vocab: int, hidden: int, chunk_mem_const: int) -> int:
+    """The rows per chunk Liger 0.8.4's forward takes (``fused_linear_cross_entropy_forward``)."""
     inc_factor = triton.cdiv(vocab, chunk_mem_const * hidden)
-    chunk_size = min(triton.next_power_of_2(triton.cdiv(rows, inc_factor)), rows)
-    return triton.cdiv(rows, chunk_size)
+    return min(triton.next_power_of_2(triton.cdiv(rows, inc_factor)), rows)
+
+
+def _liger_chunks(rows: int, vocab: int, hidden: int, chunk_mem_const: int) -> int:
+    return triton.cdiv(rows, _liger_chunk_size(rows, vocab, hidden, chunk_mem_const))
 
 
 @pytest.mark.parametrize("rows", [1, 1000, 1024, 2048, 4096, 8192])
 def test_short_rows_take_one_chunk(rows):
     vocab, hidden = 131072, 2688
     weight = torch.empty(vocab, hidden, device="meta")
-    assert rows * vocab <= FUSED_LOSS_ONE_CHUNK_LOGITS
+    assert rows * vocab <= FUSED_LOSS_CHUNK_LOGITS
     assert _liger_chunks(rows, vocab, hidden, fused_loss_chunk_budget(rows, weight)) == 1
 
 
-@pytest.mark.parametrize("rows", [8193, 16384, 49152])
-def test_long_rows_keep_liger_chunks(rows):
-    weight = torch.empty(131072, 2688, device="meta")
-    assert fused_loss_chunk_budget(rows, weight) == 1
+@pytest.mark.parametrize(("rows", "chunks"), [(8193, 2), (16384, 2), (32768, 4), (45056, 6), (49152, 6)])
+def test_long_rows_take_the_fewest_chunks_within_the_budget(rows, chunks):
+    vocab, hidden = 131072, 2688
+    weight = torch.empty(vocab, hidden, device="meta")
+    budget = fused_loss_chunk_budget(rows, weight)
+    assert _liger_chunk_size(rows, vocab, hidden, budget) * vocab <= FUSED_LOSS_CHUNK_LOGITS
+    assert _liger_chunks(rows, vocab, hidden, budget) == chunks
+    # One more unit of budget would hold a plane over it.
+    assert _liger_chunk_size(rows, vocab, hidden, budget + 1) * vocab > FUSED_LOSS_CHUNK_LOGITS
+
+
+def test_a_budget_no_chunk_fits_keeps_liger_default():
+    # 2^31 vocabulary entries: one row's logits alone fill the plane twice.
+    weight = torch.empty(2**31, 8, device="meta")
+    assert fused_loss_chunk_budget(4, weight) == 1
 
 
 def test_token_scaling_keeps_liger_chunks():

@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The Triton Mamba-2 scan against an fp64 chunked reference: output, final state and every gradient, at Nemotron-H's
 geometries and on ragged lengths, with and without an entering state, and under decays whose prefix sums dwarf their
-segment sums; repeat calls bit-identical and finite; the Nemotron-H dispatch taking the kernel for bf16 and the fp32
-body for fp32; and a scoped checkpoint's recompute replaying the first pass's output to the same gradients."""
+segment sums; repeat calls bit-identical and finite; the load-time warm-up compiling every kernel a short and a banded
+row take; the Nemotron-H dispatch taking the kernel for bf16 and the fp32 body for fp32; and a scoped checkpoint's
+recompute replaying the first pass's output to the same gradients."""
 
 import functools
 import os
@@ -10,9 +11,11 @@ from math import inf
 from unittest.mock import patch
 
 import torch
+import triton
 from torch.utils.checkpoint import checkpoint
 
-from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan
+from halo.kernels import mamba2_scan
+from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
@@ -134,6 +137,29 @@ def test_repeat_calls_are_identical(device, geometry, batch, length) -> None:
             assert torch.equal(grad, first_grads[name]), f"d{name} changed between identical calls"
 
 
+def _compiled_kernels(module) -> int:
+    return sum(
+        len(cache[0])
+        for value in vars(module).values()
+        if isinstance(value, triton.runtime.JITFunction)
+        for cache in value.device_caches.values()
+    )
+
+
+def test_the_warm_up_covers_every_band(device) -> None:
+    """After the warm-up, rows under and over the dCB kernel's banding threshold, with and without an entering state,
+    compile no kernel: a compile inside a step stalls every rank at its next collective."""
+    heads, head_dim, groups, state = _LIGHTNING
+    warm_mamba2_scan_kernels(device, torch.bfloat16, heads, head_dim, groups, state, 128)
+    compiled = _compiled_kernels(mamba2_scan)
+    for batch, length in ((1, 1000), (1, 4096), (3, 2100)):
+        for initial in (False, True):
+            inputs = _inputs(batch, length, _LIGHTNING, 128, initial=initial, device=device)
+            weights = torch.randn_like(inputs["hidden_states"], dtype=torch.float64)
+            _run(_kernel, inputs, weights, torch.ones_like(inputs["initial_states"]) if initial else None, 128)
+    assert _compiled_kernels(mamba2_scan) == compiled, "a step compiled a kernel the warm-up left out"
+
+
 def test_the_family_dispatch(device) -> None:
     """bf16 takes the kernel and returns bf16; fp32 keeps the fp32 body; the knob off keeps it for bf16 too."""
     inputs = _inputs(1, 256, _LIGHTNING, 128, initial=False, device=device)
@@ -211,6 +237,7 @@ def run(ctx):
         "repeat_calls_are_identical[lightning-1x2048]",
         functools.partial(test_repeat_calls_are_identical, device, _LIGHTNING, 1, 2048),
     )
+    record_check(checks, "the_warm_up_covers_every_band", lambda: test_the_warm_up_covers_every_band(device))
     record_check(checks, "the_family_dispatch", lambda: test_the_family_dispatch(device))
     record_check(
         checks, "the_recompute_replays_the_first_pass", lambda: test_the_recompute_replays_the_first_pass(device)

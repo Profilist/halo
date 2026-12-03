@@ -20,7 +20,7 @@ from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import is_clipping_enabled, stepped_param_ids
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ def _find_grad_divide_optimizer(trainer, params: list[nn.Parameter]):
     optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
     if optimizer is None or not hasattr(optimizer, "defer_grad_divide"):
         return None
-    stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    stepped = stepped_param_ids(trainer, optimizer)
     return optimizer if all(id(p) in stepped for p in params) else None
 
 
@@ -180,7 +180,10 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        # Structural, and the walk over every parameter costs milliseconds of host time a step.
+        expert_params, world_params, replica_params = self._memoized_param_ids(
+            "deferred_sweep", lambda: self._classify_deferred_params(ep_cfg)
+        )
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size

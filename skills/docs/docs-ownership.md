@@ -132,7 +132,7 @@ changes.
 | `halo/model_loading/tokenizer_setup.py`, `halo/models/introspection/context_window.py` | `agent-docs/reference/configuration-reference.md`; the vocabulary grow also `agent-docs/reference/checkpoints.md`, `agent-docs/optimization/peft.md`; the kept eos list also `agent-docs/data/collators.md`; the effort-template refusal also `agent-docs/data/dataset-formats.md` |
 | `halo/model_loading/buffer_repair.py`, `halo/model_loading/finalization.py`, `halo/models/kernel_warmups.py` | `agent-docs/models/README.md`, `agent-docs/models/adding-a-model.md` |
 | `halo/kernels/hub_kernel_dispatch.py` | `agent-docs/models/README.md`, `agent-docs/models/qwen3_5.md` |
-| `halo/kernels/mamba2_scan.py`, `halo/kernels/gated_rms_norm.py`, `halo/kernels/causal_conv1d.py`, `halo/kernels/mamba2_mixer.py` | `agent-docs/models/nemotron-h.md`, `agent-docs/reference/configuration-reference.md` |
+| `halo/kernels/mamba2_scan.py`, `halo/kernels/gated_rms_norm.py`, `halo/kernels/causal_conv1d.py`, `halo/kernels/mamba2_mixer.py`, `halo/kernels/residual_rms_norm.py` | `agent-docs/models/nemotron-h.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/kernels/fla_launch.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/kernels/gated_delta_backward.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/models/families/inkling2.py` | `agent-docs/models/inkling2.md` |

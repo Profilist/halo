@@ -25,12 +25,14 @@ from halo.kernels.mamba2_mixer import (
     warm_mamba2_conv_scan,
 )
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
+from halo.kernels.residual_rms_norm import residual_rms_norm, supports_residual_rms_norm, warm_residual_rms_norm
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.checkpoint_graphs import register_graph_safe_layer
 from halo.models.gradient_checkpointing import (
     active_recompute_scope,
     install_output_projection,
     output_projection,
+    output_sum,
     patch_layer_forward,
 )
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -41,6 +43,9 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
+# Tokens a block's forward must exceed for its norm to take the residual kernel: at fewer the host cost of its launches
+# and autograd function outweighs the GPU time it saves, and the step is bound by the host.
+_RESIDUAL_NORM_MIN_TOKENS = 8192
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
@@ -143,6 +148,10 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
 
 def uses_mamba2_kernels() -> bool:
     return env_flag("HALO_MAMBA2_KERNELS", True)
+
+
+def uses_block_norm_kernel() -> bool:
+    return env_flag("HALO_NEMOTRON_H_BLOCK_NORM", True)
 
 
 def _replay_slot(owner: object) -> tuple[dict | None, torch.Tensor | None]:
@@ -408,6 +417,73 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    """A long forward through a hook-free norm whose weight the hidden state already matches in dtype, so upstream's
+    cast is a no-op."""
+    return (
+        "past_key_values" not in kwargs
+        and hidden_states.numel() > _RESIDUAL_NORM_MIN_TOKENS * hidden_states.shape[-1]
+        and uses_block_norm_kernel()
+        and isinstance(block.norm, nemotron_modeling.NemotronHRMSNorm)
+        and _hook_free(block.norm)
+        and supports_residual_rms_norm(hidden_states, block.norm.weight)
+    )
+
+
+def _patch_block() -> None:
+    """Each block's pre-norm on its kernel, which takes the residual's gradient into its own backward pass, and the
+    residual add as an output sum: the block's output is its checkpoint's, so a reentrant recompute leaves it
+    unwritten."""
+    block_cls = nemotron_modeling.NemotronHBlock
+    original_forward = block_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, cache=None, attention_mask=None, position_ids=None, use_cache=False, **kwargs):
+        if not _takes_residual_norm(self, hidden_states, kwargs):
+            return original_forward(
+                self,
+                hidden_states,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        normed, residual = residual_rms_norm(hidden_states, self.norm.weight, self.norm.variance_epsilon)
+        if self.block_type == "linear_attention":
+            mixed = self.mixer(normed, cache=cache, attention_mask=attention_mask, **kwargs)
+        elif self.block_type == "full_attention":
+            mixed, _ = self.mixer(
+                hidden_states=normed,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        else:
+            mixed = self.mixer(normed)
+        return output_sum(residual, mixed)
+
+    patch_layer_forward(block_cls, forward)
+
+
+def warm_block_norm_kernels(model: nn.Module) -> None:
+    """Compile the block norm's kernels for each CUDA block of ``model`` in every dtype it can compute in that they
+    take, so no step compiles one. Rank-local, no collective; a no-op with the knob off."""
+    if not uses_block_norm_kernel():
+        return
+    layouts = {
+        (module.norm.weight.device, module.norm.weight.dtype, module.norm.weight.shape[0])
+        for module in model.modules()
+        if isinstance(module, nemotron_modeling.NemotronHBlock) and module.norm.weight.device.type == "cuda"
+    }
+    for device, weight_dtype, hidden in sorted(layouts, key=str):
+        for dtype in _compute_dtypes(weight_dtype):
+            if dtype in (torch.bfloat16, torch.float16):
+                warm_residual_rms_norm(device, dtype, hidden)
+
+
 def _install_output_projection_at_init(owner: type, attr: str) -> None:
     original_init = owner.__init__
 
@@ -544,6 +620,11 @@ def apply_nemotron_h_patches() -> None:
         nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
     )
     verify_upstream_parameters(nemotron_modeling.NemotronHMoE.__init__, ("self", "config", "layer_idx"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
@@ -551,13 +632,16 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_gated_norm()
     _patch_output_projections()
+    _patch_block()
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels)
+    register_kernel_warmup(warm_block_norm_kernels)
     if is_global_main_process():
         scan = "on the Triton kernels" if uses_mamba2_kernels() else "per group in fp32"
         logger.info(
-            f"Patched Nemotron-H's Mamba scan and gated norm ({scan} where they take the layer), the scan per "
-            "document, its time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            f"Patched Nemotron-H's Mamba scan and gated norm ({scan} where they take the layer), the block norm with "
+            "its residual, the scan per document, its time-step limit, Radio's lambda1, and PEFT's Mamba target check "
+            "to admit out_proj"
         )
