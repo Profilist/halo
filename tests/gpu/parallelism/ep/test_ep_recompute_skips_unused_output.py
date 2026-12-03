@@ -2,9 +2,11 @@
 """A reentrant recompute of an EP layer, whose replayed combine never reads the expert output, builds the output's
 backward without computing it: no down-projection GEMM runs, and the loss and every gradient match the same step
 without checkpointing. A non-reentrant recompute refills the original graph, so it computes the output as before.
+GEMMs are counted on torch's grouped path and on the quack expert FFN, which Nemotron-H takes on B200/B300 here at
+any receive size.
 
-The negative control drops the routing weight's gradient from the recompute's activation scaling, which the gradient
-check must catch.
+The negative control drops the routing weight's gradient from the recompute's activation scaling (the quack FFN's
+routing weights), which the gradient check must catch.
 """
 
 import argparse
@@ -21,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels import moe_expert_ffn
 from halo.kernels.moe_gate_scale import gate_scaled
 from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
 from tests.common.ep_reference import random_token_batch
@@ -40,16 +43,34 @@ GATE_SCALE_IMPORTERS = (compute, nemotron_h_layer, gpt_oss_layer)
 
 
 class _GroupedGemmCounter:
-    """Grouped GEMM launches by pass: the checkpoint's original pass, its recompute, or neither (the backward)."""
+    """Grouped GEMM launches by pass: the checkpoint's original pass, its recompute, or neither (the backward); torch's
+    and the quack expert FFN's alike."""
 
     def __init__(self):
         self.counts = {"original": 0, "recompute": 0, "neither": 0}
-        self._grouped_mm = F.grouped_mm
 
-    def __call__(self, *args, **kwargs):
-        scope = active_recompute_scope()
-        self.counts["neither" if scope is None else "recompute" if scope.is_recompute else "original"] += 1
-        return self._grouped_mm(*args, **kwargs)
+    def count(self, gemm):
+        def counted(*args, **kwargs):
+            scope = active_recompute_scope()
+            self.counts["neither" if scope is None else "recompute" if scope.is_recompute else "original"] += 1
+            return gemm(*args, **kwargs)
+
+        return counted
+
+    def patches(self) -> list:
+        quack = moe_expert_ffn._quack()
+        patches = [mock.patch.object(F, "grouped_mm", self.count(F.grouped_mm))]
+        if quack is not None:
+            counted = quack._replace(gemm_act=self.count(quack.gemm_act), gemm_dact=self.count(quack.gemm_dact))
+            patches += [
+                mock.patch.object(moe_expert_ffn, "_gemm", self.count(moe_expert_ffn._gemm)),
+                mock.patch.object(moe_expert_ffn, "_quack", lambda: counted),
+            ]
+        return patches
+
+
+def _expert_ffn_without_weight_gradient(x, weights, *args, **kwargs):
+    return moe_expert_ffn.expert_ffn(x, weights.detach(), *args, **kwargs)
 
 
 def _step(ctx, family: str, checkpointing: bool | None, *, control: bool = False):
@@ -64,14 +85,19 @@ def _step(ctx, family: str, checkpointing: bool | None, *, control: bool = False
     ids, labels = random_token_batch(model.get_input_embeddings().num_embeddings, BATCH, SEQ, ctx.device, SEED)
     counter = _GroupedGemmCounter()
     with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         if control:
             for module in GATE_SCALE_IMPORTERS:
                 stack.enter_context(
                     mock.patch.object(module, "gate_scaled", lambda h, w, **kw: gate_scaled(h, w.detach(), **kw))
                 )
+            stack.enter_context(mock.patch.object(compute, "expert_ffn", _expert_ffn_without_weight_gradient))
         for counted in (False, True):
             model.zero_grad(set_to_none=True)
-            with mock.patch.object(F, "grouped_mm", counter) if counted else contextlib.nullcontext():
+            with contextlib.ExitStack() as counting:
+                if counted:
+                    for patch in counter.patches():
+                        counting.enter_context(patch)
                 loss = model(input_ids=ids, labels=labels).loss
                 loss.backward()
     grads = {name: p.grad.float().clone() for name, p in model.named_parameters() if p.grad is not None}

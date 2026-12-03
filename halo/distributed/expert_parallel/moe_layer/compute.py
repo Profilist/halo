@@ -17,6 +17,12 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.moe_expert_ffn import (
+    EXPERT_FFN_MIN_ROWS_PER_GROUP,
+    expert_ffn,
+    supports_quack_expert_ffn,
+    warm_expert_ffn,
+)
 from halo.kernels.moe_gate_scale import gate_scaled
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
@@ -57,6 +63,12 @@ class EPExpertComputeMixin:
     # Whether the expert FFN's output is its down projection's, linear in that projection's input, which leaving an
     # unused output uncomputed rests on; False for a family that transforms it past the projection.
     _FFN_ENDS_IN_DOWN_PROJECTION: ClassVar[bool] = True
+
+    # The quack name of the activation of an ungated, bias-free expert FFN ``act(x @ up_proj) @ down_proj``, set by a
+    # family whose experts are that; None keeps the grouped path on torch's GEMMs.
+    _expert_ffn_activation: str | None = None
+    # Latched with the kernel warm-up: whether the grouped path may run on :func:`expert_ffn`.
+    _quack_expert_ffn: bool = False
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -166,6 +178,12 @@ class EPExpertComputeMixin:
         if self._expert_kernels_warmed or not (grouped or dispatched):
             return
         self._expert_kernels_warmed = True
+        self._quack_expert_ffn = (
+            grouped
+            and dtype == torch.bfloat16
+            and not self.ep_config.experts_fsdp_managed
+            and supports_quack_expert_ffn(device, self._expert_ffn_activation)
+        )
         width = 2 * self._expert_intermediate_width()
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
@@ -178,6 +196,15 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                if self._quack_expert_ffn:
+                    warm_expert_ffn(
+                        self.experts_per_rank,
+                        hidden,
+                        self._expert_intermediate_width(),
+                        top_k,
+                        self._expert_ffn_activation,
+                        device,
+                    )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -271,6 +298,10 @@ class EPExpertComputeMixin:
         so the FFN casts its weights to ``output_dtype``. With the output unused the routing weight scales the
         activation instead, as ``(w·a)·W = w·(a·W)``: the backward then reads neither the down projection's output nor
         the unpermute's, so neither is computed."""
+        if self._runs_quack_expert_ffn(tokens, experts, output_dtype, recv_counts):
+            return self._compute_experts_quack(
+                tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+            )
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
@@ -293,6 +324,53 @@ class EPExpertComputeMixin:
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+        )
+
+    def _runs_quack_expert_ffn(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        output_dtype: torch.dtype,
+        recv_counts: tuple[int, ...] | None,
+    ) -> bool:
+        """Read per call: adapters toggle (a reference forward runs them off), the precision is set after load, and the
+        receive sizes the work. Ranks may differ, as both paths are local to the rank."""
+        if not (
+            self._quack_expert_ffn
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and (self._lowp is None or not self._lowp.enabled)
+            and tokens.dtype == output_dtype == torch.bfloat16
+        ):
+            return False
+        rows = experts.numel() if recv_counts is None else sum(recv_counts)
+        return rows >= EXPERT_FFN_MIN_ROWS_PER_GROUP * self.experts_per_rank
+
+    def _compute_experts_quack(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+        output_unused: bool,
+    ) -> torch.Tensor:
+        """Sort -> :func:`expert_ffn`, which gathers the rows itself; the routing weights stay fp32 through the weighted
+        combine and the down projection's backward, in the first pass and the recompute alike."""
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
+        )
+        return expert_ffn(
+            tokens,
+            sorted_weights,
+            self.up_proj.to(output_dtype),
+            self.down_proj.to(output_dtype),
+            sorted_token_idx,
+            offs,
+            inv_map,
+            self._expert_ffn_activation,
+            output_unused=output_unused and self._supports_output_skip,
         )
 
     def _grouped_expert_ffn(

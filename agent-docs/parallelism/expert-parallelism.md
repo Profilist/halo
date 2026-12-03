@@ -412,7 +412,8 @@ unpermute onto the activation, `(w·a)·W = w·(a·W)`, in one kernel each way (
 which also squares for Nemotron-H's relu2). The down projection's backward then needs its input and the unpermute's
 backward needs nothing of its input, so neither forward runs: no down-projection GEMM (nor an adapter's outer
 GEMM on it) and no weighted gather in the recompute. The routing weight's gradient comes from the activation
-kernel, `⟨∂L/∂(w·a), a⟩`. The loss is unchanged, since the original pass computes the output as before, and
+kernel, `⟨∂L/∂(w·a), a⟩`; on the [quack expert FFN](../optimization/grouped-gemm.md#the-quack-expert-ffn) the
+recompute runs the up projection alone and the backward's epilogue reduces it. The loss is unchanged, since the original pass computes the output as before, and
 gradients move only by where bf16 rounds the weight. The per-expert loop, `ep_size` 1, low precision (whose
 quantized down projection would round the moved weight into its input) and a non-reentrant recompute (which
 refills the original graph's saved tensors in order and must retrace it) compute the output as before.
@@ -520,7 +521,10 @@ kernels it compiles ([The recompute skips the expert output](#the-recompute-skip
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
 receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
-also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
+also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`). Where the layer takes the
+[quack expert FFN](../optimization/grouped-gemm.md#the-quack-expert-ffn) it also runs that, forward with and without
+its output and backward, over one row per local expert (`warm_expert_ffn`): its pinned configs compile once for every
+row count.
 
 The warm-up's inputs are zeros, and its backward runs under identity saved-tensor hooks. The expert FFN's
 LoRA dropout draws, so the GEMM warm-up restores the RNG after it, and its backward leaves no gradient.
