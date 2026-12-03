@@ -60,13 +60,14 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         x: torch.Tensor,
         proj: Callable[[torch.Tensor, str], torch.Tensor],
         gate_weights: torch.Tensor | None = None,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if gate_weights is not None:
             raise ValueError(
                 f"{type(self).__name__} normalizes each expert output past its down projection, so a routing weight "
                 f"cannot move ahead of it; _FFN_ENDS_IN_DOWN_PROJECTION keeps the output skip off."
             )
-        return self.experts.post_expert_norm(super()._glu_ffn(x, proj))
+        return self.experts.post_expert_norm(super()._glu_ffn(x, proj, rows=rows))
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

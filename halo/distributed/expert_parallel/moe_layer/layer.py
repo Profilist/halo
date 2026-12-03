@@ -18,6 +18,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CHECKPOINT_GRAPHS,
     EP_OVERLAP_MIN_TOKENS,
     EP_SYNC_FREE_DISPATCH,
+    EP_SYNC_FREE_TOKENS,
 )
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
@@ -28,7 +29,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_optional_flag
 from halo.hardware import current_device
-from halo.models.checkpoint_graphs import CollectiveGraphHooks, graph_tokens
+from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
 from halo.models.moe.balancing import has_expert_load_token_weights
 from halo.models.moe.family_specs import MoEFamilySpec
@@ -364,7 +365,7 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        sync_free = self.dispatches_sync_free(flat.shape[0])
+        sync_free = self._dispatches_sync_free(flat.shape[0], experts.shape[1])
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self, sync_free=sync_free
@@ -377,7 +378,10 @@ class EPMoELayerBase(
                 recv_topk_weights,
                 input_dtype,
                 recv_counts=recv_counts,
-                valid_rows=self.dispatcher.valid_receive_rows(handle) if sync_free else None,
+                # Off the dispatch's result, so the recompute replaying its cache reads the first pass's choice.
+                valid_rows=self.dispatcher.valid_receive_rows(handle)
+                if handle is not None and recv_counts is None
+                else None,
                 output_unused=self.dispatcher.is_combine_input_unused(),
             )
 
@@ -419,19 +423,29 @@ class EPMoELayerBase(
             return "expert load weighted per token"
         return None
 
-    def _prepare_graph_call(self, tokens: int) -> tuple[int, int]:
-        """The dispatch's per-forward collective; the transport buffer and expert-load counter a capture bakes in."""
-        buffer = self.dispatcher.prepare_dispatch(tokens, self.top_k)
-        return id(buffer), id(getattr(self, "expert_load_counter", None))
+    def _prepare_graph_call(self, tokens: int) -> tuple[int, int, int] | None:
+        """The dispatch's per-forward collective; the transport buffer, receive bound and expert-load counter a capture
+        bakes in, or None where the forward dispatches with host-side counts."""
+        buffer, capacity = self.dispatcher.prepare_dispatch(tokens, self.top_k)
+        if capacity > EP_SYNC_FREE_TOKENS:
+            return None
+        return id(buffer), capacity, id(getattr(self, "expert_load_counter", None))
 
     def _graph_mutated_state(self) -> list[torch.Tensor]:
         counter = getattr(self, "expert_load_counter", None)
         return [] if counter is None else [counter]
 
-    def dispatches_sync_free(self, tokens: int) -> bool:
-        """Whether a forward of ``tokens`` tokens on this rank dispatches without waiting for its receive counts: the
-        short forwards a graph-replaying block captures, which are bound by the host."""
-        return EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device() and tokens <= graph_tokens()
+    def _dispatches_sync_free(self, tokens: int, top_k: int) -> bool:
+        """COLLECTIVE once per forward (the dispatch's capacity agreement). Whether a dispatch of ``tokens`` tokens by
+        ``top_k`` experts on this rank leaves its receive counts on the device: the short forwards a graph-replaying
+        block captures, decided on the capacity every rank agreed on, as every rank must size the receive alike. A
+        recompute replays its first pass's dispatch."""
+        if not (EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device()):
+            return False
+        scope = active_recompute_scope()
+        if scope is not None and scope.is_recompute:
+            return False
+        return self.dispatcher.prepare_dispatch(tokens, top_k)[1] <= EP_SYNC_FREE_TOKENS
 
     def _dispatch_stays_on_device(self) -> bool:
         """A family whose block replays as CUDA graphs, at a dispatch group, on the grouped bf16 path DeepEP V2 feeds

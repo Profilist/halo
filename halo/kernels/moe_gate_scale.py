@@ -12,22 +12,33 @@ _ROWS = 4
 _BLOCK_M = 1024
 
 
+@triton.jit
+def _live_rows(rows, n_rows, rows_ptr, DEVICE_ROWS: tl.constexpr):
+    # With DEVICE_ROWS the rows from the count at rows_ptr on are padding, neither read nor written.
+    live = rows < n_rows
+    if DEVICE_ROWS:
+        live = live & (rows < tl.load(rows_ptr))
+    return live
+
+
 # ``n_rows`` (the expert-sorted slots) changes every step; see ``fused_glu._glu_fwd_kernel``.
 @triton.jit(do_not_specialize=["n_rows"])
 def _gate_scale_fwd_kernel(
     hidden_ptr,
     weight_ptr,
     out_ptr,
+    rows_ptr,
     n_rows,
     width,
     hidden_stride,
     RELU_SQUARED: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    DEVICE_ROWS: tl.constexpr,
 ):
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    row_mask = rows < n_rows
+    row_mask = _live_rows(rows, n_rows, rows_ptr, DEVICE_ROWS)
     mask = row_mask[:, None] & (cols < width)[None, :]
     h = tl.load(hidden_ptr + rows[:, None] * hidden_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     if RELU_SQUARED:
@@ -46,6 +57,7 @@ def _gate_scale_bwd_kernel(
     weight_ptr,
     grad_hidden_ptr,
     grad_weight_ptr,
+    rows_ptr,
     n_rows,
     width,
     hidden_stride,
@@ -53,10 +65,11 @@ def _gate_scale_bwd_kernel(
     RELU_SQUARED: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    DEVICE_ROWS: tl.constexpr,
 ):
     # grad_h = grad * w * act'(h); grad_w = <grad, act(h)> per row, in fp32, without atomics.
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
-    row_mask = rows < n_rows
+    row_mask = _live_rows(rows, n_rows, rows_ptr, DEVICE_ROWS)
     w = tl.load(weight_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
     dot = tl.zeros((ROWS,), dtype=tl.float32)
     for start in range(0, width, BLOCK_M):
@@ -84,7 +97,7 @@ def _row_strided(t: torch.Tensor) -> torch.Tensor:
 
 class _GateScale(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden: torch.Tensor, weights: torch.Tensor, relu_squared: bool):
+    def forward(ctx, hidden: torch.Tensor, weights: torch.Tensor, relu_squared: bool, rows: torch.Tensor | None):
         hidden, weights = _row_strided(hidden), weights.contiguous()
         n_rows, width = hidden.shape
         out = torch.empty((n_rows, width), device=hidden.device, dtype=hidden.dtype)
@@ -94,20 +107,22 @@ class _GateScale(torch.autograd.Function):
                 hidden,
                 weights,
                 out,
+                weights if rows is None else rows,
                 n_rows,
                 width,
                 hidden.stride(0),
                 RELU_SQUARED=relu_squared,
                 ROWS=_ROWS,
                 BLOCK_M=_BLOCK_M,
+                DEVICE_ROWS=rows is not None,
             )
-        ctx.save_for_backward(hidden, weights)
+        ctx.save_for_backward(hidden, weights, rows)
         ctx.relu_squared = relu_squared
         return out
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
-        hidden, weights = ctx.saved_tensors
+        hidden, weights, rows = ctx.saved_tensors
         grad = _row_strided(grad)
         n_rows, width = hidden.shape
         grad_hidden = torch.empty((n_rows, width), device=hidden.device, dtype=hidden.dtype)
@@ -119,6 +134,7 @@ class _GateScale(torch.autograd.Function):
                 weights,
                 grad_hidden,
                 grad_weights,
+                weights if rows is None else rows,
                 n_rows,
                 width,
                 hidden.stride(0),
@@ -126,14 +142,18 @@ class _GateScale(torch.autograd.Function):
                 RELU_SQUARED=ctx.relu_squared,
                 ROWS=_ROWS,
                 BLOCK_M=_BLOCK_M,
+                DEVICE_ROWS=rows is not None,
             )
-        return grad_hidden, grad_weights.to(weights.dtype), None
+        return grad_hidden, grad_weights.to(weights.dtype), None, None
 
 
-def gate_scaled(hidden: torch.Tensor, weights: torch.Tensor, *, relu_squared: bool = False) -> torch.Tensor:
+def gate_scaled(
+    hidden: torch.Tensor, weights: torch.Tensor, *, relu_squared: bool = False, rows: torch.Tensor | None = None
+) -> torch.Tensor:
     """``weights[:, None] * act(hidden)`` in ``hidden``'s dtype, computed in fp32 and rounded once; ``hidden`` is
-    ``[rows, width]``, ``weights`` one per row, ``act`` ReLU² with ``relu_squared``, else the identity."""
+    ``[rows, width]``, ``weights`` one per row, ``act`` ReLU² with ``relu_squared``, else the identity. ``rows``, a
+    one-element int32 CUDA tensor, counts the live rows: those past it are padding, left unwritten both ways."""
     if hidden.is_cuda:
-        return _GateScale.apply(hidden, weights, relu_squared)
+        return _GateScale.apply(hidden, weights, relu_squared, rows)
     activated = torch.square(F.relu(hidden.float())) if relu_squared else hidden.float()
     return (activated * weights.float().unsqueeze(-1)).to(hidden.dtype)

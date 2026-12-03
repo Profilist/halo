@@ -231,6 +231,9 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 class DeepEPBackend(ABC):
     """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
 
+    # Whether the dispatch can keep its receive counts on the device (``dispatch_forward(sync_free=True)``).
+    SUPPORTS_SYNC_FREE: bool = False
+
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
@@ -243,19 +246,22 @@ class DeepEPBackend(ABC):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
 
-    # Whether the dispatch can keep its receive counts on the device (``dispatch_forward(sync_free=True)``).
-    SUPPORTS_SYNC_FREE: bool = False
-
     @abstractmethod
     def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free: bool = False):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1. With
-        ``sync_free`` the host waits for nothing: the receive is sized for the most any rank can send, the rows past
-        :meth:`valid_receive_rows` hold garbage, and ``recv_counts`` is None."""
+        ``sync_free`` the host waits for nothing: the receive is sized for the most every rank can send at this
+        forward's agreed capacity, the rows past :meth:`valid_receive_rows` hold garbage, and ``recv_counts`` is
+        None."""
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         """The received row count of a sync-free dispatch, as a one-element int32 CUDA tensor."""
         raise NotImplementedError(f"{type(self).__name__} has no sync-free dispatch")
+
+    @property
+    def capacity_needed(self) -> int:
+        """The tokens per rank the last :meth:`ensure` agreed on, which bounds a sync-free receive."""
+        return 0
 
     @abstractmethod
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under: Callable[[], None] | None = None):
@@ -289,6 +295,8 @@ class _ElasticBackend(DeepEPBackend):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
+        # This forward's agreed capacity, which bounds a sync-free receive tighter than the arena's headroom does.
+        self._capacity_needed = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
@@ -296,6 +304,7 @@ class _ElasticBackend(DeepEPBackend):
         d = self._d
         needed = self._resolve_capacity(num_tokens, num_topk)
         reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
+        self._capacity_needed = needed
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
@@ -384,13 +393,18 @@ class _ElasticBackend(DeepEPBackend):
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
-            num_max_tokens_per_rank=self._arena.capacity,
+            # Every rank of the group passes the same value: the agreed capacity, or the arena's.
+            num_max_tokens_per_rank=self._capacity_needed if sync_free else self._arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             do_cpu_sync=not sync_free,
         )
         recv_counts = None if sync_free else tuple(handle.num_recv_tokens_per_expert_list)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    @property
+    def capacity_needed(self) -> int:
+        return self._capacity_needed
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         # Inclusive prefix sum over the source ranks: its last element is every row received.

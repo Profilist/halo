@@ -238,11 +238,12 @@ class DeepEPDispatcher:
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
-    def prepare_dispatch(self, num_tokens: int, num_topk: int) -> object:
+    def prepare_dispatch(self, num_tokens: int, num_topk: int) -> tuple[object, int]:
         """COLLECTIVE over the EP group, once per forward: build or grow the buffer a dispatch of ``num_tokens`` tokens
-        by ``num_topk`` experts takes, as the dispatch does first; returns that buffer."""
+        by ``num_topk`` experts takes, as the dispatch does first; returns that buffer and the capacity every rank
+        agreed on, which a sync-free dispatch is sized by."""
         self._ensure_buffer(num_tokens, num_topk)
-        return self.backend.buffer
+        return self.backend.buffer, self.backend.capacity_needed
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         """A sync-free dispatch's received row count, on the device."""

@@ -63,22 +63,25 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
-    def _gate_scaled_activation(self, tokens: torch.Tensor, gate_weights: torch.Tensor) -> torch.Tensor:
+    def _gate_scaled_activation(
+        self, tokens: torch.Tensor, gate_weights: torch.Tensor, rows: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """The activation with each row scaled by its routing weight, in one kernel where the activation is relu2."""
         if self._relu_squared:
-            return gate_scaled(tokens, gate_weights, relu_squared=True)
-        return gate_scaled(self._expert_activation(tokens), gate_weights)
+            return gate_scaled(tokens, gate_weights, relu_squared=True, rows=rows)
+        return gate_scaled(self._expert_activation(tokens), gate_weights, rows=rows)
 
     def _glu_ffn(
         self,
         x: torch.Tensor,
         proj: Callable[[torch.Tensor, str], torch.Tensor],
         gate_weights: torch.Tensor | None = None,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden = proj(x, "up_proj")
         if gate_weights is None:
             return proj(self._expert_activation(hidden), "down_proj")
-        return proj(self._gate_scaled_activation(hidden, gate_weights), "down_proj")
+        return proj(self._gate_scaled_activation(hidden, gate_weights, rows), "down_proj")
 
     def _glu_combine_name(self) -> str:
         return "none (gateless)"

@@ -47,7 +47,8 @@ class CollectiveGraphHooks:
     """What a layer whose forward runs collectives (an EP layer's dispatch) gives its graphs. Its ranks agree over
     ``group`` to capture, as the warm-up runs the collectives; ``prepare(tokens)`` runs the layer's per-forward
     collectives on every call before any graph decision and returns a comparable key of what a capture bakes in (the
-    transport buffer), a change of which drops the graphs on every rank; ``state()`` lists the tensors the forward updates in place, put back
+    transport buffer), a change of which drops the graphs on every rank, or None for a call that cannot replay, which
+    the collectives make the same on every rank; ``state()`` lists the tensors the forward updates in place, put back
     after the warm-up; ``scope()`` opens the recompute scope the two passes share, whose first-pass results stay alive
     for the backward graph; ``pinned`` names the parameters whose storage never moves, which the graphs read in place."""
 
@@ -445,9 +446,10 @@ class _LayerGraphs:
             self.hooks, self.hooks_read = _registration(layer)[2](layer), True
         if self.hooks is None:
             return None
-        hidden = args[0]
-        self.prepared = self.hooks.prepare(hidden.numel() // max(hidden.shape[-1], 1))
-        if self.captured is not None and self.prepared != self.baked:
+        hidden = args[0] if args and isinstance(args[0], torch.Tensor) else None
+        # A call the graphs cannot take (_refusal names it) leaves the collectives to the layer's own forward.
+        self.prepared = None if hidden is None else self.hooks.prepare(hidden.numel() // max(hidden.shape[-1], 1))
+        if self.captured is not None and self.prepared is not None and self.prepared != self.baked:
             self.captured, self.refused = None, True
             _log_refusal(layer, "its transport buffer was rebuilt after the capture")
         return self.hooks
@@ -458,6 +460,8 @@ class _LayerGraphs:
         collectives: the replayed recompute, like the eager one, reads the first pass's results."""
         self.calls += 1
         layer = self.layer()
+        if self.prepared is None:
+            call = None
         captured = self.captured
         if captured is not None:
             if call is None:

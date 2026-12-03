@@ -230,7 +230,8 @@ class EPExpertComputeMixin:
         try:
             trainable = [param for _, param in self.expert_named_params() if param.requires_grad]
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-                for rows_per_expert in (1, GROUPED_MM_SMALL_TILE_DIM + 1):
+                # The last pass in the replayed recompute's form over a padded sort, as a sync-free receive runs it.
+                for rows_per_expert, padded in ((1, False), (GROUPED_MM_SMALL_TILE_DIM + 1, False), (1, True)):
                     rows = experts * rows_per_expert
                     tokens = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
                     offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32) * rows_per_expert
@@ -239,8 +240,17 @@ class EPExpertComputeMixin:
                     gate_weights = None
                     if self._supports_output_skip and rows_per_expert == 1:
                         gate_weights = torch.zeros(rows, device=device, dtype=dtype, requires_grad=True)
+                    elif padded:
+                        continue
                     with torch.amp.autocast("cuda", dtype=dtype):
-                        out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype, gate_weights=gate_weights)
+                        out = self._grouped_expert_ffn(
+                            tokens,
+                            offs,
+                            expert_ids,
+                            dtype,
+                            gate_weights=gate_weights,
+                            rows=offs[-1:] if padded else None,
+                        )
                     torch.autograd.grad(out.sum(), [tokens, *trainable], allow_unused=True)
             if self._lowp is not None and self._lowp.native and self._lowp.backward_precision == "fp8":
                 for _, bank in self._base_expert_named_params():
@@ -316,6 +326,8 @@ class EPExpertComputeMixin:
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts, valid_rows=valid_rows)
         )
+        # Under a device row count the slots past offs[-1] are padding the elementwise kernels skip.
+        rows = offs[-1:] if valid_rows is not None else None
         if output_unused and self._supports_output_skip:
             # The weights at the run dtype, as the unpermute applies them, so the gradients match the computed path's.
             with torch.amp.autocast("cuda", dtype=output_dtype):
@@ -326,15 +338,21 @@ class EPExpertComputeMixin:
                     output_dtype,
                     gate_weights=sorted_weights.to(output_dtype),
                     output_unused=True,
+                    rows=rows,
                 )
             # An fp32 expert bias (GptOss under fp32_experts) widens the output, whose dtype the combine's gradient takes.
-            return MoEWeightedUnpermute.apply(expert_out.to(output_dtype), None, sorted_token_idx, inv_map, True)
+            return MoEWeightedUnpermute.apply(expert_out.to(output_dtype), None, sorted_token_idx, inv_map, True, rows)
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype, rows=rows)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            False,
+            rows,
         )
 
     def _runs_quack_expert_ffn(
@@ -393,15 +411,16 @@ class EPExpertComputeMixin:
         *,
         gate_weights: torch.Tensor | None = None,
         output_unused: bool = False,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends. ``gate_weights`` scale
         each row's activation ahead of the down projection; ``output_unused`` leaves that projection's output
-        uncomputed."""
+        uncomputed; ``rows``, ``offs[-1:]`` of a padded sort, lets the elementwise kernels skip the padding."""
 
         def proj(x: torch.Tensor, attr: str) -> torch.Tensor:
             return self._expert_proj(x, attr, offs, output_dtype, output_unused=output_unused and attr == "down_proj")
 
-        return self._glu_ffn(sorted_tokens, proj, gate_weights)
+        return self._glu_ffn(sorted_tokens, proj, gate_weights, rows)
 
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:
         """``recv_counts`` when it holds one count per local expert; at ``ep_size > 1`` it sizes the index reads."""
@@ -431,7 +450,8 @@ class EPExpertComputeMixin:
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        rows = offs[-1:] if valid_rows is not None else None
+        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, rows)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(
@@ -531,14 +551,16 @@ class EPExpertComputeMixin:
         x: torch.Tensor,
         proj: Callable[[torch.Tensor, str], torch.Tensor],
         gate_weights: torch.Tensor | None = None,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The GLU FFN through ``proj(x, weight_attr)`` on either stored layout, for the loop and grouped paths;
-        ``gate_weights`` scale each row of the combine ahead of the down projection."""
+        ``gate_weights`` scale each row of the combine ahead of the down projection, past ``rows`` on the device left
+        unwritten."""
         if self._stores_fused_glu:
             hidden = self._glu_combine_packed(proj(x, "gate_up_proj"))
         else:
             hidden = self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj"))
-        return proj(hidden if gate_weights is None else gate_scaled(hidden, gate_weights), "down_proj")
+        return proj(hidden if gate_weights is None else gate_scaled(hidden, gate_weights, rows=rows), "down_proj")
 
     def _expert_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         out = self._expert_base_proj_single(idx, x, weight_attr)

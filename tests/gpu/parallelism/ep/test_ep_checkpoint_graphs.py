@@ -2,7 +2,7 @@
 """Nemotron-H's EP MoE blocks replayed as CUDA graphs under the scoped reentrant checkpoint, their dispatch keeping the
 receive counts on the device: over steps of fresh routings with an optimizer step between them, every loss, gradient
 and expert-load count equals the eager checkpoint's on the same sync-free dispatch bit for bit, and the host-synced
-dispatch's to the loss checks' tolerance; the MoE blocks replay from the second step. Ranks whose second calls differ
+dispatch's loss and gradients to a tolerance a padding row leaking into them would break; the MoE blocks replay from the second step. Ranks whose second calls differ
 in shape capture on none of them and keep the eager checkpoint, with no rank left in a collective.
 
 The negative control replays the forward graph of one step's first pass for the next step's input, which the loss check
@@ -23,6 +23,7 @@ from halo.models import checkpoint_graphs
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.ep_reference import random_token_batch
 from tests.common.harness import gpu_test_main
+from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -30,8 +31,10 @@ SEED = 42
 BATCH, SEQ = 2, 128
 STEPS = 6
 BIAS_SCALE = 0.05
-# The kit's loss check at step 1, for the host-synced dispatch, whose grouped GEMMs take other tile shapes.
+# The kit's loss check at step 1, for the host-synced dispatch, whose grouped GEMMs take other tile shapes; a padding row
+# leaking into a weight gradient would be off by its whole norm.
 LOSS_REL_TOL = 1e-2
+GRAD_REL_TOL = 1e-2
 
 
 def _model(ctx):
@@ -120,6 +123,13 @@ def run(ctx):
         checks[f"step{step + 1}_grads_match_eager_bitwise"] = not differing
         checks[f"step{step + 1}_expert_load_matches_eager"] = same_counts
         checks[f"step{step + 1}_loss_matches_synced_dispatch"] = rel <= LOSS_REL_TOL
+        worst = max(
+            fro_rel_err(g["grads"][name], s["grads"][name]) for name in s["grads"] if s["grads"][name].norm() > 0
+        )
+        checks[f"step{step + 1}_grads_match_synced_dispatch"] = g["grads"].keys() == s["grads"].keys() and (
+            worst <= GRAD_REL_TOL
+        )
+        metrics[f"step{step + 1}_worst_grad_rel_err_vs_synced"] = worst
         expected = "CheckpointFunctionBackward" if step == 0 else "_GraphedCheckpointBackward"
         checks[f"step{step + 1}_moe_blocks_{'eager' if step == 0 else 'replay'}"] = bool(g["nodes"]) and all(
             node == expected for node in g["nodes"]
