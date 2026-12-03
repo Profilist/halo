@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""The quack routed-expert FFN against an fp64 reference, output and every gradient (rows, routing weights, both
-expert banks), no further off than the eager bf16 per-expert loop, at Lightning's widths and a small one, with empty
-experts and the row-strided input DeepEP hands over; without its output the gradients are the same, and frozen banks
-take none. quack's per-shape plan caches stay bounded over routings of new shapes. The negative control drops the
+"""The quack routed-expert FFN against fp64, output and every gradient, no further off than the eager bf16 loop, at
+Lightning's widths and a small one with empty experts, on DeepEP's row-strided input; without its output the gradients
+are the same, frozen banks take none, and quack's per-shape plan caches stay bounded. The control drops the
 routing-weight gradient the down projection's epilogue reduces."""
 
 import functools
@@ -191,14 +190,19 @@ def run(ctx):
     warm_expert_ffn(16, 2688, 1856, _TOP_K, "relu_sq", device)
     for shape in _SHAPES:
         tag = "x".join(map(str, shape[:4])) + f"-empty{shape[4]}"
-        for test in (
-            test_the_kernel_matches_fp64,
-            test_without_its_output_the_gradients_are_the_same,
-            test_frozen_banks_take_no_gradient,
-        ):
-            record_check(
-                checks, f"{test.__name__.removeprefix('test_')}[{tag}]", functools.partial(test, device, shape)
-            )
+        record_check(
+            checks, f"the_kernel_matches_fp64[{tag}]", functools.partial(test_the_kernel_matches_fp64, device, shape)
+        )
+        record_check(
+            checks,
+            f"without_its_output_the_gradients_are_the_same[{tag}]",
+            functools.partial(test_without_its_output_the_gradients_are_the_same, device, shape),
+        )
+        record_check(
+            checks,
+            f"frozen_banks_take_no_gradient[{tag}]",
+            functools.partial(test_frozen_banks_take_no_gradient, device, shape),
+        )
     record_check(checks, "the_plan_caches_stay_bounded", functools.partial(test_the_plan_caches_stay_bounded, device))
     record_check(
         checks,
