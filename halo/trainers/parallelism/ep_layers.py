@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
@@ -62,9 +63,10 @@ def require_ep_config(ep_config):
 
 
 class EPLayersMixin:
-    # ``id(param)`` sets by name. FSDP2 replaces the Parameter objects it manages, so a set taken before
-    # the wrap names dead objects: the wrap clears them all.
-    _param_id_caches: dict[str, set[int]]
+    # Structural facts about the parameters by name: ``id(param)`` sets, the parameter classes the grad sweep reduces,
+    # the group the norm reduces over. FSDP2 replaces the Parameter objects it manages, so a fact taken before the
+    # wrap names dead objects: the wrap clears them all.
+    _param_id_caches: dict[str, Any]
 
     def _ep_layers(self) -> list[EPMoELayerBase]:
         """Memoized per model object, since it is read every logging step and save. Module objects survive the FSDP2
@@ -75,7 +77,7 @@ class EPLayersMixin:
             self._ep_layers_of = (self.model, layers)
         return layers
 
-    def _memoized_param_ids(self, key: str, build: Callable[[], set[int]]) -> set[int]:
+    def _memoized_param_ids[T](self, key: str, build: Callable[[], T]) -> T:
         if key not in self._param_id_caches:
             self._param_id_caches[key] = build()
         return self._param_id_caches[key]

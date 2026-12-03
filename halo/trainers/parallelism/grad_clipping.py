@@ -69,6 +69,17 @@ def scale_shards_to_max_norm_(
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
 
 
+def stepped_param_ids(trainer, optimizer) -> set[int]:
+    """Ids of every parameter ``optimizer`` steps, memoized on ``trainer`` per optimizer object and parameter count,
+    which a group added later changes: the walk is host time on every step's critical path."""
+    count = sum(len(group["params"]) for group in optimizer.param_groups)
+    cached, cached_count, ids = getattr(trainer, "_stepped_param_ids_of", (None, 0, None))
+    if cached is not optimizer or cached_count != count:
+        ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
+        trainer._stepped_param_ids_of = (optimizer, count, ids)
+    return ids
+
+
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -156,6 +167,9 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        # Equal parameter sets have equal subsets with gradients: only differing sets read gradient presence.
+        if {id(p) for p in params} == stepped_param_ids(self, optimizer):
+            return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
@@ -166,35 +180,23 @@ class GradientClippingMixin:
         expert bucket's squared norm is divided by ``expert_divisor`` squared, a power-of-two divide its grads still
         owe the optimizer."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
-        total_norm_sq = norm_sq["other"]
+        shards = self._bucket_grad_shards(params)
+        # A bucket this layout does not reduce never joins the total, so it is not normed.
+        total_norm_sq = local_grad_norm_sq(shards["other"], device=device)
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
-                norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
+                *(local_grad_norm_sq(shards[name], device=device) for name in ("tp1d", "tp2d", "dp"))
             )
         elif self._fsdp_wrapped:
-            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
-            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            fsdp_norm_sq = local_grad_norm_sq(shards["fsdp_full"], device=device)
+            group = self._memoized_param_ids("fsdp_norm_group", self._fsdp_norm_group)
+            dist.all_reduce(fsdp_norm_sq, op=dist.ReduceOp.SUM, group=group)
+            total_norm_sq = total_norm_sq + fsdp_norm_sq
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
         if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
+            expert_norm_sq = local_grad_norm_sq(shards["expert"], device=device)
             if expert_divisor > 1:
                 # A power-of-two scale is exact, so this is the squared norm of the divided grads in the normal range.
                 expert_norm_sq = expert_norm_sq / expert_divisor**2
@@ -207,6 +209,17 @@ class GradientClippingMixin:
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()
+
+    def _fsdp_norm_group(self) -> dist.ProcessGroup | None:
+        """The ``fsdp_full`` bucket's group, off the first non-expert DTensor *parameter*, which exists in identical
+        order on every rank (unlike the first non-None grad); without one, the stage group, never a cross-stage
+        reduce."""
+        expert_ids = self._get_sharded_expert_param_ids()
+        sharded = next(
+            (p for p in self._top_level_model().parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+            None,
+        )
+        return self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
 
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),

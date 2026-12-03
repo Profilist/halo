@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from halo.trainers.parallelism.ep_layers import EPLayersMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from tests.common.gloo import new_groups, run_gloo_ranks
@@ -49,9 +50,10 @@ class _Model(nn.Module):
         self.router = nn.Parameter(torch.zeros(2))
 
 
-class _Host(GradientClippingMixin, GradientSyncMixin):
+class _Host(EPLayersMixin, GradientClippingMixin, GradientSyncMixin):
     def __init__(self, model, ep_config):
         self.model = model
+        self._param_id_caches = {}
         self.optimizer = None
         self.accelerator = SimpleNamespace(clip_grad_norm_=None)
         self.parallelism_config = SimpleNamespace(is_tp_mode=False)

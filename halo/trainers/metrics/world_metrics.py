@@ -102,8 +102,12 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
     compensation is added only when nonzero and finite."""
-    total, compensation = torch.zeros_like(rows[0]), torch.zeros_like(rows[0])
-    for row in rows:
+    # The first row adds to the starting zero exactly, leaving no compensation that could be added.
+    total = rows[0] + 0.0
+    if rows.shape[0] == 1:
+        return total
+    compensation = torch.zeros_like(total)
+    for row in rows[1:]:
         stepped = total + row
         compensation += torch.where(total.abs() >= row.abs(), (total - stepped) + row, (row - stepped) + total)
         total = stepped
@@ -165,7 +169,8 @@ class _RankFold:
             for (_, _, values), pad in zip(ordered, pads, strict=True)
         ]
         grid = _column(cells, self.device).view(depth, len(ordered))
-        grid[:, first_min:].neg_()
+        if first_min < len(ordered):
+            grid[:, first_min:].neg_()
         parts = [_compensated_sum(grid[:, :summed])] if summed else []
         if summed < len(ordered):
             parts.append(_first_max(grid[:, summed:]))

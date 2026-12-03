@@ -474,12 +474,12 @@ _HARD_VALUES = (1e16, 1.0, -1e16, 3.141592653589793, 1e-8, -2.5e-9, 0.1, 0.2, 0.
 _SPECIAL_VALUES = (math.nan, math.inf, -math.inf)
 
 
-def _hard_columns(count: int, seed: int, specials: bool) -> list[list[float]]:
+def _hard_columns(count: int, seed: int, specials: bool, max_length: int = 11) -> list[list[float]]:
     rng = np.random.default_rng(seed)
     pool = _HARD_VALUES + (_SPECIAL_VALUES if specials else ())
     columns = []
     for _ in range(count):
-        length = int(rng.integers(1, 12))
+        length = int(rng.integers(1, max_length + 1))
         columns.append([float(rng.choice(pool)) * float(rng.choice((1.0, -1.0, 0.5, 3.0))) for _ in range(length)])
     return columns
 
@@ -496,10 +496,12 @@ def _left_fold(column: list[float]) -> float:
     return total
 
 
-def test_the_device_fold_is_pythons_fold_bit_for_bit():
+@pytest.mark.parametrize("max_length", (1, 11), ids=("one-record", "padded"))
+def test_the_device_fold_is_pythons_fold_bit_for_bit(max_length):
     """A column holding tensors folds on its device; the state must be the bits Python's ``sum``, ``max`` and
-    ``min`` give the same column as floats, in record order, columns of every length padded together."""
-    columns = _hard_columns(300, seed=0, specials=True)
+    ``min`` give the same column as floats, in record order, columns of every length padded together. One record per
+    key (a step of one micro-batch) folds a grid one row deep."""
+    columns = _hard_columns(300, seed=0, specials=True, max_length=max_length)
     records = {}
     for index, column in enumerate(columns):
         kind = ("sum", "max", "moments")[index % 3]

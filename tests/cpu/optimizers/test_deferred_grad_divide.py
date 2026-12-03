@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.trainers.parallelism.ep_layers import EPLayersMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, clip_coefficient, local_grad_norm_sq
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 
@@ -76,12 +77,13 @@ def test_scaled_norm_of_undivided_grads_is_the_divided_norm():
     assert torch.equal(local_grad_norm_sq(grads, device="cpu") / 64, local_grad_norm_sq(divided, device="cpu"))
 
 
-class _Sweep(GradientSyncMixin):
+class _Sweep(EPLayersMixin, GradientSyncMixin):
     """One EP group of 8 ranks, no expert TP."""
 
     def __init__(self, optimizer, experts=()):
         self.optimizer = optimizer
         self.state = SimpleNamespace(global_step=3)
+        self._param_id_caches = {}
         self._ep_config = SimpleNamespace(
             runs_post_backward_sweep=True,
             sweep_reduces_across_replicas=False,

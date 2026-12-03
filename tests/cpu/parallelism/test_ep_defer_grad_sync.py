@@ -268,6 +268,8 @@ def _deferred_sweep_host(**ep_attrs):
         ),
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._param_id_caches = {}
+    host._memoized_param_ids = MethodType(DistributedTrainerMixin._memoized_param_ids, host)
     return host
 
 
@@ -332,6 +334,9 @@ def test_the_fsdp_norm_reduce_falls_back_to_the_stage_not_the_world():
         _fsdp_shard_group=lambda mesh: pytest.fail("no DTensor param exists to derive a group from"),
     )
     host._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host)
+    host._fsdp_norm_group = MethodType(DistributedTrainerMixin._fsdp_norm_group, host)
+    host._param_id_caches = {}
+    host._memoized_param_ids = MethodType(DistributedTrainerMixin._memoized_param_ids, host)
     groups: list = []
     with patch(
         "halo.trainers.parallelism.grad_clipping.dist.all_reduce", lambda t, op=None, group=None: groups.append(group)
@@ -361,6 +366,8 @@ def test_each_run_sweeps_its_own_first_step():
         _top_level_model=lambda: model,
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._param_id_caches = {}
+    host._memoized_param_ids = MethodType(DistributedTrainerMixin._memoized_param_ids, host)
     expert.grad = torch.full((2,), 8.0)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
     with pytest.raises(RuntimeError, match="ran twice"):
