@@ -6,6 +6,7 @@ import contextlib
 import logging
 import sys
 import weakref
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -30,6 +31,15 @@ logger = logging.getLogger(__name__)
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
 _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+class AgreedDispatch(NamedTuple):
+    """A forward's dispatch as its group agreed on it: the transport buffer, the tokens per rank it is sized for (the
+    largest count on any rank, aligned), and whether every rank dispatches the same count."""
+
+    buffer: object
+    capacity: int
+    tokens_uniform: bool
 
 
 def _deterministic_dispatch() -> bool:
@@ -238,12 +248,11 @@ class DeepEPDispatcher:
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
-    def prepare_dispatch(self, num_tokens: int, num_topk: int) -> tuple[object, int]:
+    def agree_dispatch(self, num_tokens: int, num_topk: int) -> AgreedDispatch:
         """COLLECTIVE over the EP group, once per forward: build or grow the buffer a dispatch of ``num_tokens`` tokens
-        by ``num_topk`` experts takes, as the dispatch does first; returns that buffer and the capacity every rank
-        agreed on, which a sync-free dispatch is sized by."""
+        by ``num_topk`` experts takes, as the dispatch does first, and return what every rank agreed on."""
         self._ensure_buffer(num_tokens, num_topk)
-        return self.backend.buffer, self.backend.capacity_needed
+        return AgreedDispatch(self.backend.buffer, self.backend.capacity_needed, self.backend.tokens_uniform)
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         """A sync-free dispatch's received row count, on the device."""

@@ -477,9 +477,10 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
 
 #### MoE blocks as CUDA graphs
 
-A forward whose agreed capacity (the largest token count of the dispatch group, `ep_dispatch_capacity`) is at most
-`HALO_EP_SYNC_FREE_TOKENS` (2,048) dispatches with `do_cpu_sync=False` on a family that declares its block graph-safe
-(`_CHECKPOINT_GRAPHS`, Nemotron-H; `HALO_EP_SYNC_FREE_DISPATCH`). The host then waits for no receive count: DeepEP sizes
+The first pass of a reentrant checkpoint whose agreed capacity (the largest token count of the dispatch group,
+`ep_dispatch_capacity`) is at most `HALO_EP_SYNC_FREE_TOKENS` (2,048) dispatches with `do_cpu_sync=False`, on a family
+that declares its block graph-safe (`_CHECKPOINT_GRAPHS`, Nemotron-H) and a dispatch group within one NVLink domain
+(`HALO_EP_SYNC_FREE_DISPATCH`). The reentrant scope keeps the worst-case receive's saved tensors to one layer at a time. The host then waits for no receive count: DeepEP sizes
 the receive for the most every rank can send at that capacity, the rows past the received count
 (`psum_num_recv_tokens_per_scaleup_rank[-1]`) hold garbage, and the counting sort reads that count on the device,
 treats the rows past it as padding and sizes its outputs for every slot, zeros past `offs[-1]`. The grouped GEMMs stop
@@ -489,19 +490,22 @@ loss and gradients equal the host-counted dispatch's. The elementwise expert ker
 
 The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HALO_EP_CHECKPOINT_GRAPHS`):
 
-- Its ranks agree (`rank_consensus` over the dispatch group) to capture at the same call, as the warm-up runs DeepEP's
-  collectives; a capture that raises on any rank leaves every rank on the eager checkpoint. Before every call each rank
-  runs the dispatch's per-forward capacity agreement, whichever path the call takes, and a rebuilt arena, a changed
-  capacity or a replaced expert-load counter drops the graphs on every rank alike.
+- Before every call each rank runs the dispatch's per-forward agreement, whichever path the call takes. It all-reduces
+  the largest and the smallest token count, so whether a call can replay (a sync-free forward every rank runs at the
+  same length) is the same on every rank: all of them replay a call or none does, as the gradient hooks reduce what a
+  replay returns in another order than an eager backward. A rebuilt arena, a changed capacity or a replaced
+  expert-load counter (held by the key, so no id is reused) drops the graphs on every rank alike.
+- Its ranks agree (`rank_consensus` over the dispatch group) to capture at the same replayable call, as the warm-up
+  runs DeepEP's collectives. A capture that raises on any rank leaves every rank on the eager checkpoint, since a
+  capture runs no collective; a warm-up that raises ends the run, as its peers wait in the warm-up's collectives.
 - The two graphs share one recompute scope, so the backward graph replays the first pass's dispatch and combine as the
-  eager reentrant recompute does; those results stay alive outside the pool's reuse. A rank that runs a call eagerly
-  takes the same collectives as one replaying it.
+  eager reentrant recompute does; those results stay alive outside the pool's reuse.
 - The EP layer's parameters, which FSDP2 leaves out, are read in place; the expert-load counter is put back after the
   warm-up. Routing replay or capture, expert adapters and per-token expert-load weights are refused.
 
 `test_ep_checkpoint_graphs.py` holds six steps of fresh routings, with an optimizer step between them, to the eager
 checkpoint on the same dispatch bit for bit (loss, gradients and expert-load counts) and to the host-counted dispatch,
-and checks that ranks whose second calls differ capture on none of them.
+and checks that steps whose rows differ in length across ranks run eagerly on every rank.
 
 `test_nemotron_h_checkpoint_graphs.py` holds every step's loss and gradients to the eager checkpoint's bit for bit,
 with and without FSDP2 units, and checks which calls replay. On one B200 a Lightning Mamba block's step takes 0.16 ms

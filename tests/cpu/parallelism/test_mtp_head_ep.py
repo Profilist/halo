@@ -155,7 +155,7 @@ class _CapacityBackend(LoopbackBackend):
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         resolver = SimpleNamespace(_d=SimpleNamespace(dispatch_group=self.group))
-        needed = ep_backends._ElasticBackend._resolve_capacity(resolver, num_tokens, num_topk)
+        needed, _ = ep_backends._ElasticBackend._resolve_capacity(resolver, num_tokens, num_topk)
         type(self).sized.append((num_tokens, needed))
 
 

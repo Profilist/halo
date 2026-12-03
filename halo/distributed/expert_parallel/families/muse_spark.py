@@ -83,6 +83,7 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None = None,
         output_unused: bool = False,
     ) -> torch.Tensor:
         """The expert outputs plus a zero reading a trainable ``post_expert_norm``: a rank whose experts received no
@@ -90,7 +91,13 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         dispatch's, as a rank that received tokens does. A term past the combine would run first in that rank's
         backward, so its all-reduce would wait on peers still inside DeepEP's combine."""
         output = super()._compute_experts(
-            tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+            tokens,
+            experts,
+            weights,
+            output_dtype,
+            recv_counts=recv_counts,
+            valid_rows=valid_rows,
+            output_unused=output_unused,
         )
         weight = self.experts.post_expert_norm.weight
         if not (weight.requires_grad and torch.is_grad_enabled()):

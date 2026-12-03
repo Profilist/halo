@@ -79,6 +79,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden = proj(x, "up_proj")
+        if gate_weights is None and rows is not None and self._relu_squared and not torch.is_grad_enabled():
+            # A no-grad first pass over a padded sort: relu2 by the kernel that skips the padding, the same bits.
+            return proj(
+                gate_scaled(hidden, hidden.new_ones(hidden.shape[0]), relu_squared=True, rows=rows), "down_proj"
+            )
         if gate_weights is None:
             return proj(self._expert_activation(hidden), "down_proj")
         return proj(self._gate_scaled_activation(hidden, gate_weights, rows), "down_proj")

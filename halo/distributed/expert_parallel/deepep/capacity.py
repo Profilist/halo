@@ -38,21 +38,22 @@ class CapacityScope:
         # the outermost opens a scope, and so does each one that follows another inside it.
         self.open_forwards = 0
         self.nested_forward_ended = False
-        # id(group) -> (group, generation, top_k, capacity). The group is held because its id is the
-        # key, which the allocator could otherwise recycle onto a rebuilt group.
-        self._entries: dict[int, tuple[object, int, int, int]] = {}
+        # id(group) -> (group, generation, top_k, capacity, whether every rank dispatches the same tokens). The group
+        # is held because its id is the key, which the allocator could otherwise recycle onto a rebuilt group.
+        self._entries: dict[int, tuple[object, int, int, int, bool]] = {}
 
     def bump(self) -> None:
         self.generation += 1
 
-    def lookup(self, group_id: int, top_k: int) -> int | None:
+    def lookup(self, group_id: int, top_k: int) -> tuple[int, bool] | None:
+        """``(capacity, tokens_uniform)`` this forward agreed on, or None before its first MoE layer."""
         entry = self._entries.get(group_id)
         if entry is None or entry[1] != self.generation or entry[2] != top_k:
             return None
-        return entry[3]
+        return entry[3], entry[4]
 
-    def store(self, group, group_id: int, top_k: int, capacity: int) -> None:
-        self._entries[group_id] = (group, self.generation, top_k, capacity)
+    def store(self, group, group_id: int, top_k: int, capacity: int, tokens_uniform: bool) -> None:
+        self._entries[group_id] = (group, self.generation, top_k, capacity, tokens_uniform)
 
     def clear(self) -> None:
         """Drop every entry and the groups they hold (EP teardown)."""

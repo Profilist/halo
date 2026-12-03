@@ -4,6 +4,7 @@ or ReLU², the activation's gradient and the weight's, at the run dtypes, on row
 
 import torch
 import torch.nn.functional as F
+import triton
 
 from halo.kernels import moe_gate_scale
 from halo.kernels.moe_gate_scale import gate_scaled
@@ -82,6 +83,52 @@ def test_one_compile_serves_every_row_count() -> None:
     assert [len(kernel.device_caches[device][0]) for kernel in kernels] == warm, "a row count compiled a new binary"
 
 
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    """The tensor's bit pattern, so a NaN equals itself."""
+    return tensor.view(torch.int16 if tensor.element_size() == 2 else torch.int32)
+
+
+def test_device_rows_skip_the_padding() -> None:
+    """Under a device row count the live rows match the unpadded call bit for bit, both ways, and the padding rows are
+    left as they were; at unit weights the forward is ReLU² as torch computes it, NaN, infinities and -0 included."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    rows, live, width = 300, 211, 1856
+    hidden = torch.randn(rows, width, generator=generator, device="cuda", dtype=torch.bfloat16)
+    hidden[0, :4] = torch.tensor([float("nan"), float("inf"), float("-inf"), -0.0])
+    weights = torch.rand(rows, generator=generator, device="cuda")
+    grad = torch.randn(rows, width, generator=generator, device="cuda", dtype=torch.bfloat16)
+    count = torch.tensor([live], dtype=torch.int32, device="cuda")
+    padded = [hidden.clone().requires_grad_(True), weights.clone().requires_grad_(True)]
+    alone = [hidden[:live].clone().requires_grad_(True), weights[:live].clone().requires_grad_(True)]
+    out = gate_scaled(*padded, relu_squared=True, rows=count)
+    want = gate_scaled(*alone, relu_squared=True)
+    out.backward(grad)
+    want.backward(grad[:live])
+    for got, expected in ((out, want), (padded[0].grad, alone[0].grad), (padded[1].grad, alone[1].grad)):
+        assert torch.equal(_bits(got[:live]), _bits(expected)), "a live row differs from the unpadded call"
+    marker = torch.full((rows - live, width), 7.0, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty_like(hidden)
+    out[live:] = marker
+    moe_gate_scale._gate_scale_fwd_kernel[
+        (triton.cdiv(rows, moe_gate_scale._ROWS), triton.cdiv(width, moe_gate_scale._BLOCK_M))
+    ](
+        hidden,
+        weights,
+        out,
+        count,
+        rows,
+        width,
+        width,
+        RELU_SQUARED=True,
+        ROWS=moe_gate_scale._ROWS,
+        BLOCK_M=moe_gate_scale._BLOCK_M,
+        DEVICE_ROWS=True,
+    )
+    assert torch.equal(out[live:], marker), "a padding row was written"
+    unit = gate_scaled(hidden, torch.ones(rows, device="cuda"), relu_squared=True, rows=count)
+    assert torch.equal(_bits(unit[:live]), _bits(torch.square(F.relu(hidden[:live])))), "unit weights are not ReLU2"
+
+
 @gpu_test_main(exact_world_size=1, prefix="moe_gate_scale", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -95,6 +142,7 @@ def run(ctx) -> dict:
                 )
     record_check(checks, "takes_row_strided_operands", test_takes_row_strided_operands)
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
+    record_check(checks, "device_rows_skip_the_padding", test_device_rows_skip_the_padding)
     return {"checks": checks}
 
 

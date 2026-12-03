@@ -266,8 +266,10 @@ the host:
   wait for the receive counts lets nothing launched after it overlap. Its backward runs on that stream too. In a
   reentrant recompute the shared expert is built after the routed output, so backward reaches it first and queues its
   gradient GEMMs beside the combine's backward, the dispatch of the output gradient; the input's gradient then sums
-  in the plain path's order, and the gradients match the path without the overlap bit for bit. Without a checkpoint
-  the shared expert is built first and its backward follows the routed one. `HALO_EP_SHARED_OVERLAP=1` cost 4.6% on
+  in the plain path's order, and the gradients match the path without the overlap bit for bit. Without a checkpoint,
+  or where a branch applies a live dropout (whose draws the recompute must repeat in order), the shared expert is built
+  first and its backward follows the routed one. The default is decided on the capacity the dispatch group agreed on
+  (elastic backend), the same on every rank, as the build order sets the order the gradient hooks reduce in. `HALO_EP_SHARED_OVERLAP=1` cost 4.6% on
   Qwen3.5-122B-A10B `ep8` with activation offload at 64k; set `0` there.
 - The routed experts' weight gradients beside the dispatch's backward, the combine of the input gradient
   (`HALO_EP_WGRAD_OVERLAP`). The combine's backward opens a window (`halo/kernels/deferred_weight_grads.py`) in which

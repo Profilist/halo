@@ -263,6 +263,11 @@ class DeepEPBackend(ABC):
         """The tokens per rank the last :meth:`ensure` agreed on, which bounds a sync-free receive."""
         return 0
 
+    @property
+    def tokens_uniform(self) -> bool:
+        """Whether the last :meth:`ensure` found every rank of the group dispatching the same tokens."""
+        return False
+
     @abstractmethod
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under: Callable[[], None] | None = None):
         """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``. ``under`` is compute that reads neither,
@@ -295,14 +300,16 @@ class _ElasticBackend(DeepEPBackend):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
-        # This forward's agreed capacity, which bounds a sync-free receive tighter than the arena's headroom does.
+        # This forward's agreed capacity, which bounds a sync-free receive tighter than the arena's headroom does, and
+        # whether every rank of the group dispatches the same tokens.
         self._capacity_needed = 0
+        self._tokens_uniform = False
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
-        needed = self._resolve_capacity(num_tokens, num_topk)
+        needed, self._tokens_uniform = self._resolve_capacity(num_tokens, num_topk)
         reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
         self._capacity_needed = needed
 
@@ -336,15 +343,16 @@ class _ElasticBackend(DeepEPBackend):
                 dtypes = (torch.bfloat16, torch.float16)
                 warm_row_pad_kernel(d.hidden_dim, self._padded_hidden, current_device(), dtypes)
 
-    def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
-        """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
+    def _resolve_capacity(self, num_tokens: int, num_topk: int) -> tuple[int, bool]:
+        """The arena capacity this forward needs and whether every rank of the group dispatches ``num_tokens``: the
+        first MoE layer all-reduces both, the rest reuse them."""
         d = self._d
         gid = id(d.dispatch_group)
         cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
             # Judged against the group capacity, as per-layer counts are data-dependent per rank: the rank
             # that outgrows it raises while its peers wait in the dispatch for HALO_DEEPEP_GPU_TIMEOUT_SECONDS.
-            if num_tokens > cached:
+            if num_tokens > cached[0]:
                 raise RuntimeError(
                     f"EP capacity dedup: a MoE layer dispatched {num_tokens} tokens/rank, over the "
                     f"capacity {cached} cached at forward generation {capacity_scope.generation}. Either this "
@@ -353,12 +361,14 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+        # The largest and the negated smallest count in one all-reduce.
+        cap = torch.tensor([num_tokens, -num_tokens], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+        most, fewest = cap.tolist()
+        needed, uniform = ep_dispatch_capacity(most), most == -fewest
         if EP_CAPACITY_DEDUP:
-            capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
-        return needed
+            capacity_scope.store(d.dispatch_group, gid, num_topk, needed, uniform)
+        return needed, uniform
 
     def _resolve_num_sms(self, num_topk: int) -> int:
         if DEEPEP_NUM_SMS:
@@ -405,6 +415,10 @@ class _ElasticBackend(DeepEPBackend):
     @property
     def capacity_needed(self) -> int:
         return self._capacity_needed
+
+    @property
+    def tokens_uniform(self) -> bool:
+        return self._tokens_uniform
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         # Inclusive prefix sum over the source ranks: its last element is every row received.

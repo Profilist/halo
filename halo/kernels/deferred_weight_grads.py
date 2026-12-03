@@ -43,6 +43,17 @@ def take_deferred_weight_grads() -> Callable[[], None] | None:
     return partial(_run, queued) if queued else None
 
 
+def _accumulate(weight: torch.Tensor, compute: Callable[[], torch.Tensor]) -> None:
+    """``weight.grad += compute()`` as autograd's accumulation does it, in the weight's layout."""
+    grad = compute()
+    if grad.stride() != weight.stride():
+        grad = torch.empty_like(weight).copy_(grad)
+    if weight.grad is None:
+        weight.grad = grad
+    else:
+        weight.grad.add_(grad)
+
+
 def defer_weight_grad(node, input_index: int, compute: Callable[[], torch.Tensor]) -> bool:
     """Queue ``compute``, the gradient of input ``input_index`` of the running backward ``node``, to accumulate into
     that input when the window is taken. False, leaving it to the caller, unless a window is open and the input is a
@@ -64,14 +75,3 @@ def defer_weight_grad(node, input_index: int, compute: Callable[[], torch.Tensor
         return False
     _window.append(partial(_accumulate, weight, compute))
     return True
-
-
-def _accumulate(weight: torch.Tensor, compute: Callable[[], torch.Tensor]) -> None:
-    """``weight.grad += compute()`` as autograd's accumulation does it, in the weight's layout."""
-    grad = compute()
-    if grad.stride() != weight.stride():
-        grad = torch.empty_like(weight).copy_(grad)
-    if weight.grad is None:
-        weight.grad = grad
-    else:
-        weight.grad.add_(grad)

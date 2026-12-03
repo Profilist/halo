@@ -165,11 +165,12 @@ def device_rows_mismatches(device, padding_rows: int = 37) -> list[str]:
         experts = torch.cat([inputs.experts, padding])
         leaf = torch.cat([inputs.weights, torch.rand(padding_rows, top_k, device=device)]).requires_grad_(True)
         valid = torch.tensor([rows], dtype=torch.int32, device=device)
-        token, weight, expert, offs, inv = (
-            o.detach() for o in _counting_sort(experts, leaf, case.local_experts, None, valid)
+        outputs = _counting_sort(experts, leaf, case.local_experts, None, valid)
+        upstream = torch.cat(
+            [inputs.upstream, torch.rand(outputs[1].numel() - inputs.upstream.numel(), device=device)]
         )
-        upstream = torch.cat([inputs.upstream, torch.rand(weight.numel() - inputs.upstream.numel(), device=device)])
-        (grad,) = torch.autograd.grad(weight, leaf, upstream)
+        (grad,) = torch.autograd.grad(outputs[1], leaf, upstream)
+        token, weight, expert, offs, inv = (output.detach() for output in outputs)
         n, sentinel = want_token.numel(), experts.numel()
         checks = {
             "sorted rows": torch.equal(token[:n], want_token) and not token[n:].any(),

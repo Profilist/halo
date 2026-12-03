@@ -31,7 +31,7 @@ from halo.env import env_optional_flag
 from halo.hardware import current_device
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
-from halo.models.moe.balancing import has_expert_load_token_weights
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR, has_expert_load_token_weights
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -309,7 +309,7 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if flat.is_cuda and self._overlaps_shared_expert(flat.shape[0]):
+        if flat.is_cuda and self._agree_shared_overlap(flat.shape[0], experts.shape[1]):
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
@@ -318,9 +318,15 @@ class EPMoELayerBase(
             side.wait_stream(current)
             # A reentrant recompute moves no tokens and builds the graph backward walks: the shared expert built last
             # is reached first there, so its gradient GEMMs are queued on the side stream ahead of the combine's
-            # backward and run beside it, and the input's gradient sums in the order of the plain path.
+            # backward and run beside it, and the input's gradient sums in the order of the plain path. Not where a
+            # branch draws random numbers, which the recompute must draw in the first pass's order.
             scope = active_recompute_scope()
-            shared_last = scope is not None and scope.is_recompute and scope.is_reentrant
+            shared_last = (
+                scope is not None
+                and scope.is_recompute
+                and scope.is_reentrant
+                and not self._draws_random_numbers(getattr(self, self._shared_expert_attr, None))
+            )
             if shared_last:
                 routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             with torch.cuda.stream(side):
@@ -334,10 +340,18 @@ class EPMoELayerBase(
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
         return self._routed_plus_shared(routed, shared_fn())
 
-    def _overlaps_shared_expert(self, tokens: int) -> bool:
+    def _agree_shared_overlap(self, tokens: int, top_k: int) -> bool:
+        """COLLECTIVE once per forward (the dispatch's agreement) unless forced: decided on the capacity every rank
+        agreed on, as the order the shared expert is built in sets the order its gradient hooks reduce in."""
         if _SHARED_OVERLAP is not None:
             return _SHARED_OVERLAP
-        return self.ep_size > 1 and tokens >= EP_OVERLAP_MIN_TOKENS
+        return self.ep_size > 1 and self.dispatcher.agree_dispatch(tokens, top_k).capacity >= EP_OVERLAP_MIN_TOKENS
+
+    def _draws_random_numbers(self, shared: nn.Module | None) -> bool:
+        """Whether the routed experts' adapters or the shared expert apply a live dropout."""
+        modules = [self.expert_lora_dropout] if self._expert_lora_attrs else []
+        modules += list(shared.modules()) if shared is not None else []
+        return any(isinstance(m, nn.modules.dropout._DropoutNd) and m.training and m.p > 0 for m in modules)
 
     def _routed_plus_shared(self, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
         return output_sum(routed, shared) if self._OUTPUT_IS_RESIDUAL_TERM else routed + shared
@@ -365,7 +379,7 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        sync_free = self._dispatches_sync_free(flat.shape[0], experts.shape[1])
+        sync_free = self._agree_sync_free(flat.shape[0], experts.shape[1])
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self, sync_free=sync_free
@@ -403,7 +417,7 @@ class EPMoELayerBase(
             return None
         return CollectiveGraphHooks(
             group=self.dispatcher.dispatch_group,
-            prepare=self._prepare_graph_call,
+            prepare=self._agree_graph_call,
             state=self._graph_mutated_state,
             scope=RecomputeScope,
             pinned=frozenset(id(param) for param in self.parameters()),
@@ -423,37 +437,42 @@ class EPMoELayerBase(
             return "expert load weighted per token"
         return None
 
-    def _prepare_graph_call(self, tokens: int) -> tuple[int, int, int] | None:
-        """The dispatch's per-forward collective; the transport buffer, receive bound and expert-load counter a capture
-        bakes in, or None where the forward dispatches with host-side counts."""
-        buffer, capacity = self.dispatcher.prepare_dispatch(tokens, self.top_k)
-        if capacity > EP_SYNC_FREE_TOKENS:
-            return None
-        return id(buffer), capacity, id(getattr(self, "expert_load_counter", None))
+    def _agree_graph_call(self, tokens: int) -> tuple[tuple, bool]:
+        """COLLECTIVE once per forward (the dispatch's agreement): what a capture bakes in (the transport buffer, the
+        receive bound, the expert-load counter), and whether the call can replay, the same on every rank: a sync-free
+        forward that every rank runs at the same length."""
+        if getattr(self, BALANCING_BIASES_ATTR, None) is not None and self.expert_load_counter is None:
+            # Made before any capture, so the graphs and the balancing callback count into the same tensor.
+            self.expert_load_counter = torch.zeros(self.num_experts, device=self._resident_device())
+        agreed = self.dispatcher.agree_dispatch(tokens, self.top_k)
+        key = (agreed.buffer, agreed.capacity, getattr(self, "expert_load_counter", None))
+        return key, agreed.tokens_uniform and agreed.capacity <= EP_SYNC_FREE_TOKENS
 
     def _graph_mutated_state(self) -> list[torch.Tensor]:
         counter = getattr(self, "expert_load_counter", None)
         return [] if counter is None else [counter]
 
-    def _dispatches_sync_free(self, tokens: int, top_k: int) -> bool:
-        """COLLECTIVE once per forward (the dispatch's capacity agreement). Whether a dispatch of ``tokens`` tokens by
-        ``top_k`` experts on this rank leaves its receive counts on the device: the short forwards a graph-replaying
-        block captures, decided on the capacity every rank agreed on, as every rank must size the receive alike. A
+    def _agree_sync_free(self, tokens: int, top_k: int) -> bool:
+        """COLLECTIVE once per forward (the dispatch's agreement). Whether a dispatch of ``tokens`` tokens by ``top_k``
+        experts leaves its receive counts on the device: the first pass of a short reentrant checkpoint, which a
+        graph-replaying block captures, decided on the capacity every rank agreed on, as every rank must size the
+        receive alike. The reentrant scope bounds the worst-case receive's saved tensors to one layer at a time; a
         recompute replays its first pass's dispatch."""
         if not (EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device()):
             return False
         scope = active_recompute_scope()
-        if scope is not None and scope.is_recompute:
+        if scope is None or scope.is_recompute or not scope.is_reentrant:
             return False
-        return self.dispatcher.prepare_dispatch(tokens, top_k)[1] <= EP_SYNC_FREE_TOKENS
+        return self.dispatcher.agree_dispatch(tokens, top_k).capacity <= EP_SYNC_FREE_TOKENS
 
     def _dispatch_stays_on_device(self) -> bool:
-        """A family whose block replays as CUDA graphs, at a dispatch group, on the grouped bf16 path DeepEP V2 feeds
-        with device-side counts, its experts out of FSDP2."""
+        """A family whose block replays as CUDA graphs, at a dispatch group within one NVLink domain, on the grouped
+        bf16 path DeepEP V2 feeds with device-side counts, its experts out of FSDP2."""
         return (
             self._CHECKPOINT_GRAPHS
             and self.ep_size > 1
             and self.dispatcher.supports_sync_free
+            and not self.dispatcher.spans_domains
             and self._use_grouped_mm
             and self.expert_tp_size == 1
             and not self.ep_config.experts_fsdp_managed

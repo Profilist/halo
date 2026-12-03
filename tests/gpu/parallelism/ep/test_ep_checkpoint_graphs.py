@@ -2,8 +2,9 @@
 """Nemotron-H's EP MoE blocks replayed as CUDA graphs under the scoped reentrant checkpoint, their dispatch keeping the
 receive counts on the device: over steps of fresh routings with an optimizer step between them, every loss, gradient
 and expert-load count equals the eager checkpoint's on the same sync-free dispatch bit for bit, and the host-synced
-dispatch's loss and gradients to a tolerance a padding row leaking into them would break; the MoE blocks replay from the second step. Ranks whose second calls differ
-in shape capture on none of them and keep the eager checkpoint, with no rank left in a collective.
+dispatch's loss and gradients to a tolerance a padding row leaking into them would break; the MoE blocks replay from
+the second step. Steps whose rows differ in length across ranks run eagerly on every rank, so no rank replays a call
+another runs eagerly, and still match the eager run.
 
 The negative control replays the forward graph of one step's first pass for the next step's input, which the loss check
 must catch.
@@ -136,10 +137,22 @@ def run(ctx):
         )
         checks[f"step{step + 1}_eager_runs_eager"] = all(node == "CheckpointFunctionBackward" for node in e["nodes"])
         metrics[f"step{step + 1}_loss_rel_vs_synced"] = rel
-    # Rank 1's second call is shorter: no rank captures, and every step completes.
-    differ = _train(ctx, "graphs", seq_by_step=lambda step: SEQ // 2 if step == 1 and ctx.rank == 1 else SEQ)
-    checks["differing_second_calls_capture_on_no_rank"] = all(
-        node == "CheckpointFunctionBackward" for record in differ for node in record["nodes"]
+
+    # Rank 1 runs shorter rows at steps 2 and 5: every rank runs those eagerly, the graphs capture at step 3, and the
+    # steps match the eager run's on the same rows.
+    def shorter(step: int) -> int:
+        return SEQ // 2 if step in (1, 4) and ctx.rank == 1 else SEQ
+
+    differ = _train(ctx, "graphs", seq_by_step=shorter)
+    differ_eager = _train(ctx, "sync_free", seq_by_step=shorter)
+    replays = ["_GraphedCheckpointBackward" in record["nodes"] for record in differ]
+    log(f"uneven rows: MoE blocks replay at steps {[step + 1 for step, r in enumerate(replays) if r]}")
+    checks["uneven_rows_run_eagerly_on_every_rank"] = replays == [False, False, True, True, False, True] and all(
+        len(set(record["nodes"])) == 1 for record in differ
+    )
+    checks["uneven_rows_match_eager"] = all(
+        torch.equal(g["loss"], e["loss"]) and not _differing(g["grads"], e["grads"])
+        for g, e in zip(differ, differ_eager, strict=True)
     )
     control = _train(ctx, "graphs", control=True)
     checks["control_stale_inputs_fail_the_loss_check"] = not torch.equal(control[-1]["loss"], eager[-1]["loss"])

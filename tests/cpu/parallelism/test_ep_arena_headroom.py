@@ -108,7 +108,7 @@ def _replay(backend, needs) -> None:
     """One forward per entry: the first layer's all-reduce result, then the arena."""
     for needed in needs:
         capacity_scope.bump()
-        capacity_scope.store(backend._d.dispatch_group, id(backend._d.dispatch_group), TOP_K, needed)
+        capacity_scope.store(backend._d.dispatch_group, id(backend._d.dispatch_group), TOP_K, needed, True)
         backend.ensure(needed, TOP_K, deterministic=False)
 
 

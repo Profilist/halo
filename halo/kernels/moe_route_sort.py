@@ -186,7 +186,7 @@ class _CountingSort(torch.autograd.Function):
             hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short. A
-        # device row count sizes them for every slot and expects the padding's ids off the local range.
+        # device row count sizes them for every slot, which no total can overrun.
         if valid_rows is None:
             torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
         _place_kernel[(n_blocks,)](
