@@ -467,9 +467,9 @@ FSDP2's unit hooks fire as before. MoE blocks stay eager, as DeepEP sizes its bu
   Keyword scalars and every shape belong to the captured key. Outputs are written outside the graphs' one pool per
   device, which then holds only what each graph is done with by its end, since the backward graphs replay in the reverse
   of their capture.
-- **Refused.** Autocast, a hook on a submodule (a replay skips it), a parameter that is not a plain tensor (a sharded
-  DTensor), a non-reentrant checkpoint, and what the family refuses: on Nemotron-H a cache, a row of several documents
-  and attention dropout.
+- **Refused.** Autocast, a hook on a submodule (a replay skips it), a dropout module (the recompute would draw anew), a
+  parameter that is not a plain tensor (a sharded DTensor), a non-reentrant checkpoint, and what the family refuses: on
+  Nemotron-H a cache, a row of several documents and attention dropout.
 
 `test_nemotron_h_checkpoint_graphs.py` holds every step's loss and gradients to the eager checkpoint's bit for bit,
 with and without FSDP2 units, and checks which calls replay. On one B200 a Lightning Mamba block's step takes 0.16 ms

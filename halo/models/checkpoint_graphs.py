@@ -80,13 +80,16 @@ def _log_refusal(layer: nn.Module, reason: str) -> None:
         )
 
 
-def _hooked_submodule(layer: nn.Module) -> str | None:
+def _submodule_refusal(layer: nn.Module) -> str | None:
     """A replay runs no module hook, so one on a submodule (a profiler's, accelerate's, a nested FSDP2 group's) would be
-    skipped. The layer's own run outside the checkpoint, as FSDP2's unit hooks do."""
+    skipped; the layer's own run outside the checkpoint, as FSDP2's unit hooks do. A dropout would draw other values in
+    the recompute than in the first pass, where the eager checkpoint restores the generator."""
     if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
         return "a global module hook"
     for module in layer.modules():
-        if module is not layer and (
+        if module is layer:
+            continue
+        if (
             module._forward_hooks
             or module._forward_pre_hooks
             or module._backward_hooks
@@ -94,6 +97,8 @@ def _hooked_submodule(layer: nn.Module) -> str | None:
             or getattr(module, "_hf_hook", None) is not None
         ):
             return f"a hook on its {type(module).__name__}"
+        if isinstance(module, nn.modules.dropout._DropoutNd) and module.training and module.p > 0:
+            return f"dropout in its {type(module).__name__}"
     return None
 
 
@@ -338,7 +343,7 @@ class _LayerGraphs:
             if type(parameter) not in (nn.Parameter, torch.Tensor):
                 # A sharded DTensor would run its collectives inside the capture.
                 return f"its parameter {name} of {type(module).__name__}, a {type(parameter).__name__}"
-        return _hooked_submodule(layer) or _registration(layer)[1](layer, function.keywords)
+        return _submodule_refusal(layer) or _registration(layer)[1](layer, function.keywords)
 
     def run(self, call: _Call, inner: Callable) -> torch.Tensor:
         self.calls += 1
