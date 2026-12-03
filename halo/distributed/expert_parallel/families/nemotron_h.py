@@ -8,7 +8,6 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.kernels.fp32_matmul import linear_fp32
 from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.moe_gate_scale import gate_scaled
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -24,6 +23,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
+
+    # ``NemotronHBlock`` adds the MoE's output to its residual and returns the sum.
+    _OUTPUT_IS_RESIDUAL_TERM = True
+
+    # ``NemotronHTopkRouter`` computes its logits in fp32 from the bf16 weight; ``linear_fp32`` keeps that on the
+    # tensor cores.
+    _LINEAR_FP32_ROUTER = True
 
     # Latched off the adopted activation: relu2 fuses into the routing-weight kernel.
     _relu_squared: bool = False
@@ -75,11 +81,6 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         return self._expert_activation(gate_up)
-
-    def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them, on the tensor cores."""
-        with torch.amp.autocast("cuda", enabled=False):
-            return linear_fp32(flat, self.gate.weight)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

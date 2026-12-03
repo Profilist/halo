@@ -3,11 +3,14 @@
 reads differently from the release and both engines. ``in_proj`` is scaled up where a row must cross: at stock init a
 crossed boundary moves the logits by rounding alone."""
 
+from collections import Counter
 from types import ModuleType, SimpleNamespace
+from unittest import mock
 
 import peft.tuners.tuners_utils as peft_tuners_utils
 import pytest
 import torch
+import torch.nn.functional as F
 from accelerate import PartialState
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
@@ -27,6 +30,7 @@ from halo.model_loading.model_preparation import apply_family_patches, auto_load
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
@@ -44,6 +48,9 @@ _STOCK_ATTRIBUTES = {
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
+    (nemotron_modeling.NemotronHAttention, "__init__"): nemotron_modeling.NemotronHAttention.__init__,
+    (nemotron_modeling.NemotronHMLP, "__init__"): nemotron_modeling.NemotronHMLP.__init__,
+    (nemotron_modeling.NemotronHMoE, "__init__"): nemotron_modeling.NemotronHMoE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
 _STOCK_SCAN = nemotron_modeling.mamba2_chunk_scan
@@ -318,6 +325,49 @@ def test_a_packed_row_under_reentrant_checkpointing_matches_the_plain_row(patche
     assert gradients[0].keys() == gradients[1].keys()
     for name, plain in gradients[0].items():
         assert _rel(gradients[1][name], plain) < _EXACT * 10, name
+
+
+_LAST_PROJECTIONS = ("o_proj", "shared_experts.down_proj", "fc2_latent_proj")
+
+
+def _step_counting_last_projections(model) -> tuple[dict[str, torch.Tensor], Counter]:
+    """Every gradient of one step, and how many products each kind of last projection computed."""
+    row = {"input_ids": _row_ids(24)}
+    row["labels"] = row["input_ids"].clone()
+    kind_of = {
+        id(module.weight): kind
+        for name, module in model.named_modules()
+        for kind in _LAST_PROJECTIONS
+        if name.endswith(kind)
+    }
+    products = Counter()
+    real = F.linear
+
+    def counting(x, weight, bias=None):
+        products[kind_of.get(id(weight))] += 1
+        return real(x, weight, bias)
+
+    with mock.patch.object(F, "linear", counting):
+        model(**row, use_cache=False).loss.backward()
+    gradients = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
+    return gradients, products
+
+
+def test_a_scoped_reentrant_recompute_leaves_every_last_projection_unwritten(patched):
+    """The attention's ``o_proj``, the shared expert's ``down_proj`` and the latent ``fc2_latent_proj`` compute once a
+    step under the scoped reentrant checkpoint, as without one, and every gradient matches the run without one."""
+    plain, plain_products = _step_counting_last_projections(_crossing_model().train())
+    model = _crossing_model().train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    gradients, products = _step_counting_last_projections(model)
+    layers = TINY_NEMOTRON_H_CONFIG["layers_block_type"]
+    expected = {"o_proj": layers.count("attention"), "shared_experts.down_proj": layers.count("moe")}
+    expected["fc2_latent_proj"] = layers.count("moe")
+    assert {kind: plain_products[kind] for kind in _LAST_PROJECTIONS} == expected
+    assert {kind: products[kind] for kind in _LAST_PROJECTIONS} == expected
+    assert gradients.keys() == plain.keys()
+    for name, reference in plain.items():
+        assert _rel(gradients[name], reference) < _EXACT * 10, name
 
 
 @pytest.mark.parametrize("padding_side", ["left", "right"])

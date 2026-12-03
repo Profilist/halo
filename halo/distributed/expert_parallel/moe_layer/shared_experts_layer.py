@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from functools import partial
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.fp32_matmul import linear_fp32, replayed_linear_fp32_columns
+from halo.models.gradient_checkpointing import active_recompute_scope
 
 
 class EPSharedExpertsMoELayerBase(EPMoELayerBase):
@@ -66,6 +69,11 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
     # value (routed scaling 1.0 instead of the block's 2.5), so resolution raises.
     _OPTIONAL_ROUTING_KNOBS: tuple[str, ...] = ()
 
+    # Whether the logits are ``linear_fp32`` of the tokens and the gate's weight, computed here rather than by the
+    # family's router module. The gate weights then read only the selected logits, through elementwise scores, so a
+    # reentrant recompute replays the first pass's selection and computes no logits.
+    _LINEAR_FP32_ROUTER: ClassVar[bool] = False
+
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Resolve the knobs :meth:`_group_limited_topk` reads off the block, its router, then its config; a knob
         none declares raises unless listed in :attr:`_OPTIONAL_ROUTING_KNOBS`."""
@@ -106,6 +114,28 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             f"routed_scaling_factor={self.routed_scaling_factor}",
         )
 
+    def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
+        if not self._LINEAR_FP32_ROUTER:
+            return super()._router_logits(flat)
+        with torch.amp.autocast("cuda", enabled=False):
+            return linear_fp32(flat, self.gate.weight)
+
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        """In a reentrant checkpoint the first pass keeps the selection and its logits; the recompute gates on them,
+        whose backward is the logits' own over a gradient zero off the selection, as in the first pass."""
+        scope = active_recompute_scope()
+        if not (self._LINEAR_FP32_ROUTER and scope is not None and scope.is_reentrant):
+            return super()._route_hidden_states(flat, **kwargs)
+        slot = scope.slot(self, "router")
+        if scope.is_recompute:
+            indices = slot.pop("indices")
+            logits = replayed_linear_fp32_columns(flat, self.gate.weight, indices, slot.pop("logits"))
+            return indices, self._selected_gate_weights(self._routing_scores(logits))
+        logits = self._router_logits(flat).float()
+        indices, weights = self.route_tokens_to_experts(logits)
+        slot.update(indices=indices, logits=logits.gather(1, indices))
+        return indices, weights
+
     def _routing_scores(self, router_logits: torch.Tensor) -> torch.Tensor:
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
         return router_logits.sigmoid()
@@ -132,8 +162,9 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
 
         topk_indices = torch.topk(scores_for_select, k=self.top_k, dim=-1, sorted=False)[1]
         topk_indices = self._apply_routing_replay(topk_indices)
-        topk_weights = gate_scores.gather(1, topk_indices)
+        return topk_indices, self._selected_gate_weights(gate_scores.gather(1, topk_indices))
+
+    def _selected_gate_weights(self, selected_scores: torch.Tensor) -> torch.Tensor:
         if self.norm_topk_prob:
-            topk_weights = self._renormalize_topk_weights(topk_weights)
-        topk_weights = topk_weights * self.routed_scaling_factor
-        return topk_indices, topk_weights
+            selected_scores = self._renormalize_topk_weights(selected_scores)
+        return selected_scores * self.routed_scaling_factor

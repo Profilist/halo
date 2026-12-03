@@ -139,22 +139,62 @@ class _GraphOnlyLinear(torch.autograd.Function):
         return grad_input, grad_weight
 
 
+class _GraphOnlySum(torch.autograd.Function):
+    """A sum's backward under an unwritten tensor standing in for it."""
+
+    @staticmethod
+    def forward(ctx, first, second):
+        return torch.empty_like(first, memory_format=torch.contiguous_format)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        return grad, grad
+
+
+def _in_reentrant_recompute() -> bool:
+    scope = active_recompute_scope()
+    return scope is not None and scope.is_recompute and scope.is_reentrant
+
+
+def _projects_graph_only(linear: nn.Module) -> bool:
+    return (
+        _in_reentrant_recompute()
+        and type(linear).forward is nn.Linear.forward
+        and linear.bias is None
+        and not (linear._forward_hooks or linear._forward_pre_hooks)
+    )
+
+
 def output_projection(linear: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """``linear(hidden_states)`` for a checkpointed layer's last projection, whose output reaches the checkpoint's output
     through value-free ops only (a residual add). In the recompute of a reentrant checkpoint the backward reads that
     output's graph and never its value, so a bias-free, hook-free ``nn.Linear`` there returns an unwritten tensor
     carrying its backward, and the product is not computed."""
-    scope = active_recompute_scope()
-    if (
-        scope is not None
-        and scope.is_recompute
-        and scope.is_reentrant
-        and type(linear).forward is nn.Linear.forward
-        and linear.bias is None
-        and not (linear._forward_hooks or linear._forward_pre_hooks)
-    ):
+    if _projects_graph_only(linear):
         return _GraphOnlyLinear.apply(hidden_states, linear.weight)
     return linear(hidden_states)
+
+
+def _output_projection_forward(linear: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
+    if _projects_graph_only(linear):
+        return _GraphOnlyLinear.apply(hidden_states, linear.weight)
+    return nn.Linear.forward(linear, hidden_states)
+
+
+def install_output_projection(linear: nn.Linear) -> None:
+    """Make every call of ``linear`` an :func:`output_projection`, for a last projection an upstream forward calls. An
+    adapter wrapping it later calls it as its base layer, so only the adapter's own product is computed there."""
+    linear.forward = functools.partial(_output_projection_forward, linear)
+
+
+def output_sum(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
+    """``first + second`` for two terms of a checkpointed layer's output that reaches the checkpoint's output through
+    value-free ops only, as :func:`output_projection`: in a reentrant recompute an unwritten tensor carrying the sum's
+    backward when the terms match in shape and dtype."""
+    if _in_reentrant_recompute() and first.shape == second.shape and first.dtype == second.dtype:
+        return _GraphOnlySum.apply(first, second)
+    return first + second
 
 
 def scoped_checkpoint_func(inner: Callable) -> Callable:

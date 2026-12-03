@@ -1,12 +1,14 @@
 #!/usr/bin/env python
 """``linear_fp32`` on the tensor cores keeps fp32 accuracy: its logits and both gradients land within fp32 summation
 order of an fp64 reference, as the fp32 ``F.linear`` it replaces does, while one bf16 rounding of the gradient would
-land orders of magnitude further. Off its conditions it is that ``F.linear``."""
+land orders of magnitude further. Off its conditions it is that ``F.linear``. Its columns replayed from their values
+take both gradients as the computed product gathered at those columns does: bit for bit on the tensor cores, within
+fp32 rounding off them, where cuBLAS may order the weight gradient's operands another way."""
 
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.fp32_matmul import linear_fp32
+from halo.kernels.fp32_matmul import linear_fp32, replayed_linear_fp32_columns
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
@@ -16,6 +18,8 @@ SHAPES = ((8192, 2688, 128), (37, 2688, 128))
 # 2e-3, and the split's remainder near 2^-16 below it.
 FP32_REL_TOL = 1e-5
 BF16_ROUNDED_REL_MIN = 1e-4
+# One fp32 GEMM against the same GEMM with its operands in another order.
+FP32_ORDER_REL_TOL = 1e-6
 
 
 def _case(tokens: int, hidden: int, experts: int, dtype: torch.dtype):
@@ -60,6 +64,18 @@ def test_off_its_conditions_it_is_the_fp32_linear() -> None:
         assert torch.equal(linear_fp32(x, weight), F.linear(x.float(), weight.float()))
 
 
+def test_replayed_columns_take_the_computed_gradients(tokens, hidden, experts, dtype) -> None:
+    """A router's top-6 columns, through the sigmoid its gate weights read, replayed or gathered from the product."""
+    x, weight, _ = _case(tokens, hidden, experts, dtype)
+    columns = torch.rand(tokens, experts, device="cuda").topk(6, dim=-1).indices
+    grad = torch.randn(tokens, 6, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7))
+    values = linear_fp32(x, weight).gather(1, columns)
+    computed = _run(lambda a, b: linear_fp32(a, b).gather(1, columns).sigmoid(), x, weight, grad)
+    replayed = _run(lambda a, b: replayed_linear_fp32_columns(a, b, columns, values).sigmoid(), x, weight, grad)
+    for got, want in zip(replayed, computed, strict=True):
+        assert torch.equal(got, want) if dtype == torch.bfloat16 else fro_rel_err(got, want) < FP32_ORDER_REL_TOL
+
+
 @gpu_test_main(exact_world_size=1, prefix="linear_fp32", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -70,6 +86,13 @@ def run(ctx) -> dict:
             lambda: test_matches_fp64_as_the_fp32_linear_does(tokens, hidden, experts),
         )
     record_check(checks, "off_its_conditions_it_is_the_fp32_linear", test_off_its_conditions_it_is_the_fp32_linear)
+    for tokens, hidden, experts in SHAPES:
+        for dtype in (torch.bfloat16, torch.float32):
+            record_check(
+                checks,
+                f"replayed_columns_take_the_computed_gradients[{tokens}x{hidden}x{experts},{dtype}]",
+                lambda: test_replayed_columns_take_the_computed_gradients(tokens, hidden, experts, dtype),
+            )
     return {"checks": checks}
 
 
