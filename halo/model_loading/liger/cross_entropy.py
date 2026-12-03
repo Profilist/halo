@@ -26,9 +26,10 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# The fused loss runs in one chunk while its logits plane stays this small (elements; 2 GiB in bf16). Each extra chunk
-# re-reads and re-writes the whole head gradient and adds a GEMM and kernel launches, which dominate a short row.
-FUSED_LOSS_ONE_CHUNK_LOGITS = 2**30
+# The fused loss's chunks of rows each hold at most this logits plane (elements; 2 GiB in bf16), which 80 GB GPUs keep
+# beside the largest batches. Each extra chunk re-reads and re-writes the whole head gradient and adds three GEMMs and
+# kernel launches.
+FUSED_LOSS_CHUNK_LOGITS = 2**30
 
 
 @functools.lru_cache(maxsize=1)
@@ -128,11 +129,20 @@ def patch_liger_flce_backward() -> None:
 
 
 def fused_loss_chunk_budget(rows: int, weight: torch.Tensor, *, token_scaling: bool = False) -> int:
-    """Liger's ``chunk_mem_const`` for ``rows`` hidden states against a ``[V, H]`` head: one chunk while the ``[rows,
-    V]`` logits fit :data:`FUSED_LOSS_ONE_CHUNK_LOGITS`, else Liger's default of 1, chunks of about ``rows x H``.
-    ``token_scaling`` keeps the default: Liger then copies each chunk's logits for a softmax, several planes alive."""
+    """Liger's ``chunk_mem_const`` for ``rows`` hidden states against a ``[V, H]`` head: the largest whose chunks keep
+    their ``[chunk, V]`` logits within :data:`FUSED_LOSS_CHUNK_LOGITS`, one chunk where every row fits, else Liger's
+    default of 1, chunks of about ``rows x H``. ``token_scaling`` keeps the default: Liger then copies each chunk's
+    logits for a softmax, several planes alive."""
     vocab, hidden = weight.shape
-    return -(-vocab // hidden) if rows * vocab <= FUSED_LOSS_ONE_CHUNK_LOGITS and not token_scaling else 1
+    widest = FUSED_LOSS_CHUNK_LOGITS // vocab
+    if token_scaling or widest == 0:
+        return 1
+    if rows <= widest:
+        return triton.cdiv(vocab, hidden)
+    # Liger 0.8.4 takes chunks of next_power_of_2(cdiv(rows, cdiv(V, c·H))) rows: within the plane once cdiv(V, c·H)
+    # reaches ``splits``, the most c taking it.
+    splits = triton.cdiv(rows, 1 << (widest.bit_length() - 1))
+    return max(1, (vocab - 1) // ((splits - 1) * hidden))
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
