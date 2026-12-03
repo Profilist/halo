@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """The quack routed-expert FFN against fp64, output and every gradient, no further off than the eager bf16 loop, at
 Lightning's widths and a small one with empty experts, on DeepEP's row-strided input; without its output the gradients
-are the same, frozen banks take none, quack's per-shape plan caches stay bounded, and each weight gradient's B operand
-keeps the rows quack's varlen-K GEMM reads past it. The control drops the routing-weight gradient the down projection's
-epilogue reduces."""
+are the same, frozen banks take none, a routing never seen builds no launch plan and a replayed plan matches one built
+at its shape bit for bit, and each weight gradient's B operand keeps the rows quack's varlen-K GEMM reads past it. The
+control drops the routing-weight gradient the down projection's epilogue reduces."""
 
 import functools
 import sys
@@ -147,25 +147,44 @@ def test_frozen_banks_take_no_gradient(device, shape) -> None:
         assert torch.equal(a, b), f"{name} changed with the banks frozen"
 
 
-def test_the_plan_caches_stay_bounded(device) -> None:
-    """Every routing is a new shape, and each would add a plan to quack's caches for the rest of the run."""
-    bound, steps = 3, 6
-    with patch.object(moe_expert_ffn, "_MAX_CACHED_PLANS", bound):
-        for rows in range(200, 200 + steps):
-            wire, weights, experts, up_w, down_w, counts, dout = _operands((rows, 12, 512, 384, 0), device)
-            _run(
-                lambda x, w, u, d: _kernel(x, w, experts, u, d, counts),
-                wire,
-                weights,
-                up_w,
-                down_w,
-                dout,
-                torch.bfloat16,
-                512,
-            )
-    # A step adds at most five plain-GEMM plans (up, down, dgrad and two weight gradients) after the bound's check.
-    sizes = [len(cache) for cache in moe_expert_ffn._plan_caches("relu_sq")]
-    assert max(sizes) <= bound + 5, f"plan caches {sizes} grew past the bound {bound}"
+def _quack_plan_counts() -> list[int]:
+    """Sizes of quack's own per-shape plan caches the FFN's first call of each layout fills."""
+    act, dact = moe_expert_ffn._epilogue_mods("relu_sq")
+    caches = (sys.modules["quack.gemm"]._gemm_plan_cache, act._call_cache, act._plan_cache, dact._plan_cache)
+    return [len(moe_expert_ffn._launch_plans), *map(len, caches)]
+
+
+def _small_step(device, rows: int) -> list:
+    wire, weights, experts, up_w, down_w, counts, dout = _operands((rows, 12, 512, 384, 0), device)
+    return _run(
+        lambda x, w, u, d: _kernel(x, w, experts, u, d, counts),
+        wire,
+        weights,
+        up_w,
+        down_w,
+        dout,
+        torch.bfloat16,
+        512,
+    )
+
+
+def test_a_new_routing_builds_no_plan(device) -> None:
+    """Every routing is a new operand shape; the launch plans of the first serve the rest, so no cache grows."""
+    _small_step(device, 200)
+    before = _quack_plan_counts()
+    for rows in range(201, 206):
+        _small_step(device, rows)
+    assert _quack_plan_counts() == before, f"plans {before} -> {_quack_plan_counts()} over five new routings"
+
+
+def test_a_replayed_plan_matches_one_built_at_its_shape(device) -> None:
+    """The plans built at one routing's shapes, replayed at another's, give exactly what plans built there give."""
+    _small_step(device, 300)
+    replayed = _small_step(device, 333)
+    with patch.dict(moe_expert_ffn._launch_plans, clear=True):
+        built = _small_step(device, 333)
+    for name, a, b in zip(("out", "dx", "dweights", "dup", "ddown"), replayed, built, strict=True):
+        assert torch.equal(a, b), f"{name} differs replayed: {fro_rel_err(a, b):.3e}"
 
 
 def test_weight_gradient_operands_keep_a_tail(device) -> None:
@@ -188,13 +207,12 @@ def test_weight_gradient_operands_keep_a_tail(device) -> None:
 
 def test_the_control_without_the_weight_gradient_fails(device, shape) -> None:
     """The routing-weight gradient is the reduce in the down projection's epilogue: dropping it must fail the check."""
-    stock = moe_expert_ffn._quack()
+    stock = moe_expert_ffn._epilogue_gemm
 
-    def dact_without_reduce(*args, **kwargs):
-        grad_preact, weighted_act, grad_weights = stock.gemm_dact(*args, **kwargs)
-        return grad_preact, weighted_act, torch.zeros_like(grad_weights)
+    def without_reduce(*args, **kwargs):
+        return {name: torch.zeros_like(value) for name, value in stock(*args, **kwargs).items()}
 
-    with patch.object(moe_expert_ffn, "_quack", lambda: stock._replace(gemm_dact=dact_without_reduce)):
+    with patch.object(moe_expert_ffn, "_epilogue_gemm", without_reduce):
         try:
             test_the_kernel_matches_fp64(device, shape)
         except AssertionError:
@@ -222,7 +240,12 @@ def run(ctx):
             f"frozen_banks_take_no_gradient[{tag}]",
             functools.partial(test_frozen_banks_take_no_gradient, device, shape),
         )
-    record_check(checks, "the_plan_caches_stay_bounded", functools.partial(test_the_plan_caches_stay_bounded, device))
+    record_check(checks, "a_new_routing_builds_no_plan", functools.partial(test_a_new_routing_builds_no_plan, device))
+    record_check(
+        checks,
+        "a_replayed_plan_matches_one_built_at_its_shape",
+        functools.partial(test_a_replayed_plan_matches_one_built_at_its_shape, device),
+    )
     record_check(
         checks,
         "weight_gradient_operands_keep_a_tail",
