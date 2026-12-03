@@ -1,7 +1,8 @@
 """The routed-expert FFN ``out[t] = sum_k w * act(x[t] @ W_up[e]) @ W_down[e]`` with an ungated activation, on quack's
 varlen grouped GEMMs: the received rows gathered inside the up projection, the activation in its epilogue, the down
 projection's backward with the activation and routing-weight gradients in its epilogue, and each weight gradient as a
-varlen-K GEMM gathering the same rows. Kernel configs are pinned per GPU, as quack's autotuner keys on every shape."""
+varlen-K GEMM gathering the same rows. Kernel configs are pinned per GPU and each launch plan is built once per operand
+layout, as quack keys its autotuner and plans on every shape and the routing gives nearly every call a new one."""
 
 from __future__ import annotations
 
@@ -19,11 +20,9 @@ EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
 # On where it applies; 0 keeps torch's grouped GEMMs. On 8x B200 the Lightning reference row ran 1.087x on it at
 # 8192x6 (~18k rows per local expert).
 EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
-# Below this many rows per expert on average a layer keeps torch's grouped GEMMs: quack builds a launch plan per new
-# operand shape, which every routing is, ~0.5 ms of host time per layer step, more than the GPU time it saves there,
-# and short rows are bound by host time. On 8x B200 the Lightning row ran 0.957x on the path at 8192x1 (~3k rows per
-# expert); at ep8 and top-6 this bound is ~21.8k tokens per GPU.
-EXPERT_FFN_MIN_ROWS_PER_GROUP = 8192
+# Below this many rows per expert on average a layer keeps torch's grouped GEMMs: short rows are bound by host time,
+# and the GPU time the path saves shrinks with them (0.07 ms at ~380 rows on a B200, 0.14 ms at ~1.5k, 0.5 ms at ~3k).
+EXPERT_FFN_MIN_ROWS_PER_GROUP = 2048
 # Per GEMM, (tile N, whether TMA gathers the rows) on SM100/SM103 (B200, B300), every one on 256-row tiles of a 2-CTA
 # cluster: measured on one B200 at Lightning's shapes (16 local experts, 2688 -> 1856 -> 2688) over eight tiles of
 # quack's SM100 space, picked at ~18k rows per expert (49k tokens per GPU) and within 4% of the best at ~3k rows.
@@ -38,15 +37,17 @@ _SM100_TILES = {
 # the operand's end (~19 rows at one row per expert), which faults where B ends just before unmapped memory. One K tile
 # (quack's default on SM100 at bf16: MMA K 16 x 4) bounds a box started inside B; the rows read there go unused.
 _VARLEN_K_B_TAIL_ROWS = 64
-# quack keeps a launch plan per operand shape, and the routing gives nearly every call a new one: past this many plans a
-# cache is cleared rather than grown for the rest of the run (the compiled kernels sit in a cache below the plans).
-_MAX_CACHED_PLANS = 4096
+
+# quack's launch plan per operand layout (dtypes, contiguous dims, flags), built on its first call: a plan holds no
+# size, as the compiled kernels take every extent at launch, so later calls replay it at any row counts.
+_launch_plans: dict[tuple, object] = {}
 
 
 class _Quack(NamedTuple):
     gemm_tuned: object
-    gemm_act: object
-    gemm_dact: object
+    run_gemm_plan: object
+    linear_act_mod: object
+    dact_mod: object
     config_cls: type
 
 
@@ -54,33 +55,27 @@ class _Quack(NamedTuple):
 def _quack() -> _Quack | None:
     """None when quack-kernels is not installed (a bare host); an install that fails to import raises."""
     try:
+        from quack.epilogue.library import dact_mod, linear_act_mod  # noqa: PLC0415
+        from quack.gemm import run_gemm_plan  # noqa: PLC0415
         from quack.gemm_config import GemmConfig  # noqa: PLC0415
-        from quack.gemm_interface import gemm_act, gemm_dact, gemm_tuned  # noqa: PLC0415
+        from quack.gemm_interface import gemm_tuned  # noqa: PLC0415
     except ModuleNotFoundError as exc:
         if not (exc.name or "").startswith(("quack", "cutlass")):
             raise
         return None
-    return _Quack(gemm_tuned, gemm_act, gemm_dact, GemmConfig)
+    return _Quack(gemm_tuned, run_gemm_plan, linear_act_mod, dact_mod, GemmConfig)
 
 
 @functools.cache
-def _plan_caches(activation: str) -> tuple[dict, ...]:
-    """The per-shape plan caches the FFN's calls fill: the plain GEMM's, and the call and plan caches of the epilogue
-    modules ``gemm_act`` and ``gemm_dact`` build for ``activation``, fetched with their exact arguments."""
-    from quack import gemm as quack_gemm  # noqa: PLC0415
-    from quack.epilogue.library import dact_mod, linear_act_mod  # noqa: PLC0415
-
-    act = linear_act_mod(
+def _epilogue_mods(activation: str) -> tuple:
+    """quack's epilogue modules for the up projection with ``activation`` in its epilogue and for the down projection's
+    backward with the activation's and routing weight's gradients in its epilogue, as quack's gemm_act and gemm_dact
+    build them."""
+    quack = _quack()
+    act = quack.linear_act_mod(
         activation, gated=False, has_c=False, has_rowvec=False, has_colvec=False, sr=False, has_alpha=False
     )
-    dact = dact_mod(activation, has_scale=True, has_reduce=True)
-    return quack_gemm._gemm_plan_cache, act._call_cache, act._plan_cache, dact._call_cache, dact._plan_cache
-
-
-def _bound_plan_caches(activation: str) -> None:
-    for cache in _plan_caches(activation):
-        if len(cache) > _MAX_CACHED_PLANS:
-            cache.clear()
+    return act, quack.dact_mod(activation, has_scale=True, has_reduce=True)
 
 
 @functools.cache
@@ -112,10 +107,41 @@ def supports_quack_expert_ffn(device: torch.device, activation: str | None) -> b
     return _quack() is not None and _configs(torch.cuda.get_device_capability(device)) is not None
 
 
+def _layout(tensor: torch.Tensor | None) -> tuple | None:
+    """What a launch plan reads off an operand besides its sizes: the dtype and which dims are contiguous."""
+    return None if tensor is None else (tensor.dtype, tuple(stride == 1 for stride in tensor.stride()))
+
+
 def _gemm(a, b, out, config, *, cu_seqlens_m=None, cu_seqlens_k=None, a_idx=None) -> torch.Tensor:
     """``out = a @ b`` on a pinned config: varlen over M (``b`` per group ``[G, K, N]``) or over K (``out`` per group)."""
-    _quack().gemm_tuned.fn(a, b, out, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=a_idx, config=config)
+    quack = _quack()
+    key = ("gemm", id(config), cu_seqlens_k is None, a_idx is None, _layout(a), _layout(b), _layout(out))
+    plan = _launch_plans.get(key)
+    if plan is None:
+        _launch_plans[key] = quack.gemm_tuned.fn(
+            a, b, out, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=a_idx, config=config
+        )[-1]
+    else:
+        # A varlen GEMM's B crosses as (n, k): quack relabels a (k, n) B at trace time for dense GEMMs only.
+        quack.run_gemm_plan(
+            plan, a, b.mT, out, None, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=a_idx
+        )
     return out
+
+
+def _epilogue_gemm(mod, a, b, c, out: dict, config, cu_seqlens, a_idx, **operands) -> dict:
+    """``mod``'s varlen-M GEMM gathering ``a``'s rows into the buffers ``out`` names; returns its reduces, finalized.
+    The reduce partials are sized per call, by the slot count."""
+    key = ("epilogue", id(mod), id(config), _layout(a), _layout(b), _layout(c))
+    key += tuple(sorted((name, _layout(tensor)) for name, tensor in {**out, **operands}.items()))
+    plan = _launch_plans.get(key)
+    if plan is None:
+        plan = _launch_plans[key] = mod.plan(
+            a, b, c, out=out, config=config, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **operands
+        )
+    scratch = mod._alloc_sinks({}, (a_idx.shape[0],), b.shape[-1], config, a.device, num_seqs=cu_seqlens.shape[0] - 1)
+    plan.run(a, b, c, out=out, scratch=scratch, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **operands)
+    return {name: mod._finalize_sink(name, partials, cu_seqlens, plan.gemm_plan) for name, partials in scratch.items()}
 
 
 def _rows_with_tail(like: torch.Tensor) -> torch.Tensor:
@@ -132,16 +158,8 @@ def _up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_acti
     if not with_activation:
         return _gemm(x, up_w, preact, configs["up"], cu_seqlens_m=cu_seqlens, a_idx=a_idx), None
     postact = x.new_empty((rows, width))
-    _quack().gemm_act(
-        x,
-        up_w,
-        activation=activation,
-        preact_out=preact,
-        postact_out=postact,
-        cu_seqlens_m=cu_seqlens,
-        A_idx=a_idx,
-        config=configs["up"],
-    )
+    act = _epilogue_mods(activation)[0]
+    _epilogue_gemm(act, x, up_w, None, {"D": preact, "mAuxOut": postact}, configs["up"], cu_seqlens, a_idx)
     return preact, postact
 
 
@@ -176,19 +194,18 @@ class _ExpertFFN(torch.autograd.Function):
             grad_out = grad_out.contiguous()
         # d(preact) = w * (g @ W_downᵀ) * act'(preact); the weighted activation w * act(preact), which the down
         # projection's weight gradient reads; dw = <g @ W_downᵀ, act(preact)> = <g, act(preact) @ W_down>.
-        grad_preact, weighted_act, grad_weights = _quack().gemm_dact(
+        grad_preact, weighted_act = _rows_with_tail(preact), _rows_with_tail(preact)
+        grad_weights = _epilogue_gemm(
+            _epilogue_mods(ctx.activation)[1],
             grad_out,
             down_w.transpose(-2, -1),
             preact,
-            activation=ctx.activation,
-            dx_out=_rows_with_tail(preact),
-            postact_out=_rows_with_tail(preact),
-            colvec_scale=weights,
-            colvec_reduce=True,
-            cu_seqlens_m=cu_seqlens,
-            A_idx=a_idx,
-            config=configs["dact"],
-        )
+            {"D": grad_preact, "mAuxOut": weighted_act},
+            configs["dact"],
+            cu_seqlens,
+            a_idx,
+            mColVecBroadcast=weights,
+        )["mColVecReduce"]
         grad_down = grad_up = None
         if ctx.needs_input_grad[3]:
             # Per group gᵀ @ (w * act), written transposed into W_down's [G, M, N] layout.
@@ -229,7 +246,6 @@ def expert_ffn(
     received row ``t``. ``sorted_token_idx``/``weights`` are the slots' rows and routing weights sorted by expert,
     ``offs`` the int32 group ends, ``up_w``/``down_w`` ``[G, K, M]``/``[G, M, K]``. ``output_unused`` returns ``out``
     uninitialized and computes only the up projection the backward reads, for a recompute whose combine is replayed."""
-    _bound_plan_caches(activation)
     a_idx = sorted_token_idx.to(torch.int32)
     cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
     return _ExpertFFN.apply(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused)
@@ -239,7 +255,7 @@ def warm_expert_ffn(
     num_groups: int, hidden: int, width: int, top_k: int, activation: str, device: torch.device
 ) -> None:
     """Compile and load every kernel :func:`expert_ffn` launches, forward with and without its output and backward,
-    over one zero row per group; the compiled kernels serve every row count. Call with grad enabled."""
+    over one zero row per group, and build their launch plans; both serve every row count. Call with grad enabled."""
     rows = torch.zeros((num_groups, hidden + 128), device=device, dtype=torch.bfloat16)[:, :hidden]
     x = rows.requires_grad_()
     up_w = torch.zeros((num_groups, hidden, width), device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -254,9 +270,3 @@ def warm_expert_ffn(
             x, weights, up_w, down_w, sorted_token_idx, offs, inv_map, activation, output_unused=output_unused
         )
         torch.autograd.grad(out, (x, weights, up_w, down_w), torch.zeros_like(out))
-    if not all(_plan_caches(activation)):
-        raise RuntimeError(
-            "The quack expert FFN's calls filled none of the plan caches _plan_caches bounds: this quack build keeps "
-            "them elsewhere, and they would grow by a plan per routing for the whole run. Update _plan_caches for it, "
-            "or set HALO_EP_QUACK_EXPERT_FFN=0."
-        )

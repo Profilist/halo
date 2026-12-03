@@ -58,13 +58,11 @@ class _GroupedGemmCounter:
         return counted
 
     def patches(self) -> list:
-        quack = moe_expert_ffn._quack()
         patches = [mock.patch.object(F, "grouped_mm", self.count(F.grouped_mm))]
-        if quack is not None:
-            counted = quack._replace(gemm_act=self.count(quack.gemm_act), gemm_dact=self.count(quack.gemm_dact))
+        if moe_expert_ffn._quack() is not None:
             patches += [
-                mock.patch.object(moe_expert_ffn, "_gemm", self.count(moe_expert_ffn._gemm)),
-                mock.patch.object(moe_expert_ffn, "_quack", lambda: counted),
+                mock.patch.object(moe_expert_ffn, name, self.count(getattr(moe_expert_ffn, name)))
+                for name in ("_gemm", "_epilogue_gemm")
             ]
         return patches
 
