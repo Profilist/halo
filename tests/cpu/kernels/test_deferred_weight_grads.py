@@ -39,21 +39,22 @@ class _OpensWindow(torch.autograd.Function):
 
 class _TakesWindow(torch.autograd.Function):
     """Identity whose backward records the weight's gradient before and after running what the window deferred, as a
-    dispatch's backward does."""
+    dispatch's backward does. The weight rides in ``seen``, so its accumulation does not wait for this node."""
 
     @staticmethod
-    def forward(ctx, x, weight, seen):
-        ctx.weight, ctx.seen = weight, seen
+    def forward(ctx, x, seen):
+        ctx.seen = seen
         return x.view_as(x)
 
     @staticmethod
     def backward(ctx, grad):
+        weight = ctx.seen["weight"]
         deferred = take_deferred_weight_grads()
-        ctx.seen["before"] = None if ctx.weight.grad is None else ctx.weight.grad.clone()
+        ctx.seen["before"] = None if weight.grad is None else weight.grad.clone()
         if deferred is not None:
             deferred()
-        ctx.seen["after"] = None if ctx.weight.grad is None else ctx.weight.grad.clone()
-        return grad, None, None
+        ctx.seen["after"] = None if weight.grad is None else weight.grad.clone()
+        return grad, None
 
 
 def _leaves():
@@ -65,7 +66,8 @@ def _leaves():
 
 def _loss(x, weight, offs, *, window: bool, seen: dict | None = None):
     if seen is not None:
-        x = _TakesWindow.apply(x, weight, seen)
+        seen["weight"] = weight
+        x = _TakesWindow.apply(x, seen)
     out = grouped_mm(x, weight, offs=offs)
     if window:
         out = _OpensWindow.apply(out)
@@ -80,6 +82,10 @@ def _reference_grads():
 
 def test_weight_gradient_waits_for_the_backward_that_takes_it():
     ref_x, ref_w = _reference_grads()
+    x, weight, offs = _leaves()
+    inline = {}
+    _loss(x, weight, offs, window=False, seen=inline).backward()
+    assert torch.equal(inline["before"], ref_w), "without a window the gradient should precede the take"
     x, weight, offs = _leaves()
     seen = {}
     _loss(x, weight, offs, window=True, seen=seen).backward()
@@ -128,8 +134,8 @@ def test_a_hooked_weight_is_not_deferred():
 def test_a_cast_weight_is_not_deferred():
     _, ref_w = _reference_grads()
     x, weight, offs = _leaves()
-    seen = {}
-    out = _OpensWindow.apply(grouped_mm(_TakesWindow.apply(x, weight, seen), weight * 1, offs=offs))
+    seen = {"weight": weight}
+    out = _OpensWindow.apply(grouped_mm(_TakesWindow.apply(x, seen), weight * 1, offs=offs))
     (out * torch.arange(out.numel(), dtype=out.dtype).view_as(out)).sum().backward()
     assert torch.equal(seen["before"], ref_w), "a non-leaf weight's gradient waited for the window"
     assert torch.equal(weight.grad, ref_w)

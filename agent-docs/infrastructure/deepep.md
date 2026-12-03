@@ -271,11 +271,11 @@ the host:
   Qwen3.5-122B-A10B `ep8` with activation offload at 64k; set `0` there.
 - The routed experts' weight gradients beside the dispatch's backward, the combine of the input gradient
   (`HALO_EP_WGRAD_OVERLAP`). The combine's backward opens a window (`halo/kernels/deferred_weight_grads.py`) in which
-  the grouped GEMM's backward computes its input gradient and queues its weight gradient; the dispatch's backward
-  starts its combine asynchronously, computes the queued gradients on the compute stream and waits for the combine. A
-  queued gradient accumulates into its weight as autograd would, so the gradients do not change. Only a hook-free leaf
-  weight that the running backward accumulates into is queued (never under `torch.autograd.grad`), and what a window
-  still holds when its backward ends is computed then.
+  the expert GEMMs' backward (torch's grouped GEMM, the quack expert FFN) computes the input gradient and queues the
+  weight gradients; the dispatch's backward starts its combine asynchronously, computes the queued gradients on the
+  compute stream and waits for the combine. A queued gradient accumulates into its weight as autograd would, so the
+  gradients do not change. Only a hook-free leaf weight that the running backward accumulates into is queued (never
+  under `torch.autograd.grad`), and what a window still holds when its backward ends is computed then.
 
 `HALO_DEEPEP_NUM_SMS` moves the split between the transfer and the compute beside it.
 

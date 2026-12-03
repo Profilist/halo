@@ -66,7 +66,9 @@ def env_optional_flag(name: str) -> bool | None:
     value = parse_flag(raw)
     if value is None and name not in _warned_flags:
         _warned_flags.add(name)
-        logger.warning(f"Ignoring invalid {name}={raw!r} (expected 1/true/yes/on or 0/false/no/off); leaving it unset.")
+        logger.warning(
+            f"Ignoring invalid {name}={raw!r} (expected 1/true/yes/on or 0/false/no/off); leaving it unset."
+        )
     return value
 
 

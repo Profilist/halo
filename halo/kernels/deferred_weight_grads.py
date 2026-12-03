@@ -52,7 +52,12 @@ def defer_weight_grad(node, input_index: int, compute: Callable[[], torch.Tensor
     accumulate = node.next_functions[input_index][0]
     if not isinstance(accumulate, torch._C._functions.AccumulateGrad):
         return False
-    if not torch._C._will_engine_execute_node(accumulate):
+    try:
+        accumulates = torch._C._will_engine_execute_node(accumulate)
+    except RuntimeError:
+        # torch.autograd.grad differentiating this leaf: the engine captures its gradient, and refuses to say so.
+        return False
+    if not accumulates:
         return False
     weight = accumulate.variable
     if weight._backward_hooks or weight._post_accumulate_grad_hooks:

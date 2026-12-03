@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag
+from halo.kernels.deferred_weight_grads import defer_weight_grad
 from halo.kernels.moe_permute import gather_reduce_rows
 
 # quack activation names, by the activation Halo detects on the experts.
@@ -145,6 +146,19 @@ def _up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_acti
     return preact, postact
 
 
+def _down_weight_grad(grad_out, weighted_act, down_w, a_idx, cu_seqlens, config) -> torch.Tensor:
+    """Per group gᵀ @ (w * act), written transposed into W_down's [G, M, N] layout."""
+    grad_down = torch.empty_like(down_w)
+    _gemm(grad_out.t(), weighted_act, grad_down.transpose(-2, -1), config, cu_seqlens_k=cu_seqlens, a_idx=a_idx)
+    return grad_down
+
+
+def _up_weight_grad(x, grad_preact, up_w, a_idx, cu_seqlens, config) -> torch.Tensor:
+    grad_up = torch.empty_like(up_w)
+    _gemm(x.t(), grad_preact, grad_up, config, cu_seqlens_k=cu_seqlens, a_idx=a_idx)
+    return grad_up
+
+
 class _ExpertFFN(torch.autograd.Function):
     """See :func:`expert_ffn`. Saves the received rows, the up projection's pre-activation and the indices; the
     backward rebuilds the weighted activation in the down projection's ``dact`` epilogue."""
@@ -189,21 +203,12 @@ class _ExpertFFN(torch.autograd.Function):
             A_idx=a_idx,
             config=configs["dact"],
         )
-        grad_down = grad_up = None
-        if ctx.needs_input_grad[3]:
-            # Per group gᵀ @ (w * act), written transposed into W_down's [G, M, N] layout.
-            grad_down = torch.empty_like(down_w)
-            _gemm(
-                grad_out.t(),
-                weighted_act,
-                grad_down.transpose(-2, -1),
-                configs["wgrad"],
-                cu_seqlens_k=cu_seqlens,
-                a_idx=a_idx,
-            )
-        if ctx.needs_input_grad[2]:
-            grad_up = torch.empty_like(up_w)
-            _gemm(x.t(), grad_preact, grad_up, configs["wgrad"], cu_seqlens_k=cu_seqlens, a_idx=a_idx)
+        down = functools.partial(
+            _down_weight_grad, grad_out, weighted_act, down_w, a_idx, cu_seqlens, configs["wgrad"]
+        )
+        up = functools.partial(_up_weight_grad, x, grad_preact, up_w, a_idx, cu_seqlens, configs["wgrad"])
+        grad_down = down() if ctx.needs_input_grad[3] and not defer_weight_grad(ctx, 3, down) else None
+        grad_up = up() if ctx.needs_input_grad[2] and not defer_weight_grad(ctx, 2, up) else None
         grad_x = None
         if ctx.needs_input_grad[0]:
             grad_rows = x.new_empty((grad_preact.shape[0], up_w.shape[-2]))
