@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """The Triton Mamba-2 scan against an fp64 chunked reference: output, final state and every gradient, at Nemotron-H's
-geometries and on ragged lengths, with and without an entering state; repeat calls bit-identical and finite; the
-Nemotron-H dispatch taking the kernel for bf16 and the fp32 body for fp32; and a scoped checkpoint's recompute
-replaying the first pass's output to the same gradients."""
+geometries and on ragged lengths, with and without an entering state, and under decays whose prefix sums dwarf their
+segment sums; repeat calls bit-identical and finite; the Nemotron-H dispatch taking the kernel for bf16 and the fp32
+body for fp32; and a scoped checkpoint's recompute replaying the first pass's output to the same gradients."""
 
 import functools
 import os
@@ -35,9 +35,23 @@ _OUTPUT_TOL = 1.5e-2
 _GRAD_TOL = 3e-2
 _REPEATS = 50
 _SEED = 0
+# Adversarial time steps at A = -1, as (decay of each chunk's first step, the others' mean decay): the first step's
+# input is zero, so it only resets the state. 2^24 and 2^30 put the running sum where an fp32 ulp is 2 and 128, so each
+# later step is under half an ulp of it; 30 a step makes every earlier source a factor e^-30 smaller than the next.
+_DECAYS = {"burst24": (2.0**24, 0.5), "burst30": (2.0**30, 32.0), "strong": (30.0, 30.0)}
 
 
-def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torch.bfloat16, bare=False):
+def _adversarial_steps(batch, length, heads, chunk, decays, generator, device):
+    """Raw steps whose softplus is ``decays``' first-step decay at each chunk's start and its mean decay times
+    U(0.5, 1.5) elsewhere, and the mask of the first steps."""
+    first, mean = _DECAYS[decays]
+    steps = mean * (0.5 + torch.rand(batch, length, heads, generator=generator, device=device))
+    opens = (torch.arange(length, device=device) % chunk == 0)[None, :, None]
+    steps = torch.where(opens, first, steps).double()
+    return torch.where(steps > 20, steps, torch.log(torch.expm1(steps))), opens
+
+
+def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torch.bfloat16, bare=False, decays=None):
     heads, head_dim, groups, state = geometry
     generator = torch.Generator(device=device).manual_seed(_SEED + length)
 
@@ -46,7 +60,7 @@ def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torc
 
     # Decays from barely any over a row (state passing carries far) to most of one chunk's worth per step.
     a_log = torch.linspace(-4.0, 2.5, heads, device=device)
-    return {
+    inputs = {
         "hidden_states": randn(batch, length, heads, head_dim),
         # Raw steps around the clamp's two bounds when nothing softplusses them.
         "dt": randn(batch, length, heads, scale=0.3) + 0.2 if bare else randn(batch, length, heads, scale=2.0) - 2.0,
@@ -57,6 +71,15 @@ def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torc
         "dt_bias": None if bare else randn(heads, scale=0.5),
         "initial_states": randn(batch, heads, head_dim, state, scale=0.5, dtype=torch.float32) if initial else None,
     }
+    if decays is not None:
+        dt, opens = _adversarial_steps(batch, length, heads, chunk, decays, generator, device)
+        inputs.update(
+            dt=dt.to(dtype),
+            A=-torch.ones(heads, device=device),
+            dt_bias=None,
+            hidden_states=inputs["hidden_states"].masked_fill(opens[..., None], 0.0),
+        )
+    return inputs
 
 
 def _run(function, inputs, weights, final_weights, chunk, **options):
@@ -75,9 +98,11 @@ def _kernel(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk, softp
 
 
 def test_the_kernel_matches_fp64(
-    device, geometry, batch, length, chunk, initial: bool, dtype=torch.bfloat16, bare=False, **options
+    device, geometry, batch, length, chunk, initial: bool, dtype=torch.bfloat16, bare=False, decays=None, **options
 ) -> None:
-    inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device, dtype=dtype, bare=bare)
+    inputs = _inputs(
+        batch, length, geometry, chunk, initial=initial, device=device, dtype=dtype, bare=bare, decays=decays
+    )
     generator = torch.Generator(device=device).manual_seed(_SEED + 1)
     weights = torch.randn(*inputs["hidden_states"].shape, generator=generator, device=device, dtype=torch.float64)
     final_weights = None
@@ -175,6 +200,12 @@ def run(ctx):
         "the_kernel_matches_fp64[head_dim80-fp16-bare-2x333-initial=True]",
         functools.partial(test_the_kernel_matches_fp64, device, _HEAD_DIM_80, 2, 333, 128, True, **_BARE),
     )
+    for decays in _DECAYS:
+        record_check(
+            checks,
+            f"the_kernel_matches_fp64[lightning-{decays}-2x1000]",
+            functools.partial(test_the_kernel_matches_fp64, device, _LIGHTNING, 2, 1000, 128, False, decays=decays),
+        )
     record_check(
         checks,
         "repeat_calls_are_identical[lightning-1x2048]",

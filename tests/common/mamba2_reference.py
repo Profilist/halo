@@ -10,10 +10,23 @@ from halo.kernels import causal_conv1d
 from tests.common.triton_launch_keys import moved_arguments, recorded_launch_keys
 
 
+def _segment_sums(increments):
+    """``[batch, steps, heads]`` -> ``[batch, steps, steps, heads]``: at ``(t, s)`` the increments summed over ``(s,
+    t]`` for ``s <= t``, ``-inf`` above. Summed directly, not as a difference of prefix sums: autograd through that
+    difference leaves rounding residue on a step outside every segment, which its time step then multiplies."""
+    size = increments.shape[1]
+    upto = torch.ones(size, size, dtype=torch.bool, device=increments.device).tril()[None, :, :, None]
+    rows = increments[:, None].expand(-1, size, -1, -1).masked_fill(~upto, 0.0)
+    from_step = rows.flip(2).cumsum(2).flip(2)
+    after = torch.cat([from_step[:, :, 1:], torch.zeros_like(from_step[:, :, :1])], 2)
+    return after.masked_fill(~upto, float("-inf"))
+
+
 def mamba2_scan_reference(
     hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk, softplus=True, dt_limit=(0.0, inf)
 ):
-    """The quadratic form within each chunk and the state recurrence across chunks, B and C per head."""
+    """The quadratic form within each chunk and the state recurrence across chunks, B and C per head, every decay from
+    direct segment sums."""
     x, dt, A, B, C = (t.double() for t in (hidden_states, dt, A, B, C))
     batch, length, heads, head_dim = x.shape
     per_group = heads // B.shape[2]
@@ -24,16 +37,15 @@ def mamba2_scan_reference(
     outputs = []
     for start in range(0, length, chunk):
         rows = slice(start, start + chunk)
-        cumsum = (dt[:, rows] * A).cumsum(1)
-        size = cumsum.shape[1]
-        causal = torch.ones(size, size, dtype=torch.bool, device=x.device).tril()
-        gaps = (cumsum[:, :, None] - cumsum[:, None]).masked_fill(~causal[None, :, :, None], float("-inf"))
+        increments = dt[:, rows] * A
+        cumsum = increments.cumsum(1)
+        gaps = _segment_sums(increments)
         scores = torch.einsum("bthn,bshn->btsh", C[:, rows], B[:, rows]) * gaps.exp()
         xdt = x[:, rows] * dt[:, rows, :, None]
         y = torch.einsum("btsh,bshp->bthp", scores, xdt)
         y = y + torch.einsum("bthn,bhpn->bthp", C[:, rows], state) * cumsum.exp()[..., None]
         outputs.append(y if D is None else y + D.double()[:, None] * x[:, rows])
-        tail = (cumsum[:, -1:] - cumsum).exp()
+        tail = gaps[:, -1].exp()
         state = state * cumsum[:, -1].exp()[..., None, None] + torch.einsum(
             "bshn,bshp->bhpn", B[:, rows] * tail[..., None], xdt
         )
