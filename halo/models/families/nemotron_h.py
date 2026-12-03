@@ -26,6 +26,7 @@ from halo.kernels.mamba2_mixer import (
 )
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.attention.tensor_memo import TensorMemo
+from halo.models.checkpoint_graphs import register_graph_safe_layer
 from halo.models.gradient_checkpointing import active_recompute_scope, output_projection, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
@@ -402,6 +403,23 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _graph_admits(block: nn.Module) -> bool:
+    """The Mamba and attention blocks; an MoE block's dispatch sizes DeepEP's buffers from counts read on the host."""
+    return isinstance(block.mixer, (nemotron_modeling.NemotronHMamba2Mixer, nemotron_modeling.NemotronHAttention))
+
+
+def _graph_refusal(block: nn.Module, kwargs: dict) -> str | None:
+    """A cache and a row of several documents take paths that read the device back, and dropout draws."""
+    if kwargs.get("cache") is not None or kwargs.get("cache_params") is not None or kwargs.get("use_cache"):
+        return "a cache"
+    boundaries = kwargs.get("cu_seq_lens_q")
+    if kwargs.get("seq_idx") is not None or (boundaries is not None and boundaries.numel() > 2):
+        return "a row of several documents"
+    if getattr(block.mixer, "attention_dropout", 0.0):
+        return "attention dropout"
+    return None
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -500,6 +518,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_gated_norm()
+    register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels)

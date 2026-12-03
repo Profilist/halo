@@ -433,6 +433,33 @@ follow every later re-enable: `enable_scoped_gradient_checkpointing` wraps the m
 `disable_gradient_checkpointing`, whose exit restores a bare checkpoint from the args once per step.
 A layer that entered backward without a scope raises.
 
+### CUDA graphs on short forwards
+
+A forward of at most `HALO_CHECKPOINT_GRAPH_TOKENS` tokens (4,096) is bound by the host's launches. There
+`install_recompute_scopes` gives a reentrant layer its family admits (`register_graph_safe_layer`: Nemotron-H's Mamba
+and attention blocks) a checkpoint function that replays the layer as two CUDA graphs (`halo/models/checkpoint_graphs.py`):
+the first pass, without grad, and the recompute with the gradients of the input and the trainable parameters. The
+replay keeps the reentrant contract: the forward keeps only the input, the backward recomputes and hands autograd the
+gradients, which it accumulates into the parameters FSDP2 reduces. The layer still runs inside its own `__call__`, so
+FSDP2's unit hooks fire as before. MoE blocks stay eager, as DeepEP sizes its buffers from counts read on the host.
+
+- **Capture.** A layer's first eligible call runs the scoped checkpoint, which warms every kernel at the step's shapes.
+  The second captures, after three passes of each function on a capture stream with host syncs raising, so a forward
+  that reads the device back is refused before capture. A shape first seen later, a second forward before the first's
+  backward, and every refused call run the scoped checkpoint, each reason logged once on rank 0.
+- **Static buffers.** The graphs read static copies of the input, of each keyword tensor and of the parameters, which
+  each first pass refreshes, as FSDP2 frees the unsharded parameters after backward and may gather them elsewhere.
+  Keyword scalars and every shape belong to the captured key. Outputs are written outside the graphs' one pool per
+  device, which then holds only what each graph is done with by its end, since the backward graphs replay in the reverse
+  of their capture.
+- **Refused.** Autocast, a hook on a submodule (a replay skips it), a parameter that is not a plain tensor (a sharded
+  DTensor), a non-reentrant checkpoint, and what the family refuses: on Nemotron-H a cache, a row of several documents
+  and attention dropout.
+
+`test_nemotron_h_checkpoint_graphs.py` holds every step's loss and gradients to the eager checkpoint's bit for bit,
+with and without FSDP2 units, and checks which calls replay. On one B200 a Lightning Mamba block's step takes 0.16 ms
+of host time against 1.33 ms at 1,024 tokens, and an attention block's 0.13 ms against 0.99 ms.
+
 ## Kernels
 
 Expert compute uses [Grouped GEMM](../optimization/grouped-gemm.md)

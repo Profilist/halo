@@ -18,6 +18,8 @@ from torch.autograd.function import once_differentiable
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.checkpoint_graphs import admits_checkpoint_graphs, graphed_checkpoint_func
+
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -175,14 +177,18 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
 
 
 def install_recompute_scopes(model) -> int:
-    """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
-    already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
+    """Run after the model's own ``gradient_checkpointing_enable``; a reentrant layer a family admits also replays as
+    CUDA graphs on short forwards. Returns the checkpoint functions now scoped, already-scoped ones included, so a caller
+    re-enabling GC can tell scopes in place from no checkpoint function."""
     installed = 0
     for module in model.modules():
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
+        scoped = scoped_checkpoint_func(inner)
+        if admits_checkpoint_graphs(module) and not _declares_non_reentrant(scoped):
+            scoped = graphed_checkpoint_func(module, scoped)
+        module._gradient_checkpointing_func = scoped
         installed += 1
     return installed
 
