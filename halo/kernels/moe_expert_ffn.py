@@ -16,8 +16,7 @@ from halo.kernels.moe_permute import gather_reduce_rows
 
 # quack activation names, by the activation Halo detects on the experts.
 EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
-# Opt-in: on 8x B200 a full Lightning step hit an illegal memory access in a varlen-K weight-gradient launch of this
-# path's warm-up (third MoE layer, one row per expert), which no one- or two-GPU run reproduced.
+# Opt-in until a full 8x B200 Lightning step is measured on this path.
 EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", False)
 # Below this many rows per expert on average a layer keeps torch's grouped GEMMs: quack builds a launch plan per new
 # operand shape, which every routing is, ~0.5 ms of host time per layer step, more than the GPU time it saves there
@@ -33,6 +32,10 @@ _SM100_TILES = {
     "dgrad": (224, False),
     "wgrad": (192, False),
 }
+# Rows allocated after each B operand of a varlen-K weight-gradient GEMM: quack 0.6.4's ragged TMA load of B reads past
+# the operand's end (~19 rows at one row per expert), which faults where B ends just before unmapped memory. One K tile
+# (quack's default on SM100 at bf16: MMA K 16 x 4) bounds a box started inside B; the rows read there go unused.
+_VARLEN_K_B_TAIL_ROWS = 64
 # quack keeps a launch plan per operand shape, and the routing gives nearly every call a new one: past this many plans a
 # cache is cleared rather than grown for the rest of the run (the compiled kernels sit in a cache below the plans).
 _MAX_CACHED_PLANS = 4096
@@ -113,6 +116,13 @@ def _gemm(a, b, out, config, *, cu_seqlens_m=None, cu_seqlens_k=None, a_idx=None
     return out
 
 
+def _rows_with_tail(like: torch.Tensor) -> torch.Tensor:
+    """An uninitialized ``like``-shaped ``[rows, width]`` tensor with :data:`_VARLEN_K_B_TAIL_ROWS` allocated rows after
+    it, for an output a varlen-K GEMM later reads as B."""
+    rows, width = like.shape
+    return like.new_empty((rows + _VARLEN_K_B_TAIL_ROWS, width))[:rows]
+
+
 def _up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_activation: bool):
     """``(preact, postact)`` of the gathered rows' up projection; postact None without the activation."""
     rows, width = a_idx.shape[0], up_w.shape[-1]
@@ -169,6 +179,8 @@ class _ExpertFFN(torch.autograd.Function):
             down_w.transpose(-2, -1),
             preact,
             activation=ctx.activation,
+            dx_out=_rows_with_tail(preact),
+            postact_out=_rows_with_tail(preact),
             colvec_scale=weights,
             colvec_reduce=True,
             cu_seqlens_m=cu_seqlens,

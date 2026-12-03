@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The quack routed-expert FFN against fp64, output and every gradient, no further off than the eager bf16 loop, at
 Lightning's widths and a small one with empty experts, on DeepEP's row-strided input; without its output the gradients
-are the same, frozen banks take none, and quack's per-shape plan caches stay bounded. The control drops the
-routing-weight gradient the down projection's epilogue reduces."""
+are the same, frozen banks take none, quack's per-shape plan caches stay bounded, and each weight gradient's B operand
+keeps the rows quack's varlen-K GEMM reads past it. The control drops the routing-weight gradient the down projection's
+epilogue reduces."""
 
 import functools
 import sys
@@ -167,6 +168,24 @@ def test_the_plan_caches_stay_bounded(device) -> None:
     assert max(sizes) <= bound + 5, f"plan caches {sizes} grew past the bound {bound}"
 
 
+def test_weight_gradient_operands_keep_a_tail(device) -> None:
+    """quack's varlen-K GEMM reads its B operand past the end, furthest at one row per expert (the warm-up's): each B the
+    backward hands it has allocated rows after it, else one ending just before unmapped memory faults."""
+    stock = moe_expert_ffn._gemm
+    tails = []
+
+    def gemm(a, b, out, config, **kwargs):
+        if kwargs.get("cu_seqlens_k") is not None:
+            allocated = b.untyped_storage().nbytes() // b.element_size() - b.storage_offset()
+            tails.append(allocated // b.stride(0) - b.shape[0])
+        return stock(a, b, out, config, **kwargs)
+
+    with patch.object(moe_expert_ffn, "_gemm", gemm):
+        warm_expert_ffn(16, 2688, 1856, _TOP_K, "relu_sq", device)
+    assert len(tails) == 4, f"{len(tails)} weight-gradient GEMMs, not 4"
+    assert min(tails) >= moe_expert_ffn._VARLEN_K_B_TAIL_ROWS, f"rows after each B: {tails}"
+
+
 def test_the_control_without_the_weight_gradient_fails(device, shape) -> None:
     """The routing-weight gradient is the reduce in the down projection's epilogue: dropping it must fail the check."""
     stock = moe_expert_ffn._quack()
@@ -204,6 +223,11 @@ def run(ctx):
             functools.partial(test_frozen_banks_take_no_gradient, device, shape),
         )
     record_check(checks, "the_plan_caches_stay_bounded", functools.partial(test_the_plan_caches_stay_bounded, device))
+    record_check(
+        checks,
+        "weight_gradient_operands_keep_a_tail",
+        functools.partial(test_weight_gradient_operands_keep_a_tail, device),
+    )
     record_check(
         checks,
         "the_control_without_the_weight_gradient_fails",
