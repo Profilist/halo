@@ -16,12 +16,14 @@ from halo.kernels.moe_permute import gather_reduce_rows
 
 # quack activation names, by the activation Halo detects on the experts.
 EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
-# Opt-in until a full 8x B200 Lightning step is measured on this path.
-EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", False)
+# On where it applies; 0 keeps torch's grouped GEMMs. On 8x B200 the Lightning reference row ran 1.087x on it at
+# 8192x6 (~18k rows per local expert).
+EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
 # Below this many rows per expert on average a layer keeps torch's grouped GEMMs: quack builds a launch plan per new
-# operand shape, which every routing is, ~0.5 ms of host time per layer step, more than the GPU time it saves there
-# (0.07 ms at ~380 rows on a B200, 0.14 ms at ~1.5k, 0.5 ms at ~3k), and short rows are bound by host time.
-EXPERT_FFN_MIN_ROWS_PER_GROUP = 2048
+# operand shape, which every routing is, ~0.5 ms of host time per layer step, more than the GPU time it saves there,
+# and short rows are bound by host time. On 8x B200 the Lightning row ran 0.957x on the path at 8192x1 (~3k rows per
+# expert); at ep8 and top-6 this bound is ~21.8k tokens per GPU.
+EXPERT_FFN_MIN_ROWS_PER_GROUP = 8192
 # Per GEMM, (tile N, whether TMA gathers the rows) on SM100/SM103 (B200, B300), every one on 256-row tiles of a 2-CTA
 # cluster: measured on one B200 at Lightning's shapes (16 local experts, 2688 -> 1856 -> 2688) over eight tiles of
 # quack's SM100 space, picked at ~18k rows per expert (49k tokens per GPU) and within 4% of the best at ~3k rows.
