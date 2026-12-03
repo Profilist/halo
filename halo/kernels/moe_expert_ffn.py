@@ -12,7 +12,7 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 from halo.kernels.moe_permute import gather_reduce_rows
 
 # quack activation names, by the activation Halo detects on the experts.
@@ -22,7 +22,7 @@ EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
 EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
 # Below this many rows per expert on average a layer keeps torch's grouped GEMMs: short rows are bound by host time,
 # and the GPU time the path saves shrinks with them (0.07 ms at ~380 rows on a B200, 0.14 ms at ~1.5k, 0.5 ms at ~3k).
-EXPERT_FFN_MIN_ROWS_PER_GROUP = 2048
+EXPERT_FFN_MIN_ROWS_PER_GROUP = env_int("HALO_EP_QUACK_EXPERT_FFN_MIN_ROWS", 2048)
 # Per GEMM, (tile N, whether TMA gathers the rows) on SM100/SM103 (B200, B300), every one on 256-row tiles of a 2-CTA
 # cluster: measured on one B200 at Lightning's shapes (16 local experts, 2688 -> 1856 -> 2688) over eight tiles of
 # quack's SM100 space, picked at ~18k rows per expert (49k tokens per GPU) and within 4% of the best at ~3k rows.
