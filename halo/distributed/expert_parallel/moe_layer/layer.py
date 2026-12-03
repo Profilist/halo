@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.deepep.settings import EP_OVERLAP_MIN_TOKENS
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
@@ -21,16 +22,17 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
+from halo.env import env_optional_flag
 from halo.hardware import current_device
-from halo.models.gradient_checkpointing import output_sum
+from halo.models.gradient_checkpointing import active_recompute_scope, output_sum
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+# The shared-expert FFN on a side stream beside the dispatch all-to-all: forced on or off, else (unset) on for a
+# dispatch of at least HALO_EP_OVERLAP_MIN_TOKENS tokens. One stream per device.
+_SHARED_OVERLAP = env_optional_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -291,26 +293,40 @@ class EPMoELayerBase(
         shared_fn: Callable[[], torch.Tensor] | None,
     ) -> torch.Tensor:
         """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer
-        input and so runs beside the dispatch on a side stream under ``HALO_EP_SHARED_OVERLAP``."""
+        input and so runs beside the dispatch on a side stream (``HALO_EP_SHARED_OVERLAP``), where its backward runs
+        too."""
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        if flat.is_cuda and self._overlaps_shared_expert(flat.shape[0]):
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
             current = torch.cuda.current_stream()
             side.wait_stream(current)
+            # A reentrant recompute moves no tokens and builds the graph backward walks: the shared expert built last
+            # is reached first there, so its gradient GEMMs are queued on the side stream ahead of the combine's
+            # backward and run beside it, and the input's gradient sums in the order of the plain path.
+            scope = active_recompute_scope()
+            shared_last = scope is not None and scope.is_recompute and scope.is_reentrant
+            if shared_last:
+                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             with torch.cuda.stream(side):
                 shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            if not shared_last:
+                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
             return self._routed_plus_shared(routed, shared)
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
         return self._routed_plus_shared(routed, shared_fn())
+
+    def _overlaps_shared_expert(self, tokens: int) -> bool:
+        if _SHARED_OVERLAP is not None:
+            return _SHARED_OVERLAP
+        return self.ep_size > 1 and tokens >= EP_OVERLAP_MIN_TOKENS
 
     def _routed_plus_shared(self, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
         return output_sum(routed, shared) if self._OUTPUT_IS_RESIDUAL_TERM else routed + shared

@@ -8,6 +8,7 @@ import itertools
 import logging
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from functools import lru_cache
 from types import ModuleType
 from typing import TYPE_CHECKING, Self, get_args
@@ -248,8 +249,10 @@ class DeepEPBackend(ABC):
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
 
     @abstractmethod
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under: Callable[[], None] | None = None):
+        """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``. ``under`` is compute that reads neither,
+        launched on the current stream while the combine transfers where the backend runs it asynchronously, else
+        after it."""
 
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
@@ -380,10 +383,18 @@ class _ElasticBackend(DeepEPBackend):
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(
-            self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under=None):
+        # The combine kernels go first on DeepEP's high-priority stream, so `under` fills the SMs they leave.
+        grad_x, grad_w, event = self.buffer.combine(
+            self._pad(grad_recv_x),
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=under is not None,
         )
+        if under is not None:
+            under()
+            event.current_stream_wait()
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
@@ -487,8 +498,10 @@ class _LegacyBackend(DeepEPBackend):
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under=None):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        if under is not None:
+            under()
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):

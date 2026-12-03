@@ -19,6 +19,8 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.settings import EP_OVERLAP_MIN_TOKENS, EP_WGRAD_OVERLAP
+from halo.kernels.deferred_weight_grads import open_weight_grad_window, take_deferred_weight_grads
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -49,9 +51,10 @@ def _release_uninitialized_memory_fill() -> None:
 
 
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
-    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
+    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``, with the expert weight gradients
+    the layer's backward deferred computed while it transfers."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle, under=take_deferred_weight_grads()
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -59,8 +62,11 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
-    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
+    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. It opens the window in which the
+    layer's expert backward defers its weight GEMMs to the dispatch's backward."""
     grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    if EP_WGRAD_OVERLAP and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS:
+        open_weight_grad_window()
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x

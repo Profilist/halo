@@ -18,3 +18,8 @@ DEEPEP_NUM_SMS = env_non_negative_int("HALO_DEEPEP_NUM_SMS", 0)
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
 # SM count when get_theoretical_num_sms divides by zero on an inter-node Blackwell topology.
 DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
+# Tokens per rank from which a MoE layer runs compute beside DeepEP by default (the shared expert beside the dispatch,
+# the expert weight gradients beside the dispatch's backward); shorter forwards are bound by the host, not the wire.
+EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 8192)
+# The expert weight-gradient GEMMs computed while the dispatch's backward combine transfers, not before it.
+EP_WGRAD_OVERLAP = env_flag("HALO_EP_WGRAD_OVERLAP", True)
