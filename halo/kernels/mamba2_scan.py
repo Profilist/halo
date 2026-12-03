@@ -1,9 +1,8 @@
 """Triton kernels for Mamba-2's chunked scan (SSD), forward and backward, as one autograd function: C·Bᵀ once per
-group, time steps, cumulative decays, every exponential and the state passing in fp32, bf16 or fp16 operands into
-fp32-accumulating dots. Every decay is the exponential of a direct sum of its steps' increments, never of a difference
-of two prefix sums, which cancels and can turn positive in fp32. No dot reduces inside a loop, no kernel pipelines one,
-and none takes an atomic, so a run is repeatable and stays clear of the register-operand races Triton 3.6 has with
-pipelined dots on Hopper and Blackwell."""
+group, time steps, decays and the state passing in fp32, bf16 or fp16 operands into fp32-accumulating dots. Every decay
+is the exponential of a direct sum of its steps' increments, never of a difference of prefix sums, which cancels in
+fp32. No dot reduces inside a loop, no kernel pipelines one and none takes an atomic, so a run is repeatable and clear
+of the register-operand races Triton 3.6 has with pipelined dots on Hopper and Blackwell."""
 
 from __future__ import annotations
 
