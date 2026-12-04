@@ -13,7 +13,7 @@ from transformers.activations import ACT2FN
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.deepep.settings import EP_GATHER_AT_WIRE_WIDTH
-from halo.env import env_optional_flag
+from halo.env import env_flag, env_optional_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -29,7 +29,14 @@ from halo.kernels.moe_expert_ffn import (
 )
 from halo.kernels.moe_gate_scale import gate_scaled
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    RoutingSort,
+    replay_routing_sort,
+    sort_routing_by_expert,
+    warm_route_sort_kernels,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -43,6 +50,9 @@ _WARMUP_TOKENS = 16
 # (_RECOMPUTE_SKIPS_UNUSED_OUTPUT). It moves where bf16 rounds the routing weight, so the gradients leave the
 # no-checkpoint step's bits.
 RECOMPUTE_OUTPUT_SKIP = env_optional_flag("HALO_EP_RECOMPUTE_OUTPUT_SKIP")
+# A reentrant recompute whose routing ids are the first pass's own reuses that pass's expert sort, re-sorting only the
+# routing weights, which carry its gradient; off, it sorts again.
+ROUTING_SORT_REPLAY = env_flag("HALO_EP_ROUTING_SORT_REPLAY", True)
 
 
 class EPExpertComputeMixin:
@@ -429,9 +439,8 @@ class EPExpertComputeMixin:
         """Sort -> :func:`expert_ffn`, which gathers the rows itself; the routing weights stay fp32 through the weighted
         combine and the down projection's backward, in the first pass and the recompute alike. Over a padded sort the
         varlen GEMMs stop at ``offs[-1]`` on the device, and nothing gathers the padding back."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 and valid_rows is None else None
-        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts, valid_rows
+        sorted_token_idx, sorted_weights, _, offs, inv_map, _ = self._sort_routing(
+            experts, weights, recv_counts, valid_rows
         )
         return expert_ffn(
             tokens,
@@ -482,6 +491,35 @@ class EPExpertComputeMixin:
             )
         return recv_counts
 
+    def _sort_routing(
+        self,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None,
+    ) -> RoutingSort:
+        """:func:`sort_routing_by_expert` over the local assignments, sized by the receive counts at ``ep_size > 1``
+        or by ``valid_rows``. In a reentrant checkpoint the first pass keeps its sort, and a recompute handed the same
+        ids (the replayed dispatch's, or the replayed router's at ``ep_size`` 1) re-sorts only the weights; the first
+        pass's ids stay held, so the same storage is the same ids."""
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 and valid_rows is None else None
+        scope = active_recompute_scope()
+        if not (ROUTING_SORT_REPLAY and scope is not None and scope.is_reentrant):
+            return sort_routing_by_expert(experts, weights, self.experts_per_rank, counts, valid_rows)
+        slot = scope.slot(self, "routing_sort")
+        if scope.is_recompute:
+            first = slot["experts"]
+            if (
+                experts.data_ptr() == first.data_ptr()
+                and experts.shape == first.shape
+                and experts.stride() == first.stride()
+            ):
+                return replay_routing_sort(slot["sort"], weights)
+            return sort_routing_by_expert(experts, weights, self.experts_per_rank, counts, valid_rows)
+        sort = sort_routing_by_expert(experts, weights, self.experts_per_rank, counts, valid_rows)
+        slot.update(experts=experts, sort=sort._replace(sorted_weights=None))
+        return sort
+
     def _sort_tokens_for_grouped_mm(
         self,
         tokens: torch.Tensor,
@@ -495,9 +533,8 @@ class EPExpertComputeMixin:
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, or under ``valid_rows`` every slot does, the rows past ``offs[-1]`` left to padding that
         the GEMMs skip and nothing gathers back; either way it reads nothing back from the device."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 and valid_rows is None else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts, valid_rows
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, _ = self._sort_routing(
+            experts, weights, recv_counts, valid_rows
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
