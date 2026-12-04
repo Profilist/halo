@@ -150,6 +150,10 @@ def uses_mamba2_kernels() -> bool:
     return env_flag("HALO_MAMBA2_KERNELS", True)
 
 
+def replays_scan_output() -> bool:
+    return env_flag("HALO_MAMBA2_SCAN_OUTPUT_REPLAY", True)
+
+
 def uses_block_norm_kernel() -> bool:
     return env_flag("HALO_NEMOTRON_H_BLOCK_NORM", True)
 
@@ -160,7 +164,7 @@ def _replay_slot(owner: object) -> tuple[dict | None, torch.Tensor | None]:
     kept outputs are in the input's dtype, 2 bytes a value at bf16, which keeps every layer's held at once under the
     transient the kernel saves against the fp32 body in each recompute."""
     scope = active_recompute_scope()
-    if scope is None or not scope.grad_enabled:
+    if scope is None or not scope.grad_enabled or not replays_scan_output():
         return None, None
     cache = scope.slot(owner, "output")
     if not scope.is_recompute:

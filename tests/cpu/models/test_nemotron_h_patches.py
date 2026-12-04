@@ -30,7 +30,7 @@ from halo.model_loading.model_preparation import apply_family_patches, auto_load
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
-from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing import RecomputeScope, enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
@@ -796,6 +796,24 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
     stock_keys = load_file(tmp_path / "stock" / "model.safetensors")
     assert patched.keys() == stock_keys.keys()
     assert "language_model.lm_head.weight" in patched
+
+
+def test_the_scan_output_replay_turns_off(monkeypatch):
+    """The recompute replays the scan output its first pass kept; off, neither pass takes a slot, so the recompute runs
+    the output kernel again and nothing is held between the passes."""
+    owner, scope = object(), RecomputeScope()
+    with scope:
+        cache, replayed = nemotron_h._replay_slot(owner)
+        assert cache is not None and replayed is None
+        cache["output"] = torch.ones(2)
+    with scope:
+        assert torch.equal(nemotron_h._replay_slot(owner)[1], torch.ones(2))
+    monkeypatch.setenv("HALO_MAMBA2_SCAN_OUTPUT_REPLAY", "0")
+    scope = RecomputeScope()
+    for _ in range(2):
+        with scope:
+            assert nemotron_h._replay_slot(owner) == (None, None)
+    assert not scope.held(), "a pass kept an output with the replay off"
 
 
 if __name__ == "__main__":

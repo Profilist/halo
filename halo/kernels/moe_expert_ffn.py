@@ -6,15 +6,18 @@ layout, as quack keys its autotuner and plans on every shape and the routing giv
 
 from __future__ import annotations
 
+import contextlib
 import functools
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.deferred_weight_grads import defer_weight_grad
 from halo.kernels.moe_permute import gather_reduce_rows
+from halo.kernels.quack_if_rewrite import scope_quack_if_rewrite
 
 # quack activation names, by the activation Halo detects on the experts.
 EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
@@ -24,7 +27,7 @@ EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
 EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
 # Below this many rows per expert on average a layer keeps torch's grouped GEMMs. None by default: with its launch
 # plans replayed the path's host time per layer step is no more than torch's at any receive size.
-EXPERT_FFN_MIN_ROWS_PER_GROUP = env_int("HALO_EP_QUACK_EXPERT_FFN_MIN_ROWS", 0)
+EXPERT_FFN_MIN_ROWS_PER_GROUP = env_non_negative_int("HALO_EP_QUACK_EXPERT_FFN_MIN_ROWS", 0)
 # Per GEMM, (tile N, whether TMA gathers the rows) on SM100/SM103 (B200, B300), every one on 256-row tiles of a 2-CTA
 # cluster: measured on one B200 at Lightning's shapes (16 local experts, 2688 -> 1856 -> 2688) over eight tiles of
 # quack's SM100 space, picked at ~18k rows per expert (49k tokens per GPU) and within 4% of the best at ~3k rows.
@@ -35,10 +38,15 @@ _SM100_TILES = {
     "dgrad": (224, False),
     "wgrad": (192, False),
 }
-# Rows allocated after each B operand of a varlen-K weight-gradient GEMM: quack 0.6.4's ragged TMA load of B reads past
-# the operand's end (~19 rows at one row per expert), which faults where B ends just before unmapped memory. One K tile
-# (quack's default on SM100 at bf16: MMA K 16 x 4) bounds a box started inside B; the rows read there go unused.
-_VARLEN_K_B_TAIL_ROWS = 64
+# Bytes allocated from the base of each B operand of a varlen-K weight-gradient GEMM, the one operand our calls load
+# through quack's ragged TMA view (gathered A takes cp.async): quack 0.6.4's partial-tile load of it reads up to
+# ~127.5 KiB from the base whatever the operand's size (quack#243), and faults where that runs into unmapped memory.
+# The rows read past the operand go unused. 128 KiB plus a margin of 32.
+_RAGGED_TMA_REACH_BYTES = 160 * 1024
+# quack 0.6.4 launches its SM100 GEMMs with programmatic dependent launch, and their scheduler and A-index warps read
+# cu_seqlens and A_idx before griddepcontrol_wait (quack#206); expert_ffn writes both right before its first GEMM, so
+# a kernel started early could read them unwritten. Every kernel here is compiled without it.
+_WITHOUT_PDL = (("use_pdl", False),)
 
 # quack's launch plan per operand layout (dtypes, contiguous dims, flags), built on its first call: a plan holds no
 # size, as the compiled kernels take every extent at launch, so later calls replay it at any row counts.
@@ -51,21 +59,60 @@ class _Quack(NamedTuple):
     linear_act_mod: object
     dact_mod: object
     config_cls: type
+    gemm_module: object
+    compile_gemm_kernel: object
+    jit_cache: object
 
 
 @functools.lru_cache(maxsize=1)
 def _quack() -> _Quack | None:
     """None when quack-kernels is not installed (a bare host); an install that fails to import raises."""
     try:
+        from quack import gemm as gemm_module  # noqa: PLC0415
+        from quack.cache import jit_cache  # noqa: PLC0415
         from quack.epilogue.library import dact_mod, linear_act_mod  # noqa: PLC0415
         from quack.gemm import run_gemm_plan  # noqa: PLC0415
         from quack.gemm_config import GemmConfig  # noqa: PLC0415
         from quack.gemm_interface import gemm_tuned  # noqa: PLC0415
+        from quack.gemm_tvm_ffi_utils import compile_gemm_kernel  # noqa: PLC0415
     except ModuleNotFoundError as exc:
         if not (exc.name or "").startswith(("quack", "cutlass")):
             raise
         return None
-    return _Quack(gemm_tuned, run_gemm_plan, linear_act_mod, dact_mod, GemmConfig)
+    scope_quack_if_rewrite()
+    return _Quack(
+        gemm_tuned, run_gemm_plan, linear_act_mod, dact_mod, GemmConfig, gemm_module, compile_gemm_kernel, jit_cache
+    )
+
+
+@contextlib.contextmanager
+def _attribute_set(owner: object, name: str, value: object) -> Iterator[None]:
+    saved = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        setattr(owner, name, saved)
+
+
+def _without_pdl(gemm) -> None:
+    for name, value in _WITHOUT_PDL:
+        setattr(gemm, name, value)
+
+
+@functools.cache
+def _compile_gemm_without_pdl():
+    """quack's plain-GEMM compile with :data:`_WITHOUT_PDL` set on the kernel object before it traces, under a compile
+    cache of its own (quack's keys it by its arguments, which hold no such flag)."""
+    quack = _quack()
+    compile_gemm = quack.gemm_module._compile_gemm.__wrapped__
+
+    def compile_gemm_without_pdl(*args, **kwargs):
+        kernel = functools.partial(quack.compile_gemm_kernel, post_init=_without_pdl)
+        with _attribute_set(quack.gemm_module, "compile_gemm_kernel", kernel):
+            return compile_gemm(*args, **kwargs)
+
+    return quack.jit_cache(compile_gemm_without_pdl)
 
 
 @functools.cache
@@ -120,9 +167,14 @@ def _gemm(a, b, out, config, *, cu_seqlens_m=None, cu_seqlens_k=None, a_idx=None
     key = ("gemm", id(config), cu_seqlens_k is None, a_idx is None, _layout(a), _layout(b), _layout(out))
     plan = _launch_plans.get(key)
     if plan is None:
-        _launch_plans[key] = quack.gemm_tuned.fn(
-            a, b, out, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=a_idx, config=config
-        )[-1]
+        # quack's own path builds and launches the plan, on a cache of plans of its own and the compile above.
+        with (
+            _attribute_set(quack.gemm_module, "_gemm_plan_cache", {}),
+            _attribute_set(quack.gemm_module, "_compile_gemm", _compile_gemm_without_pdl()),
+        ):
+            _launch_plans[key] = quack.gemm_tuned.fn(
+                a, b, out, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=a_idx, config=config
+            )[-1]
     else:
         # A varlen GEMM's B crosses as (n, k): quack relabels a (k, n) B at trace time for dense GEMMs only.
         quack.run_gemm_plan(
@@ -138,19 +190,26 @@ def _epilogue_gemm(mod, a, b, c, out: dict, config, cu_seqlens, a_idx, **operand
     key += tuple(sorted((name, _layout(tensor)) for name, tensor in {**out, **operands}.items()))
     plan = _launch_plans.get(key)
     if plan is None:
-        plan = _launch_plans[key] = mod.plan(
-            a, b, c, out=out, config=config, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **operands
-        )
+        gemm = type(mod).gemm
+
+        def gemm_without_pdl(self, *args, post_init_attrs=(), **kwargs):
+            return gemm(self, *args, post_init_attrs=(*post_init_attrs, *_WITHOUT_PDL), **kwargs)
+
+        with _attribute_set(type(mod), "gemm", gemm_without_pdl):
+            plan = _launch_plans[key] = mod.plan(
+                a, b, c, out=out, config=config, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **operands
+            )
     scratch = mod._alloc_sinks({}, (a_idx.shape[0],), b.shape[-1], config, a.device, num_seqs=cu_seqlens.shape[0] - 1)
     plan.run(a, b, c, out=out, scratch=scratch, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **operands)
     return {name: mod._finalize_sink(name, partials, cu_seqlens, plan.gemm_plan) for name, partials in scratch.items()}
 
 
 def _rows_with_tail(like: torch.Tensor) -> torch.Tensor:
-    """An uninitialized ``like``-shaped ``[rows, width]`` tensor with :data:`_VARLEN_K_B_TAIL_ROWS` allocated rows after
-    it, for an output a varlen-K GEMM later reads as B."""
+    """An uninitialized ``like``-shaped ``[rows, width]`` tensor allocated at least :data:`_RAGGED_TMA_REACH_BYTES` from
+    its base, for an output a varlen-K GEMM later reads as B."""
     rows, width = like.shape
-    return like.new_empty((rows + _VARLEN_K_B_TAIL_ROWS, width))[:rows]
+    reach_rows = -(-_RAGGED_TMA_REACH_BYTES // (width * like.element_size()))
+    return like.new_empty((max(rows, reach_rows), width))[:rows]
 
 
 def _up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_activation: bool):
