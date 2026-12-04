@@ -1,10 +1,7 @@
 """The non-expert spine of an EP run replicated on every rank instead of sharded by FSDP2, for short forwards
-(``HALO_EP_REPLICATE_SPINE``, off by default).
-
-At a few thousand tokens per device a step is bound by the host, and FSDP2's per-unit hooks, all-gather and copies cost
-more than its sharding saves. Replicated, the spine's parameters stay plain tensors, and each trainable one takes the
-post-accumulate hook the EP router and shared expert use: an all-reduce issued in the backward and finished as the
-step's forward and backward exit. Every rank then holds the whole spine's parameters, gradients and optimizer state.
+(``HALO_EP_REPLICATE_SPINE``, off by default): FSDP2's per-unit hooks, all-gather and copies cost more than sharding
+saves when the host bounds the step. The spine's parameters stay plain tensors, each trainable one reduced by the
+post-accumulate hook the EP router uses, so every rank holds the spine's parameters, gradients and optimizer state.
 """
 
 from __future__ import annotations
