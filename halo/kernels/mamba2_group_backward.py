@@ -1,8 +1,8 @@
 """Mamba-2's scan backward on Blackwell in Gluon, one program per chunk and B/C group: ``dCB`` summed over the group's
 heads, and each head's intra-chunk ``d(A·dt)`` rectangle sums, the same quantities as the scan's Triton dCB kernel.
 Per head and 32-source quarter, TMA brings dy and x, a tcgen05 MMA forms dy·xᵀ into tensor memory, and each thread
-takes one target row: the decay mask from the time-step kernel's direct-sum factors, the exclusive scan along the row
-in registers, and the column sums within its warp, so no step reduces across warps."""
+takes one target row: the decay mask from the time-step kernel's direct-sum factors and the exclusive scan along the
+row in registers; each 32-row block's column sums come back through shared memory one column per lane."""
 
 from __future__ import annotations
 
@@ -105,8 +105,8 @@ def _step_factors(
     )  # fmt: skip
     in_quarter = (member_rows // GROUP) // BLOCKS == quarter
     within = gl.load(
-        within_ptr + sequence * GROUP + member_rows[:, None] * GROUP + factor_members[None, :], mask=in_quarter[:, None],
-        other=0.0,
+        within_ptr + sequence * GROUP + member_rows[:, None] * GROUP + factor_members[None, :],
+        mask=in_quarter[:, None], other=0.0,
     )  # fmt: skip
     return into, out_of, dt, between, within
 
@@ -163,6 +163,12 @@ def _dcb_kernel(
     # The same one-row-per-thread placement as a blocked layout, which the scan along the row takes.
     layout: gl.constexpr = gl.BlockedLayout([1, QUARTER], [32, 1], [num_warps, 1], [1, 0])
     factor_layout: gl.constexpr = gl.BlockedLayout([1, BLOCKS, GROUP], [32, 1, 1], [num_warps, 1, 1], [2, 1, 0])
+    # The masked prefix sums go through shared memory to come back one column per lane, a warp's 32 rows in each
+    # thread, so its column sums take no shuffle; the swizzle keeps both the row stores and the column loads free of
+    # bank conflicts.
+    gl.static_assert(QUARTER == 32, "one column per lane")
+    transposed = gl.allocate_shared_memory(gl.float32, [CHUNK, QUARTER], gl.SwizzledSharedLayout(1, 1, 32, [1, 0]))
+    column_layout: gl.constexpr = gl.BlockedLayout([CHUNK // num_warps, 1], [1, 32], [num_warps, 1], [0, 1])
 
     for i in gl.static_range(BUFFERS):
         _issue_step_loads(
@@ -227,9 +233,11 @@ def _dcb_kernel(
         preceding, _ = gl.associative_scan((gl.zeros_like(product), product), 1, _exclusive_sum)
         preceding = carry[:, None] + preceding
         carry = carry + gl.sum(product, 1)
-        causal = gl.where(targets[:, None] >= source[None, :], preceding, 0.0)
-        # Each warp holds one 32-row block: its column sums stay inside the warp, one plane per block.
-        per_block = gl.sum(gl.reshape(causal, [num_warps, CHUNK // num_warps, QUARTER]), 1)
+        transposed.store(gl.where(targets[:, None] >= source[None, :], preceding, 0.0))
+        _cta_barrier()
+        # Each warp's 32-row block is one plane.
+        by_column = transposed.load(column_layout)
+        per_block = gl.sum(gl.reshape(by_column, [num_warps, CHUNK // num_warps, QUARTER]), 1)
         block_layout: gl.constexpr = per_block.type.layout
         block = gl.arange(0, num_warps, gl.SliceLayout(1, block_layout))
         block_column = gl.arange(0, QUARTER, gl.SliceLayout(0, block_layout))

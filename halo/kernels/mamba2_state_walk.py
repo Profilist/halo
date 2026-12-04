@@ -1,7 +1,7 @@
-"""Mamba-2's state recurrence on Blackwell as Gluon walks, one per sequence slice: forward, the state entering each chunk
-(bit-identical to the scan's chunk-state and state-passing kernels); backward, last chunk first, the gradient of the
-state each chunk adds. TMA brings two tiles a few chunks ahead, each chunk's contribution runs as a tcgen05 MMA a chunk
-ahead into tensor memory, and the running state stays in fp32 registers: one serial multiply-add per chunk."""
+"""Mamba-2's state recurrence on Blackwell as Gluon walks, one per sequence slice: forward, the state entering each
+chunk (bit-identical to the scan's chunk-state and state-passing kernels); backward, last chunk first, the gradient of
+the state each chunk adds. TMA brings two tiles a few chunks ahead, each chunk's contribution runs as a tcgen05 MMA a
+chunk ahead into tensor memory, and the running state stays in fp32 registers: one serial multiply-add per chunk."""
 
 from __future__ import annotations
 
@@ -248,7 +248,7 @@ def _gradient_walk_kernel(
             _issue_contribution(
                 i + 1, scale_next, c_bufs, dy_bufs, dys_bufs, ready, mma_bars, acc, dy_layout, BUFFERS
             )  # fmt: skip
-        gl.store(dstates_ptr + state_offset + offsets, running)
+        gl.store(dstates_ptr + state_offset + offsets, running.to(dstates_ptr.dtype.element_ty))
         decay = gl.exp(last)
         # Per state row, so no step waits on a reduction across warps; the caller sums the rows.
         rows_sum = gl.sum(running * entering, 1) * decay
@@ -367,7 +367,8 @@ def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts):
     chunks = triton.cdiv(length, chunk)
     slice_ = head_dim // parts
     fp32 = {"device": dy.device, "dtype": torch.float32}
-    dstates = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+    # Every reader takes the gradient as a bf16 or fp16 dot operand, so it is stored in that dtype.
+    dstates = torch.empty(batch, chunks, heads, head_dim, state, device=dy.device, dtype=dy.dtype)
     dlast = torch.empty(batch, heads, chunks, parts, state, **fp32)
     dinitial = torch.empty(batch, heads, head_dim, state, **fp32) if has_initial else None
     _gradient_walk_kernel[(parts, heads, batch)](
@@ -384,7 +385,7 @@ def _slice_counts(head_dim: int) -> tuple[int, ...]:
 
 
 def _parts(batch: int, heads: int, head_dim: int, device: torch.device) -> int:
-    """Two slices per head where twice the programs still fit the GPU at one per SM, as a walk's chunks run in series."""
+    """Two slices per head where twice the programs still fit the GPU at one per SM: a walk's chunks run in series."""
     sms = _multiprocessors(device.index)
     return max(p for p in _slice_counts(head_dim) if p == 1 or p * batch * heads <= sms)
 
@@ -416,9 +417,9 @@ def walk_state_gradients(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """From ``dy [batch, length, heads, head_dim]``, ``C [batch, length, groups, state]``, the time-step kernel's
     ``cumsum``, the forward's entering states and an optional fp32 gradient of the final state: the gradient of the
-    state each chunk adds ``[batch, chunks, heads, head_dim, state]``, each chunk's ``cs_last`` gradient in parts per
-    slice and state row ``[batch, heads, chunks, parts * state]`` and, where ``has_initial``, the entering state's gradient, all fp32, where
-    :func:`uses_gradient_walk` holds."""
+    state each chunk adds ``[batch, chunks, heads, head_dim, state]`` in dy's dtype, each chunk's ``cs_last`` gradient
+    in parts per slice and state row ``[batch, heads, chunks, parts * state]`` and, where ``has_initial``, the entering
+    state's gradient, both fp32, where :func:`uses_gradient_walk` holds."""
     batch, _, heads, head_dim = dy.shape
     parts = _parts(batch, heads, head_dim, dy.device)
     return _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts)
