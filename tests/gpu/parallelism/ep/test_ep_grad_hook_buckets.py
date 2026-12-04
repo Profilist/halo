@@ -2,7 +2,8 @@
 """The EP router and shared-expert gradient hooks packed into flat buckets (``HALO_GRAD_HOOK_BUCKETS``): under a
 reentrant checkpoint, whose nested backwards each fire one layer's hooks, every gradient and the loss match one reduce
 per gradient bit for bit, with one all-reduce per layer, and inside ``deferred_grad_reductions`` (the trainer's step)
-with one per bucket across the layers, finished as the context exits.
+with one per bucket across the layers, finished as the context exits. With the shared expert on its side stream, whose
+hooks then fire there, and buckets small enough to start and finish inside the backward, they still match.
 
 The negative control never adds a bucket's average back, which the gradient check must catch.
 """
@@ -15,6 +16,7 @@ import torch
 from transformers.trainer_utils import enable_full_determinism
 
 from halo.distributed import grad_reduce
+from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -28,9 +30,12 @@ SEED = 42
 BATCH, SEQ = 2, 128
 
 
-def _step(ctx, family: str, *, buckets: bool, deferred: bool, control: bool = False):
+def _step(
+    ctx, family: str, *, buckets: bool, deferred: bool, side_stream: bool = False, cap_bytes=None, control=False
+):
     """The loss, every gradient, and the sizes of the all-reduces the backward's hooks ran, on the second of two steps
-    (the first warms the kernels)."""
+    (the first warms the kernels). ``side_stream`` forces the shared expert onto its stream; ``cap_bytes`` sizes the
+    buckets."""
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES[family]).to(ctx.device, torch.bfloat16)
     apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
@@ -52,6 +57,10 @@ def _step(ctx, family: str, *, buckets: bool, deferred: bool, control: bool = Fa
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_BUCKETS", buckets))
+        stack.enter_context(mock.patch.object(ep_layer, "_SHARED_OVERLAP", True if side_stream else None))
+        if cap_bytes is not None:
+            stack.enter_context(mock.patch.object(grad_reduce, "BUCKET_MAX_BYTES", cap_bytes))
+            stack.enter_context(mock.patch.object(grad_reduce, "_last_window_numel", {}))
         if control:
             stack.enter_context(mock.patch.object(grad_reduce._HookBucket, "finish", lambda self: self.work.wait()))
         for _ in range(2):
@@ -100,6 +109,16 @@ def run(ctx):
     metrics["per_gradient_all_reduces"] = len(per_gradient)
     checks["per_layer_one_all_reduce_per_layer"] = metrics["per_layer_all_reduces"] == layers
     checks["deferred_one_all_reduce_per_bucket"] = metrics["deferred_all_reduces"] < layers
+    # The shared expert's hooks on its side stream fill the buckets the router's fill on the main one, and buckets of
+    # a quarter of the hooked bytes start, and finish, inside the backward.
+    side_loss, side_grads, _, _ = _step(ctx, ARGS.family, buckets=False, deferred=False, side_stream=True)
+    cap = sum(per_gradient)  # every hooked gradient's elements: a quarter of their fp32 bytes
+    loss, grads, reduces, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, side_stream=True, cap_bytes=cap)
+    differing = _differing(grads, side_grads)
+    log(f"{ARGS.family} side stream, small buckets: {len(reduces)} all-reduces, {len(differing)} gradients differ")
+    checks["side_stream_small_buckets_start_inside_the_backward"] = len(reduces) > 2
+    checks["side_stream_small_buckets_loss_matches_bitwise"] = torch.equal(loss, side_loss)
+    checks["side_stream_small_buckets_grads_match_bitwise"] = not differing
     _, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, control=True)
     differing = _differing(grads, ref_grads)
     log(f"{ARGS.family} control: {len(differing)} gradients differ")
