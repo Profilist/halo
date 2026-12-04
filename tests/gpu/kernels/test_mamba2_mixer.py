@@ -16,7 +16,7 @@ from causal_conv1d import causal_conv1d_fn
 from torch.utils.checkpoint import checkpoint
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
-from halo.kernels import mamba2_scan
+from halo.kernels import mamba2_scan, mamba2_state_walk
 from halo.kernels.gated_rms_norm import gated_rms_norm
 from halo.kernels.mamba2_mixer import Mamba2Geometry, mamba2_conv_scan
 from halo.kernels.mamba2_scan import mamba2_chunk_scan
@@ -240,11 +240,11 @@ def test_the_state_walk_keeps_the_mixer_bits(device) -> None:
         for walk in ("1", "0"):
             walks.clear()
             with (
-                patch.dict(os.environ, {"HALO_MAMBA2_STATE_WALK": walk}),
+                patch.object(mamba2_state_walk, "_ENABLED", walk == "1"),
                 patch.object(mamba2_scan, "walk_chunk_states", spy),
             ):
                 runs[walk] = (_run(_fused, inputs, weights, geometry), _mixer_step(mixer, hidden, replayed))
-            assert bool(walks) == (walk == "1" and blackwell), f"HALO_MAMBA2_STATE_WALK={walk}: walks {len(walks)}"
+            assert bool(walks) == (walk == "1" and blackwell), f"walk on={walk == '1'}: walks {len(walks)}"
         for (output, grads), (base_output, base_grads) in zip(runs["1"], runs["0"], strict=True):
             assert torch.equal(output, base_output), f"{batch}x{length}: the walk moved the output"
             for name, grad in grads.items():
