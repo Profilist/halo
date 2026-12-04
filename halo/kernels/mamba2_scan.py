@@ -14,6 +14,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
+from halo.kernels.mamba2_group_backward import group_dcb, uses_group_backward
 from halo.kernels.mamba2_state_walk import (
     uses_gradient_walk,
     uses_state_walk,
@@ -1234,15 +1235,18 @@ def chunk_scan_backward(
         BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=tiles.dx_warps, num_stages=1,
     )  # fmt: skip
 
-    dcb = torch.empty_like(scan.cb)
-    dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
-    for band in _dcb_bands(chunk, dcb_rows, groups, batch * chunks):
-        _dcb_bwd_kernel[(groups, chunks * band.blocks, batch)](
-            x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1), x.stride(2),
-            HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p, ROWS=dcb_rows,
-            FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width, GROUP=_DECAY_GROUP,
-            num_warps=tiles.dcb_warps, num_stages=1,
-        )  # fmt: skip
+    if uses_group_backward(x, chunk):
+        dcb, dintra = group_dcb(x, dy, scan.cb, scan.dt, *decays, groups)
+    else:
+        dcb = torch.empty_like(scan.cb)
+        dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
+        for band in _dcb_bands(chunk, dcb_rows, groups, batch * chunks):
+            _dcb_bwd_kernel[(groups, chunks * band.blocks, batch)](
+                x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1),
+                x.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p,
+                ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
+                GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
+            )  # fmt: skip
     dout_cumsum = torch.empty_like(ddt_x)
     _dc_bwd_kernel[(groups, chunks * row_tiles, batch)](
         C, B, dy, dcb, scan.states, scan.cumsum, dC, dout_cumsum, length, chunks, heads, groups, C.stride(1),
@@ -1263,7 +1267,7 @@ def chunk_scan_backward(
         dt_raw, dt_bias, A, scan.dt, ddt_x, dstate_cumsum, dout_cumsum, dintra, dlast.sum(-1), ddt_raw, da, dbias,
         length, chunks, heads, dt_raw.stride(1), ddt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]),
         HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, LOG_A=log_a, CHUNK=chunk, BLOCK_H=block_h,
-        ROW_TILES=dcb_tiles, TILE_ROWS=dcb_rows, num_warps=4,
+        ROW_TILES=dintra.shape[0], TILE_ROWS=chunk // dintra.shape[0], num_warps=4,
     )  # fmt: skip
     dD = None if D is None else dd.sum((0, 1, 2)).to(D.dtype)
     ddt_bias = None if dt_bias is None else dbias.sum((0, 1)).to(dt_bias.dtype)

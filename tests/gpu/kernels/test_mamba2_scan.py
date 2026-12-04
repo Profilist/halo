@@ -15,7 +15,7 @@ import torch
 import triton
 from torch.utils.checkpoint import checkpoint
 
-from halo.kernels import mamba2_scan, mamba2_state_walk
+from halo.kernels import mamba2_group_backward, mamba2_scan, mamba2_state_walk
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -235,6 +235,41 @@ def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk
             assert torch.equal(grad, base_grads[name]), f"the gradient walk moved d{name}"
 
 
+def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, initial: bool) -> None:
+    """On SM100/SM103 the backward takes the Gluon dCB kernel; x's, D's and the entering state's gradients, which dCB
+    does not reach, are bit-identical to the Triton dCB kernel's; B's, C's and the time step's, through dCB's MMA and
+    its rectangle sums in another order, within 1e-4, and A's and dt_bias's within 1e-5."""
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    stock = mamba2_scan.group_dcb
+    runs = {}
+    for enabled in (True, False):
+        calls = []
+
+        def spy(*arguments):
+            calls.append(True)
+            return stock(*arguments)
+
+        with (
+            patch.object(mamba2_group_backward, "_ENABLED", enabled),
+            patch.object(mamba2_scan, "group_dcb", spy),
+        ):
+            runs[enabled] = _run(_kernel, inputs, weights, final_weights, 128)
+        assert bool(calls) == (enabled and blackwell), f"group backward on={enabled}: taken {bool(calls)}"
+    (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
+    assert torch.equal(output, base_output) and torch.equal(final, base_final)
+    bounds = {"B": 1e-4, "C": 1e-4, "dt": 1e-4, "A": 1e-5, "dt_bias": 1e-5}
+    for name, grad in grads.items():
+        if name in bounds:
+            error = fro_rel_err(grad, base_grads[name])
+            log(f"  d{name} vs the Triton dCB kernel: {error:.2e}")
+            assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
+        else:
+            assert torch.equal(grad, base_grads[name]), f"the group backward moved d{name}"
+
+
 def test_the_state_walk_reads_any_layout(device) -> None:
     """x with a gap between heads and B on an unaligned base, which TMA cannot read as they are, still take the walk
     (on copies), to the Triton kernels' bits."""
@@ -381,6 +416,17 @@ def run(ctx):
             checks,
             f"the_gradient_walk_keeps_its_bits[{name}-{batch}x{length}-chunk{chunk}-initial={initial}]",
             functools.partial(test_the_gradient_walk_keeps_its_bits, device, geometry, batch, length, chunk, initial),
+        )
+    for name, geometry, batch, length, initial in (
+        ("lightning", _LIGHTNING, 1, 1000, False),
+        ("lightning", _LIGHTNING, 3, 517, True),
+        ("super_vl", _SUPER_VL, 2, 700, False),
+        ("head_dim32", _HEAD_DIM_32, 2, 517, True),
+    ):
+        record_check(
+            checks,
+            f"the_group_backward_keeps_its_bits[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(test_the_group_backward_keeps_its_bits, device, geometry, batch, length, initial),
         )
     record_check(
         checks,
