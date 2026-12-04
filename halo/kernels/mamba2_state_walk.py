@@ -1,7 +1,8 @@
-"""Mamba-2's state recurrence on Blackwell as Gluon walks, one per sequence slice: forward, the state entering each
-chunk (the scan's chunk-state and state-passing kernels' bits, stored in fp32 or the inputs' dtype); backward, last
-chunk first, the gradient of the state each chunk adds. TMA brings two tiles a few chunks ahead, each chunk's
-contribution runs as a tcgen05 MMA a chunk ahead into tensor memory, and the running state stays in fp32 registers."""
+"""Mamba-2's state recurrence on Blackwell as warp-specialized Gluon walks, one per sequence slice: forward, the state
+entering each chunk (the scan's chunk-state and state-passing kernels' bits, stored in fp32 or the inputs' dtype);
+backward, last chunk first, the gradient of the state each chunk adds. A TMA warp, a scale warpgroup and an MMA warp
+run each chunk's contribution a few chunks ahead into tensor memory; the state warpgroup keeps the running state in
+fp32 registers, its one multiply-add per chunk the only serial step."""
 
 from __future__ import annotations
 
@@ -17,7 +18,6 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     fence_async_shared,
     get_tmem_reg_layout,
     mbarrier,
-    tcgen05_commit,
     tcgen05_mma,
     tma,
 )
@@ -40,247 +40,294 @@ _WARPS = 4
 _BUFFERS = {16: 4, 32: 4, 64: 3}
 # The gradient walk also holds the next chunk's entering state: eight warps keep a 64-row slice in registers.
 _GRADIENT_WARPS = {16: 4, 32: 4, 64: 8}
+# Scaled operands and tensor-memory accumulators in flight per slice width: the MMAs run that many chunks ahead of the
+# running state, which waits only on its own multiply-add.
+_SCALES = 2
+_ACCUMULATORS = {16: 4, 32: 4, 64: 3}
+# Registers per thread of the scale warpgroup; the state warpgroup takes the rest.
+_SCALE_REGS = 128
 # TMA's alignment of a tensor's base and of its strides, in bytes.
 _TMA_ALIGN = 16
 
 
 @gluon.jit
-def _issue_contribution(
-    c, scale, b_bufs, x_bufs, xs_bufs, ready, mma_bars, acc, x_layout: gl.constexpr, BUFFERS: gl.constexpr
-):
-    """Step ``c``'s ``Bᵀ·(x∘scale)`` into ``acc[c % 2]``, asynchronously; ``mma_bars[c % 2]`` signals it. The forward
-    walk passes B, x and the decay to the chunk's end times the time step; the backward walk C, dy and the decay from
-    the chunk's start."""
-    slot = c % BUFFERS
-    mbarrier.wait(ready.index(slot), (c // BUFFERS) & 1)
-    xs = xs_bufs.index(c % 2)
-    x = x_bufs.index(slot).reshape([xs.shape[0], xs.shape[1]]).load(x_layout)
-    xs.store((x.to(gl.float32) * scale[:, None]).to(x.dtype))
-    fence_async_shared()
-    _cta_barrier()
-    b = b_bufs.index(slot)
-    tcgen05_mma(b.reshape([b.shape[1], b.shape[2]]).permute((1, 0)), xs, acc.index(c % 2), use_acc=False)
-    tcgen05_commit(mma_bars.index(c % 2))
-
-
-@gluon.jit(do_not_specialize=["length", "chunks"])
-def _state_walk_kernel(
-    b_desc,
-    x_desc,
-    state_scale_ptr,
-    cumsum_ptr,
-    initial_ptr,
-    states_ptr,
-    final_ptr,
-    length,
-    chunks,
-    heads,
-    HEADS_PER_GROUP: gl.constexpr,
-    CHUNK: gl.constexpr,
-    HEAD_DIM: gl.constexpr,
-    STATE: gl.constexpr,
-    SLICE: gl.constexpr,
-    BUFFERS: gl.constexpr,
-    HAS_INITIAL: gl.constexpr,
-    XS_LAYOUT: gl.constexpr,
-    num_warps: gl.constexpr,
-):
-    part = gl.program_id(0)
-    head = gl.program_id(1)
-    row = gl.program_id(2)
-    batch = row.to(gl.int64)
-    b_column = (head // HEADS_PER_GROUP) * STATE
-    x_column = head * HEAD_DIM + part * SLICE
-
-    b_bufs = gl.allocate_shared_memory(b_desc.dtype, [BUFFERS, 1, CHUNK, STATE], b_desc.layout)
-    x_bufs = gl.allocate_shared_memory(x_desc.dtype, [BUFFERS, 1, CHUNK, SLICE], x_desc.layout)
-    xs_bufs = gl.allocate_shared_memory(x_desc.dtype, [2, CHUNK, SLICE], XS_LAYOUT)
-    ready = gl.allocate_shared_memory(gl.int64, [BUFFERS, 1], mbarrier.MBarrierLayout())
-    for i in gl.static_range(BUFFERS):
-        mbarrier.init(ready.index(i), count=1)
-    mma_bars = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
-    for i in gl.static_range(2):
-        mbarrier.init(mma_bars.index(i), count=1)
-    tmem_layout: gl.constexpr = TensorMemoryLayout([STATE, SLICE], col_stride=1)
-    acc = allocate_tensor_memory(gl.float32, [2, STATE, SLICE], tmem_layout)
-    state_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (STATE, SLICE), tmem_layout, num_warps)
-
-    # Each batch row is its own bound of the [batch, length, columns] descriptors: rows past it come in as zeros.
+def _walk_load_partition(
+    b_desc, x_desc, b_bufs, x_bufs, ready, slot_free, row, b_column, x_column, chunks,
+    CHUNK: gl.constexpr, BUFFERS: gl.constexpr, REVERSE: gl.constexpr,
+):  # fmt: skip
+    """B (or C) and x (or dy) of each step's chunk into the ring, ``BUFFERS`` steps ahead of the MMA."""
     nbytes: gl.constexpr = b_desc.block_type.nbytes + x_desc.block_type.nbytes
-    for i in gl.static_range(BUFFERS):
-        go = i < chunks
-        mbarrier.expect(ready.index(i), nbytes, pred=go)
-        tma.async_copy_global_to_shared(b_desc, [row, i * CHUNK, b_column], ready.index(i), b_bufs.index(i), pred=go)
-        tma.async_copy_global_to_shared(x_desc, [row, i * CHUNK, x_column], ready.index(i), x_bufs.index(i), pred=go)
+    for step in range(chunks):
+        slot = step % BUFFERS
+        if step >= BUFFERS:
+            mbarrier.wait(slot_free.index(slot), ((step // BUFFERS) - 1) & 1)
+        start = (chunks - 1 - step) * CHUNK if REVERSE else step * CHUNK
+        mbarrier.expect(ready.index(slot), nbytes)
+        tma.async_copy_global_to_shared(b_desc, [row, start, b_column], ready.index(slot), b_bufs.index(slot))
+        tma.async_copy_global_to_shared(x_desc, [row, start, x_column], ready.index(slot), x_bufs.index(slot))
 
-    x_layout: gl.constexpr = gl.BlockedLayout([1, SLICE // 4], [8, 4], [num_warps, 1], [1, 0])
+
+@gluon.jit
+def _walk_scale_partition(
+    x_bufs, xs_bufs, ready, xs_ready, xs_free, scale_ptr, sequence, chunks,
+    CHUNK: gl.constexpr, BUFFERS: gl.constexpr, SCALES: gl.constexpr, REVERSE: gl.constexpr,
+):  # fmt: skip
+    """Each step's x rows times their scale into a bf16 operand: the forward's decay to the chunk's end times the time
+    step (``state_scale``), the backward's exp of the sum from the chunk's start (``cumsum``)."""
+    slice_: gl.constexpr = xs_bufs.shape[2]
+    x_layout: gl.constexpr = gl.BlockedLayout([1, slice_ // 4], [8, 4], [gl.num_warps(), 1], [1, 0])
     local = gl.arange(0, CHUNK, gl.SliceLayout(1, x_layout))
+    rows = scale_ptr + sequence * (chunks * CHUNK) + local
+    first = chunks - 1 if REVERSE else 0
+    scale_next = gl.load(rows + first * CHUNK)
+    for step in range(chunks):
+        slot = step % BUFFERS
+        xslot = step % SCALES
+        scale = gl.exp(scale_next) if REVERSE else scale_next
+        ahead = gl.minimum(step + 1, chunks - 1)
+        scale_next = gl.load(rows + ((chunks - 1 - ahead) if REVERSE else ahead) * CHUNK)
+        mbarrier.wait(ready.index(slot), (step // BUFFERS) & 1)
+        if step >= SCALES:
+            mbarrier.wait(xs_free.index(xslot), ((step // SCALES) - 1) & 1)
+        xs = xs_bufs.index(xslot)
+        x = x_bufs.index(slot).reshape([CHUNK, slice_]).load(x_layout)
+        xs.store((x.to(gl.float32) * scale[:, None]).to(x.dtype))
+        fence_async_shared()
+        _cta_barrier()
+        mbarrier.arrive(xs_ready.index(xslot))
+
+
+@gluon.jit
+def _walk_mma_partition(
+    b_bufs, xs_bufs, acc, xs_ready, xs_free, acc_ready, acc_free, slot_free, chunks,
+    BUFFERS: gl.constexpr, SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr,
+):  # fmt: skip
+    """Each step's ``Bᵀ·(x∘scale)`` into a ring of tensor-memory accumulators, as far ahead as the ring allows: the
+    contributions do not depend on the running state."""
+    for step in range(chunks):
+        slot = step % BUFFERS
+        xslot = step % SCALES
+        a = step % ACCUMULATORS
+        mbarrier.wait(xs_ready.index(xslot), (step // SCALES) & 1)
+        if step >= ACCUMULATORS:
+            mbarrier.wait(acc_free.index(a), ((step // ACCUMULATORS) - 1) & 1)
+        b = b_bufs.index(slot)
+        tcgen05_mma(
+            b.reshape([b.shape[1], b.shape[2]]).permute((1, 0)), xs_bufs.index(xslot), acc.index(a), use_acc=False,
+            mbarriers=[acc_ready.index(a), xs_free.index(xslot), slot_free.index(slot)],
+        )  # fmt: skip
+
+
+@gluon.jit
+def _state_partition(
+    acc, acc_ready, acc_free, cumsum_ptr, initial_ptr, states_ptr, final_ptr, batch, head, part, chunks, heads,
+    CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr, SLICE: gl.constexpr,
+    ACCUMULATORS: gl.constexpr, HAS_INITIAL: gl.constexpr,
+):  # fmt: skip
+    """The running state in fp32 registers: store the state entering each chunk, then H = exp(cs_last)·H + the chunk's
+    contribution, the only serial step per chunk."""
+    tmem_layout: gl.constexpr = TensorMemoryLayout([STATE, SLICE], col_stride=1)
+    state_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (STATE, SLICE), tmem_layout, gl.num_warps())
     state = gl.arange(0, STATE, gl.SliceLayout(1, state_layout))
     dim = part * SLICE + gl.arange(0, SLICE, gl.SliceLayout(0, state_layout))
     # The state transposed, [state, dims], into the backward's [head_dim, state] layout.
     offsets = dim[None, :] * STATE + state[:, None]
     sequence = batch * heads + head
-    padded = chunks * CHUNK
     if HAS_INITIAL:
         running = gl.load(initial_ptr + sequence * HEAD_DIM * STATE + offsets).to(gl.float32)
     else:
         running = gl.zeros([STATE, SLICE], gl.float32, state_layout)
-    scales = state_scale_ptr + sequence * padded + local
-    lasts = cumsum_ptr + sequence * padded + CHUNK - 1
-    _issue_contribution(0, gl.load(scales), b_bufs, x_bufs, xs_bufs, ready, mma_bars, acc, x_layout, BUFFERS)
-    # The next chunk's scale and this chunk's decay load a chunk ahead, off the per-chunk chain.
-    scale_next = gl.load(scales + gl.minimum(1, chunks - 1) * CHUNK)
+    lasts = cumsum_ptr + sequence * (chunks * CHUNK) + CHUNK - 1
     last = gl.load(lasts)
     for c in range(chunks):
-        scale_after = gl.load(scales + gl.minimum(c + 2, chunks - 1) * CHUNK)
+        a = c % ACCUMULATORS
         last_next = gl.load(lasts + gl.minimum(c + 1, chunks - 1) * CHUNK)
-        if c + 1 < chunks:
-            _issue_contribution(c + 1, scale_next, b_bufs, x_bufs, xs_bufs, ready, mma_bars, acc, x_layout, BUFFERS)
         gl.store(
             states_ptr + ((batch * chunks + c) * heads + head) * HEAD_DIM * STATE + offsets,
             running.to(states_ptr.dtype.element_ty),
         )
-        mbarrier.wait(mma_bars.index(c % 2), (c // 2) & 1)
-        running = running * gl.exp(last) + acc.index(c % 2).load(state_layout)
-        scale_next, last = scale_after, last_next
-        # Chunk c's MMA is done with its buffers: they take chunk c + BUFFERS.
-        slot = c % BUFFERS
-        ahead = c + BUFFERS
-        go = ahead < chunks
-        mbarrier.expect(ready.index(slot), nbytes, pred=go)
-        tma.async_copy_global_to_shared(
-            b_desc, [row, ahead * CHUNK, b_column], ready.index(slot), b_bufs.index(slot), pred=go
-        )
-        tma.async_copy_global_to_shared(
-            x_desc, [row, ahead * CHUNK, x_column], ready.index(slot), x_bufs.index(slot), pred=go
-        )
+        mbarrier.wait(acc_ready.index(a), (c // ACCUMULATORS) & 1)
+        running = running * gl.exp(last) + acc.index(a).load(state_layout)
+        _cta_barrier()
+        mbarrier.arrive(acc_free.index(a))
+        last = last_next
     gl.store(final_ptr + sequence * HEAD_DIM * STATE + offsets, running)
+
+
+@gluon.jit
+def _walk_barriers(BUFFERS: gl.constexpr, SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr):
+    """ready and slot_free per ring slot, xs_ready and xs_free per scaled operand, acc_ready and acc_free per
+    accumulator, each initialized for one arrival."""
+    layout: gl.constexpr = mbarrier.MBarrierLayout()
+    ready = gl.allocate_shared_memory(gl.int64, [BUFFERS, 1], layout)
+    slot_free = gl.allocate_shared_memory(gl.int64, [BUFFERS, 1], layout)
+    xs_ready = gl.allocate_shared_memory(gl.int64, [SCALES, 1], layout)
+    xs_free = gl.allocate_shared_memory(gl.int64, [SCALES, 1], layout)
+    acc_ready = gl.allocate_shared_memory(gl.int64, [ACCUMULATORS, 1], layout)
+    acc_free = gl.allocate_shared_memory(gl.int64, [ACCUMULATORS, 1], layout)
+    for i in gl.static_range(BUFFERS):
+        mbarrier.init(ready.index(i), count=1)
+        mbarrier.init(slot_free.index(i), count=1)
+    for i in gl.static_range(SCALES):
+        mbarrier.init(xs_ready.index(i), count=1)
+        mbarrier.init(xs_free.index(i), count=1)
+    for i in gl.static_range(ACCUMULATORS):
+        mbarrier.init(acc_ready.index(i), count=1)
+        mbarrier.init(acc_free.index(i), count=1)
+    return ready, slot_free, xs_ready, xs_free, acc_ready, acc_free
+
+
+@gluon.jit
+def _invalidate_walk_barriers(
+    ready, slot_free, xs_ready, xs_free, acc_ready, acc_free,
+    BUFFERS: gl.constexpr, SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr,
+):  # fmt: skip
     # No warp invalidates a barrier another may still be waiting on.
     _cta_barrier()
     for i in gl.static_range(BUFFERS):
         mbarrier.invalidate(ready.index(i))
-    for i in gl.static_range(2):
-        mbarrier.invalidate(mma_bars.index(i))
+        mbarrier.invalidate(slot_free.index(i))
+    for i in gl.static_range(SCALES):
+        mbarrier.invalidate(xs_ready.index(i))
+        mbarrier.invalidate(xs_free.index(i))
+    for i in gl.static_range(ACCUMULATORS):
+        mbarrier.invalidate(acc_ready.index(i))
+        mbarrier.invalidate(acc_free.index(i))
 
 
 @gluon.jit(do_not_specialize=["length", "chunks"])
-def _gradient_walk_kernel(
-    c_desc,
-    dy_desc,
-    cumsum_ptr,
-    states_ptr,
-    dfinal_ptr,
-    dstates_ptr,
-    dlast_ptr,
-    dinitial_ptr,
-    length,
-    chunks,
-    heads,
-    HEADS_PER_GROUP: gl.constexpr,
-    CHUNK: gl.constexpr,
-    HEAD_DIM: gl.constexpr,
-    STATE: gl.constexpr,
-    SLICE: gl.constexpr,
-    BUFFERS: gl.constexpr,
-    HAS_DFINAL: gl.constexpr,
-    HAS_DINITIAL: gl.constexpr,
-    XS_LAYOUT: gl.constexpr,
-    num_warps: gl.constexpr,
-):
-    """Last chunk first: the gradient of the state each chunk adds (the next chunk's entering state), then that of the
-    state entering it, ``G_c = Cᵀ·(dy∘exp(cs)) + exp(cs_last)·G_{c+1}``, and per state row of this slice its share of
-    ``cs_last``'s gradient ``exp(cs_last)·Σ G_{c+1}∘H_c``."""
+def _state_walk_kernel(
+    b_desc, x_desc, state_scale_ptr, cumsum_ptr, initial_ptr, states_ptr, final_ptr, length, chunks, heads,
+    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
+    SLICE: gl.constexpr, BUFFERS: gl.constexpr, HAS_INITIAL: gl.constexpr, XS_LAYOUT: gl.constexpr,
+    SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr, SCALE_REGS: gl.constexpr, num_warps: gl.constexpr,
+):  # fmt: skip
+    """Warp roles: the state group (default), the scale group, the MMA warp and the TMA warp."""
     part = gl.program_id(0)
     head = gl.program_id(1)
     row = gl.program_id(2)
     batch = row.to(gl.int64)
-    c_column = (head // HEADS_PER_GROUP) * STATE
-    dy_column = head * HEAD_DIM + part * SLICE
-    parts = gl.num_programs(0)
+    b_bufs = gl.allocate_shared_memory(b_desc.dtype, [BUFFERS, 1, CHUNK, STATE], b_desc.layout)
+    x_bufs = gl.allocate_shared_memory(x_desc.dtype, [BUFFERS, 1, CHUNK, SLICE], x_desc.layout)
+    xs_bufs = gl.allocate_shared_memory(x_desc.dtype, [SCALES, CHUNK, SLICE], XS_LAYOUT)
+    ready, slot_free, xs_ready, xs_free, acc_ready, acc_free = _walk_barriers(BUFFERS, SCALES, ACCUMULATORS)
+    acc = allocate_tensor_memory(gl.float32, [ACCUMULATORS, STATE, SLICE], TensorMemoryLayout([STATE, SLICE], 1))
+    gl.warp_specialize(
+        [
+            (_state_partition, (
+                acc, acc_ready, acc_free, cumsum_ptr, initial_ptr, states_ptr, final_ptr, batch, head, part, chunks,
+                heads, CHUNK, HEAD_DIM, STATE, SLICE, ACCUMULATORS, HAS_INITIAL,
+            )),
+            (_walk_scale_partition, (
+                x_bufs, xs_bufs, ready, xs_ready, xs_free, state_scale_ptr, batch * heads + head, chunks, CHUNK,
+                BUFFERS, SCALES, False,
+            )),
+            (_walk_mma_partition, (
+                b_bufs, xs_bufs, acc, xs_ready, xs_free, acc_ready, acc_free, slot_free, chunks, BUFFERS, SCALES,
+                ACCUMULATORS,
+            )),
+            (_walk_load_partition, (
+                b_desc, x_desc, b_bufs, x_bufs, ready, slot_free, row, (head // HEADS_PER_GROUP) * STATE,
+                head * HEAD_DIM + part * SLICE, chunks, CHUNK, BUFFERS, False,
+            )),
+        ],
+        [4, 1, 1],
+        [SCALE_REGS, 32, 32],
+    )  # fmt: skip
+    _invalidate_walk_barriers(ready, slot_free, xs_ready, xs_free, acc_ready, acc_free, BUFFERS, SCALES, ACCUMULATORS)
 
-    c_bufs = gl.allocate_shared_memory(c_desc.dtype, [BUFFERS, 1, CHUNK, STATE], c_desc.layout)
-    dy_bufs = gl.allocate_shared_memory(dy_desc.dtype, [BUFFERS, 1, CHUNK, SLICE], dy_desc.layout)
-    dys_bufs = gl.allocate_shared_memory(dy_desc.dtype, [2, CHUNK, SLICE], XS_LAYOUT)
-    ready = gl.allocate_shared_memory(gl.int64, [BUFFERS, 1], mbarrier.MBarrierLayout())
-    for i in gl.static_range(BUFFERS):
-        mbarrier.init(ready.index(i), count=1)
-    mma_bars = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
-    for i in gl.static_range(2):
-        mbarrier.init(mma_bars.index(i), count=1)
+
+@gluon.jit
+def _gradient_state_partition(
+    acc, acc_ready, acc_free, cumsum_ptr, states_ptr, dfinal_ptr, dstates_ptr, dlast_ptr, dinitial_ptr, batch, head,
+    part, parts, chunks, heads,
+    CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr, SLICE: gl.constexpr,
+    ACCUMULATORS: gl.constexpr, HAS_DFINAL: gl.constexpr, HAS_DINITIAL: gl.constexpr,
+):  # fmt: skip
+    """Last chunk first, the running gradient in fp32 registers: store the gradient of the state the chunk adds, its
+    share of ``cs_last``'s gradient per state row, then G = the chunk's contribution + exp(cs_last)·G."""
     tmem_layout: gl.constexpr = TensorMemoryLayout([STATE, SLICE], col_stride=1)
-    acc = allocate_tensor_memory(gl.float32, [2, STATE, SLICE], tmem_layout)
-    state_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (STATE, SLICE), tmem_layout, num_warps)
-
-    # Step i takes chunk chunks - 1 - i.
-    nbytes: gl.constexpr = c_desc.block_type.nbytes + dy_desc.block_type.nbytes
-    for i in gl.static_range(BUFFERS):
-        go = i < chunks
-        start = (chunks - 1 - i) * CHUNK
-        mbarrier.expect(ready.index(i), nbytes, pred=go)
-        tma.async_copy_global_to_shared(c_desc, [row, start, c_column], ready.index(i), c_bufs.index(i), pred=go)
-        tma.async_copy_global_to_shared(dy_desc, [row, start, dy_column], ready.index(i), dy_bufs.index(i), pred=go)
-
-    dy_layout: gl.constexpr = gl.BlockedLayout([1, SLICE // 4], [8, 4], [num_warps, 1], [1, 0])
-    local = gl.arange(0, CHUNK, gl.SliceLayout(1, dy_layout))
+    state_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (STATE, SLICE), tmem_layout, gl.num_warps())
     state = gl.arange(0, STATE, gl.SliceLayout(1, state_layout))
     dim = part * SLICE + gl.arange(0, SLICE, gl.SliceLayout(0, state_layout))
     offsets = dim[None, :] * STATE + state[:, None]
     sequence = batch * heads + head
-    padded = chunks * CHUNK
     if HAS_DFINAL:
         running = gl.load(dfinal_ptr + sequence * HEAD_DIM * STATE + offsets).to(gl.float32)
     else:
         running = gl.zeros([STATE, SLICE], gl.float32, state_layout)
-    cumsums = cumsum_ptr + sequence * padded + local
-    lasts = cumsum_ptr + sequence * padded + CHUNK - 1
+    lasts = cumsum_ptr + sequence * (chunks * CHUNK) + CHUNK - 1
     last_chunk = chunks - 1
     entering = gl.load(states_ptr + ((batch * chunks + last_chunk) * heads + head) * HEAD_DIM * STATE + offsets).to(
         gl.float32
     )
-    _issue_contribution(
-        0, gl.exp(gl.load(cumsums + last_chunk * CHUNK)), c_bufs, dy_bufs, dys_bufs, ready, mma_bars, acc, dy_layout,
-        BUFFERS,
-    )  # fmt: skip
-    # The next step's scale and this step's decay load a step ahead, off the per-chunk chain.
-    scale_next = gl.exp(gl.load(cumsums + gl.maximum(last_chunk - 1, 0) * CHUNK))
     last = gl.load(lasts + last_chunk * CHUNK)
     for i in range(chunks):
         c = last_chunk - i
-        scale_after = gl.exp(gl.load(cumsums + gl.maximum(c - 2, 0) * CHUNK))
+        a = i % ACCUMULATORS
         last_next = gl.load(lasts + gl.maximum(c - 1, 0) * CHUNK)
         state_offset = ((batch * chunks + c) * heads + head) * HEAD_DIM * STATE
         entering_next = gl.load(states_ptr + state_offset - gl.minimum(c, 1) * heads * HEAD_DIM * STATE + offsets).to(
             gl.float32
         )
-        if i + 1 < chunks:
-            _issue_contribution(
-                i + 1, scale_next, c_bufs, dy_bufs, dys_bufs, ready, mma_bars, acc, dy_layout, BUFFERS
-            )  # fmt: skip
         gl.store(dstates_ptr + state_offset + offsets, running.to(dstates_ptr.dtype.element_ty))
         decay = gl.exp(last)
         # Per state row, so no step waits on a reduction across warps; the caller sums the rows.
         rows_sum = gl.sum(running * entering, 1) * decay
         gl.store(dlast_ptr + ((sequence * chunks + c) * parts + part) * STATE + state, rows_sum)
-        mbarrier.wait(mma_bars.index(i % 2), (i // 2) & 1)
-        running = acc.index(i % 2).load(state_layout) + decay * running
-        scale_next, last, entering = scale_after, last_next, entering_next
-        slot = i % BUFFERS
-        ahead = i + BUFFERS
-        go = ahead < chunks
-        start = (last_chunk - ahead) * CHUNK
-        mbarrier.expect(ready.index(slot), nbytes, pred=go)
-        tma.async_copy_global_to_shared(c_desc, [row, start, c_column], ready.index(slot), c_bufs.index(slot), pred=go)
-        tma.async_copy_global_to_shared(
-            dy_desc, [row, start, dy_column], ready.index(slot), dy_bufs.index(slot), pred=go
-        )
+        mbarrier.wait(acc_ready.index(a), (i // ACCUMULATORS) & 1)
+        running = acc.index(a).load(state_layout) + decay * running
+        _cta_barrier()
+        mbarrier.arrive(acc_free.index(a))
+        last, entering = last_next, entering_next
     if HAS_DINITIAL:
         gl.store(dinitial_ptr + sequence * HEAD_DIM * STATE + offsets, running)
-    # No warp invalidates a barrier another may still be waiting on.
-    _cta_barrier()
-    for i in gl.static_range(BUFFERS):
-        mbarrier.invalidate(ready.index(i))
-    for i in gl.static_range(2):
-        mbarrier.invalidate(mma_bars.index(i))
+
+
+@gluon.jit(do_not_specialize=["length", "chunks"])
+def _gradient_walk_kernel(
+    c_desc, dy_desc, cumsum_ptr, states_ptr, dfinal_ptr, dstates_ptr, dlast_ptr, dinitial_ptr, length, chunks, heads,
+    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
+    SLICE: gl.constexpr, BUFFERS: gl.constexpr, HAS_DFINAL: gl.constexpr, HAS_DINITIAL: gl.constexpr,
+    XS_LAYOUT: gl.constexpr, SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr, SCALE_REGS: gl.constexpr,
+    num_warps: gl.constexpr,
+):  # fmt: skip
+    """Last chunk first: the gradient of the state each chunk adds (the next chunk's entering state), then that of the
+    state entering it, ``G_c = Cᵀ·(dy∘exp(cs)) + exp(cs_last)·G_{c+1}``, and per state row of this slice its share of
+    ``cs_last``'s gradient ``exp(cs_last)·Σ G_{c+1}∘H_c``. Warp roles as the forward walk's."""
+    part = gl.program_id(0)
+    head = gl.program_id(1)
+    row = gl.program_id(2)
+    batch = row.to(gl.int64)
+    c_bufs = gl.allocate_shared_memory(c_desc.dtype, [BUFFERS, 1, CHUNK, STATE], c_desc.layout)
+    dy_bufs = gl.allocate_shared_memory(dy_desc.dtype, [BUFFERS, 1, CHUNK, SLICE], dy_desc.layout)
+    dys_bufs = gl.allocate_shared_memory(dy_desc.dtype, [SCALES, CHUNK, SLICE], XS_LAYOUT)
+    ready, slot_free, xs_ready, xs_free, acc_ready, acc_free = _walk_barriers(BUFFERS, SCALES, ACCUMULATORS)
+    acc = allocate_tensor_memory(gl.float32, [ACCUMULATORS, STATE, SLICE], TensorMemoryLayout([STATE, SLICE], 1))
+    gl.warp_specialize(
+        [
+            (_gradient_state_partition, (
+                acc, acc_ready, acc_free, cumsum_ptr, states_ptr, dfinal_ptr, dstates_ptr, dlast_ptr, dinitial_ptr,
+                batch, head, part, gl.num_programs(0), chunks, heads, CHUNK, HEAD_DIM, STATE, SLICE, ACCUMULATORS,
+                HAS_DFINAL, HAS_DINITIAL,
+            )),
+            (_walk_scale_partition, (
+                dy_bufs, dys_bufs, ready, xs_ready, xs_free, cumsum_ptr, batch * heads + head, chunks, CHUNK, BUFFERS,
+                SCALES, True,
+            )),
+            (_walk_mma_partition, (
+                c_bufs, dys_bufs, acc, xs_ready, xs_free, acc_ready, acc_free, slot_free, chunks, BUFFERS, SCALES,
+                ACCUMULATORS,
+            )),
+            (_walk_load_partition, (
+                c_desc, dy_desc, c_bufs, dy_bufs, ready, slot_free, row, (head // HEADS_PER_GROUP) * STATE,
+                head * HEAD_DIM + part * SLICE, chunks, CHUNK, BUFFERS, True,
+            )),
+        ],
+        [4, 1, 1],
+        [SCALE_REGS, 32, 32],
+    )  # fmt: skip
+    _invalidate_walk_barriers(ready, slot_free, xs_ready, xs_free, acc_ready, acc_free, BUFFERS, SCALES, ACCUMULATORS)
 
 
 @functools.cache
@@ -368,7 +415,8 @@ def _launch(x, B, state_scale, cumsum, initial_states, chunk, parts):
         _descriptor(B, chunk, state), _descriptor(x, chunk, slice_), state_scale, cumsum, initial_states, states,
         final, length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
         SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_INITIAL=initial_states is not None,
-        XS_LAYOUT=_shared_layout((chunk, slice_), x.dtype), num_warps=_WARPS,
+        XS_LAYOUT=_shared_layout((chunk, slice_), x.dtype), SCALES=_SCALES, ACCUMULATORS=_ACCUMULATORS[slice_],
+        SCALE_REGS=_SCALE_REGS, num_warps=_WARPS,
     )  # fmt: skip
     return states, final
 
@@ -388,7 +436,8 @@ def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts):
         _descriptor(C, chunk, state), _descriptor(dy, chunk, slice_), cumsum, states, dfinal, dstates, dlast, dinitial,
         length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
         SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_DFINAL=dfinal is not None, HAS_DINITIAL=has_initial,
-        XS_LAYOUT=_shared_layout((chunk, slice_), dy.dtype), num_warps=_GRADIENT_WARPS[slice_],
+        XS_LAYOUT=_shared_layout((chunk, slice_), dy.dtype), SCALES=_SCALES, ACCUMULATORS=_ACCUMULATORS[slice_],
+        SCALE_REGS=_SCALE_REGS, num_warps=_GRADIENT_WARPS[slice_],
     )  # fmt: skip
     return dstates, dlast.view(batch, heads, chunks, parts * state), dinitial
 
