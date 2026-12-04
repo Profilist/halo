@@ -261,7 +261,8 @@ def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk
     """On SM100/SM103 the backward takes the gradient walk; with the separate dx and dCB kernels
     (``HALO_MAMBA2_FUSED_BACKWARD=0``) every gradient the state's gradient reaches unrounded (x, B, C, D, the entering
     state) equals the Triton kernels' bit for bit, and the time step's, A's and dt_bias's, which also take the
-    per-slice sums of ``cs_last``'s gradient in another order, within 1e-5."""
+    per-slice sums of ``cs_last``'s gradient in another order, within 1e-4: the time step's gradient nearly cancels
+    for some output weights, which turns a last-bit difference into up to 5e-5 rel L2."""
     inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
@@ -286,7 +287,7 @@ def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk
     assert torch.equal(output, base_output) and torch.equal(final, base_final)
     for name, grad in grads.items():
         if name in ("dt", "A", "dt_bias"):
-            assert fro_rel_err(grad, base_grads[name]) <= 1e-5, f"d{name}: {fro_rel_err(grad, base_grads[name]):.2e}"
+            assert fro_rel_err(grad, base_grads[name]) <= 1e-4, f"d{name}: {fro_rel_err(grad, base_grads[name]):.2e}"
         else:
             assert torch.equal(grad, base_grads[name]), f"the gradient walk moved d{name}"
 
