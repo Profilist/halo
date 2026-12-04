@@ -1,7 +1,8 @@
 """Triton kernels for a pre-norm block's RMS norm, ``weight * x * rsqrt(mean(x²) + eps)`` in fp32 rounded once, as one
 autograd function that also hands back the block's residual: its backward adds the residual's gradient to the norm's
-input gradient in the same pass, where autograd would accumulate them in a kernel of its own. No atomic, so a run is
-repeatable."""
+input gradient in the same pass, where autograd would accumulate them in a kernel of its own. On SM100/SM103 Gluon
+kernels with the Triton ones' rows, arithmetic and partials stream the rows through cp.async rings. No atomic, so a
+run is repeatable."""
 
 from __future__ import annotations
 
@@ -11,10 +12,21 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language.nvidia.ampere import async_copy
+
+from halo.env import env_flag
 
 # Backward programs per streaming multiprocessor: each walks a strip of rows and keeps one fp32 row of weight-gradient
 # partials, enough strips in flight to hide each row's loads behind the others'.
 _BWD_PROGRAMS_PER_SM = 4
+# The Gluon kernels on the GPUs they were measured on: rows of each input in flight per program (the ring), and the
+# forward's programs per SM, each walking every programs-th row.
+_GLUON = env_flag("HALO_GLUON_BLOCK_NORM", True)
+_GLUON_FWD_RING = 3
+_GLUON_FWD_PROGRAMS_PER_SM = 12
+_GLUON_BWD_RING = 3
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -95,10 +107,116 @@ def _rms_norm_bwd_kernel(
     tl.store(dweight_ptr + program.to(tl.int64) * HIDDEN + col, dweight, mask=in_col)
 
 
-def _rows_of(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
-    """``[rows, hidden]`` with a contiguous last axis, a view where the leading axes merge."""
-    rows = tensor.reshape(-1, hidden)
-    return rows if rows.stride(-1) == 1 else rows.contiguous()
+@gluon.jit
+def _gluon_row_copy(ring, slot, ptr, stride, row, live, col, in_col):
+    async_copy.async_copy_global_to_shared(ring.index(slot), ptr + row * stride + col, mask=in_col & live)
+
+
+@gluon.jit(do_not_specialize=["rows"])
+def _gluon_rms_norm_fwd_kernel(
+    x_ptr, weight_ptr, out_ptr, rstd_ptr, rows, stride_x, eps, HIDDEN: gl.constexpr, BLOCK: gl.constexpr,
+    RING: gl.constexpr, num_warps: gl.constexpr,
+):  # fmt: skip
+    """:func:`_rms_norm_fwd_kernel` on rows ``program, program + programs, ...`` in its layout, the next RING - 1 rows'
+    loads in flight, each thread copying its own columns."""
+    layout: gl.constexpr = gl.BlockedLayout([8], [32], [num_warps], [0])
+    program, programs = gl.program_id(0), gl.num_programs(0)
+    col = gl.arange(0, BLOCK, layout)
+    in_col = col < HIDDEN
+    weight = gl.load(weight_ptr + col, mask=in_col, other=0.0).to(gl.float32)
+    ring = gl.allocate_shared_memory(x_ptr.dtype.element_ty, [RING, BLOCK], gl.SwizzledSharedLayout(1, 1, 1, [0]))
+    items = gl.cdiv(rows - program, programs)
+    for prefetched in gl.static_range(RING - 1):
+        row = (program + prefetched * programs).to(gl.int64)
+        _gluon_row_copy(ring, prefetched, x_ptr, stride_x, row, prefetched < items, col, in_col)
+        async_copy.commit_group()
+    for item in range(items):
+        ahead = item + RING - 1
+        ahead_row = (program + ahead * programs).to(gl.int64)
+        _gluon_row_copy(ring, ahead % RING, x_ptr, stride_x, ahead_row, ahead < items, col, in_col)
+        async_copy.commit_group()
+        async_copy.wait_group(RING - 1)
+        row = (program + item * programs).to(gl.int64)
+        x = ring.index(item % RING).load(layout).to(gl.float32)
+        rstd = gl.rsqrt(gl.sum(x * x, axis=0) / HIDDEN + eps)
+        gl.store(out_ptr + row * HIDDEN + col, (x * rstd * weight).to(out_ptr.dtype.element_ty), mask=in_col)
+        gl.store(rstd_ptr + row, rstd)
+    async_copy.wait_group(0)
+
+
+@gluon.jit(do_not_specialize=["rows", "steps"])
+def _gluon_rms_norm_bwd_kernel(
+    dout_ptr,
+    dresidual_ptr,
+    x_ptr,
+    weight_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dweight_ptr,
+    rows,
+    steps,
+    stride_dout,
+    stride_dresidual,
+    stride_x,
+    HIDDEN: gl.constexpr,
+    BLOCK: gl.constexpr,
+    HAS_DOUT: gl.constexpr,
+    HAS_DRESIDUAL: gl.constexpr,
+    RING: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """:func:`_rms_norm_bwd_kernel` on its strip of ``steps`` rows in its layout, so each row's sum and the strip's
+    partial row of ``dweight`` hold the same bits; the next RING - 1 rows' loads in flight, rstd two rows ahead."""
+    layout: gl.constexpr = gl.BlockedLayout([8], [32], [num_warps], [0])
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    program = gl.program_id(0)
+    col = gl.arange(0, BLOCK, layout)
+    in_col = col < HIDDEN
+    weight = gl.load(weight_ptr + col, mask=in_col, other=0.0).to(gl.float32)
+    dweight = gl.zeros([BLOCK], gl.float32, layout)
+    first = program.to(gl.int64) * steps
+    x_ring = gl.allocate_shared_memory(x_ptr.dtype.element_ty, [RING, BLOCK], shared)
+    dout_ring = gl.allocate_shared_memory(dout_ptr.dtype.element_ty, [RING, BLOCK], shared)
+    dresidual_ring = gl.allocate_shared_memory(dresidual_ptr.dtype.element_ty, [RING, BLOCK], shared)
+    for prefetched in gl.static_range(RING - 1):
+        live = (prefetched < steps) & (first + prefetched < rows)
+        if HAS_DOUT:
+            _gluon_row_copy(x_ring, prefetched, x_ptr, stride_x, first + prefetched, live, col, in_col)
+            _gluon_row_copy(dout_ring, prefetched, dout_ptr, stride_dout, first + prefetched, live, col, in_col)
+        if HAS_DRESIDUAL:
+            _gluon_row_copy(dresidual_ring, prefetched, dresidual_ptr, stride_dresidual, first + prefetched, live, col,
+                            in_col)  # fmt: skip
+        async_copy.commit_group()
+    rstd_next = gl.load(rstd_ptr + first, mask=HAS_DOUT & (first < rows), other=0.0)
+    rstd_after = gl.load(rstd_ptr + first + 1, mask=HAS_DOUT & (steps > 1) & (first + 1 < rows), other=0.0)
+    for step in range(0, steps):
+        row = first + step
+        ahead = step + RING - 1
+        live = (ahead < steps) & (first + ahead < rows)
+        if HAS_DOUT:
+            _gluon_row_copy(x_ring, ahead % RING, x_ptr, stride_x, first + ahead, live, col, in_col)
+            _gluon_row_copy(dout_ring, ahead % RING, dout_ptr, stride_dout, first + ahead, live, col, in_col)
+        if HAS_DRESIDUAL:
+            _gluon_row_copy(dresidual_ring, ahead % RING, dresidual_ptr, stride_dresidual, first + ahead, live, col,
+                            in_col)  # fmt: skip
+        async_copy.commit_group()
+        rstd = rstd_next
+        rstd_next = rstd_after
+        rstd_after = gl.load(rstd_ptr + row + 2, mask=HAS_DOUT & (step + 2 < steps) & (row + 2 < rows), other=0.0)
+        async_copy.wait_group(RING - 1)
+        if HAS_DRESIDUAL:
+            dx = dresidual_ring.index(step % RING).load(layout).to(gl.float32)
+        else:
+            dx = gl.zeros([BLOCK], gl.float32, layout)
+        if HAS_DOUT:
+            normed = x_ring.index(step % RING).load(layout).to(gl.float32) * rstd
+            dout = dout_ring.index(step % RING).load(layout).to(gl.float32)
+            dweight += dout * normed
+            dnormed = dout * weight
+            dx += rstd * (dnormed - normed * (gl.sum(dnormed * normed, axis=0) / HIDDEN))
+        gl.store(dx_ptr + row * HIDDEN + col, dx.to(dx_ptr.dtype.element_ty), mask=in_col & (row < rows))
+    async_copy.wait_group(0)
+    gl.store(dweight_ptr + program.to(gl.int64) * HIDDEN + col, dweight, mask=in_col)
 
 
 def _warps(block: int) -> int:
@@ -110,6 +228,27 @@ def _multiprocessors(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
+def _uses_gluon(*rows: torch.Tensor) -> bool:
+    """SM100/SM103 and 2-byte rows starting on 16 bytes with strides and a width that are multiples of 16, the row's
+    block at least the Triton kernels' tile (8 columns by 32 lanes by their warps), which the Gluon ones then share."""
+    head = rows[0]
+    block = triton.next_power_of_2(head.shape[-1])
+    return (
+        _GLUON
+        and head.is_cuda
+        and head.shape[-1] % 16 == 0
+        and block >= 8 * 32 * _warps(block)
+        and all(t.element_size() == 2 and t.data_ptr() % 16 == 0 and t.stride(0) % 16 == 0 for t in rows)
+        and torch.cuda.get_device_capability(head.device)[0] == 10
+    )
+
+
+def _rows_of(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
+    """``[rows, hidden]`` with a contiguous last axis, a view where the leading axes merge."""
+    rows = tensor.reshape(-1, hidden)
+    return rows if rows.stride(-1) == 1 else rows.contiguous()
+
+
 class _ResidualRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps):
@@ -119,7 +258,13 @@ class _ResidualRMSNorm(torch.autograd.Function):
         out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
         block = triton.next_power_of_2(hidden)
-        if rows:
+        if rows and _uses_gluon(x_rows):
+            programs = min(rows, _GLUON_FWD_PROGRAMS_PER_SM * _multiprocessors(x.device))
+            _gluon_rms_norm_fwd_kernel[(programs,)](
+                x_rows, weight, out, rstd, rows, x_rows.stride(0), eps, HIDDEN=hidden, BLOCK=block,
+                RING=_GLUON_FWD_RING, num_warps=_warps(block),
+            )  # fmt: skip
+        elif rows:
             _rms_norm_fwd_kernel[(rows,)](
                 x_rows, weight, out, rstd, rows, x_rows.stride(0), eps, HIDDEN=hidden, BLOCK=block,
                 num_warps=_warps(block),
@@ -144,11 +289,16 @@ class _ResidualRMSNorm(torch.autograd.Function):
         programs = triton.cdiv(rows, steps)
         partials = torch.empty(programs, hidden, device=x_rows.device, dtype=torch.float32)
         block = triton.next_power_of_2(hidden)
-        _rms_norm_bwd_kernel[(programs,)](
+        present = [t for t in (dout, dresidual, x_rows if dout is not None else None) if t is not None]
+        kernel = _rms_norm_bwd_kernel
+        extra = {}
+        if _uses_gluon(*present):
+            kernel, extra = _gluon_rms_norm_bwd_kernel, {"RING": _GLUON_BWD_RING}
+        kernel[(programs,)](
             x_rows if dout is None else dout, x_rows if dresidual is None else dresidual, x_rows, weight, rstd, dx,
             partials, rows, steps, 0 if dout is None else dout.stride(0),
             0 if dresidual is None else dresidual.stride(0), x_rows.stride(0), HIDDEN=hidden, BLOCK=block,
-            HAS_DOUT=dout is not None, HAS_DRESIDUAL=dresidual is not None, num_warps=_warps(block),
+            HAS_DOUT=dout is not None, HAS_DRESIDUAL=dresidual is not None, num_warps=_warps(block), **extra,
         )  # fmt: skip
         dweight = partials.sum(0).to(weight.dtype) if dout is not None and ctx.needs_input_grad[1] else None
         return dx, dweight, None

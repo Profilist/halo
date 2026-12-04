@@ -104,6 +104,20 @@ def _compiled_kernels() -> int:
     )
 
 
+def test_the_gluon_kernels_match_triton(device, rows, hidden, gradients) -> None:
+    """On SM100/SM103 the Gluon kernels share the Triton ones' rows, layout and partials: the same bits."""
+    generator = torch.Generator(device=device).manual_seed(_SEED + rows)
+    x = torch.randn(rows, hidden, generator=generator, device=device).bfloat16()
+    weight = (1.0 + 0.1 * torch.randn(hidden, generator=generator, device=device)).bfloat16()
+    grads = [torch.randn(rows, hidden, generator=generator, device=device) if wanted else None for wanted in gradients]
+    results = []
+    for gluon in (True, False):
+        with patch.object(residual_norm_module, "_uses_gluon", lambda *rows, gluon=gluon: gluon):
+            results.append(_run(functools.partial(residual_rms_norm, eps=_EPS), x, weight, *grads))
+    for name, ours, theirs in zip(("normed", "dx", "dweight"), *results, strict=True):
+        assert (ours is None and theirs is None) or torch.equal(ours, theirs), name
+
+
 def test_the_warm_up_covers_every_variant(device) -> None:
     """After the warm-up, every pair of incoming gradients at any row count compiles no kernel."""
     warm_residual_rms_norm(device, torch.bfloat16, 2688)
@@ -174,6 +188,13 @@ def run(ctx):
                     f"the_kernel_matches_fp64[{batch}x{length}x{hidden}-{dtype}-{gradients}]",
                     functools.partial(test_the_kernel_matches_fp64, device, batch, length, hidden, dtype, gradients),
                 )
+    for rows, hidden in ((3, 2688), (517, 2688), (49152, 2688), (300, 4096), (130, 1024)):
+        for gradients in ((True, True), (True, False), (False, True)):
+            record_check(
+                checks,
+                f"the_gluon_kernels_match_triton[{rows}x{hidden}-dout{int(gradients[0])}-dres{int(gradients[1])}]",
+                functools.partial(test_the_gluon_kernels_match_triton, device, rows, hidden, gradients),
+            )
     record_check(checks, "repeat_calls_are_identical", lambda: test_repeat_calls_are_identical(device))
     record_check(checks, "an_empty_input_passes_through", lambda: test_an_empty_input_passes_through(device))
     record_check(checks, "the_warm_up_covers_every_variant", lambda: test_the_warm_up_covers_every_variant(device))

@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels import gated_rms_norm as gated_norm_module
 from halo.kernels.gated_rms_norm import gated_rms_norm
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -72,6 +73,22 @@ def test_the_kernel_matches_fp64(device, batch, length, features, group, x_dtype
         )
 
 
+def test_the_gluon_backward_matches_triton(device, batch, length, features, group) -> None:
+    """On SM100/SM103 the Gluon backward shares the Triton one's tiles, blocks and partials: the same bits."""
+    generator = torch.Generator(device=device).manual_seed(_SEED + length + group)
+    x = torch.randn(batch, length, features, generator=generator, device=device).bfloat16()
+    wide = torch.randn(batch, length, features + 64, generator=generator, device=device).bfloat16()
+    weight = (1.0 + 0.1 * torch.randn(features, generator=generator, device=device)).bfloat16()
+    dout = torch.randn(batch, length, features, generator=generator, device=device)
+    results = []
+    for gluon in (True, False):
+        with patch.object(gated_norm_module, "_uses_gluon_backward", lambda *args, gluon=gluon: gluon):
+            norm = functools.partial(gated_rms_norm, eps=_EPS, group_size=group)
+            results.append(_run(norm, x, wide[..., :features], weight, dout))
+    for name, ours, theirs in zip(("out", "dx", "dgate", "dweight"), *results, strict=True):
+        assert torch.equal(ours, theirs), name
+
+
 def test_the_patched_norm_takes_the_kernel(device) -> None:
     apply_nemotron_h_patches()
     norm = nemotron_modeling.NemotronHRMSNormGated(4096, group_size=512, eps=_EPS).to(device).bfloat16()
@@ -106,6 +123,17 @@ def run(ctx):
         "the_kernel_matches_fp64[2x300x4096-group512-bf16-fp32_weight]",
         functools.partial(test_the_kernel_matches_fp64, device, 2, 300, 4096, 512, torch.bfloat16, torch.float32),
     )
+    for batch, length, features, group in (
+        (2, 300, 4096, 512),
+        (1, 8192, 4096, 512),
+        (3, 517, 8192, 1024),
+        (1, 77, 2560, 640),
+    ):
+        record_check(
+            checks,
+            f"the_gluon_backward_matches_triton[{batch}x{length}x{features}-group{group}]",
+            functools.partial(test_the_gluon_backward_matches_triton, device, batch, length, features, group),
+        )
     record_check(checks, "the_patched_norm_takes_the_kernel", lambda: test_the_patched_norm_takes_the_kernel(device))
     return {"checks": checks}
 
