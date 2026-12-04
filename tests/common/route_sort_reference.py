@@ -25,7 +25,7 @@ from halo.kernels.moe_route_sort import (
 from tests.common.kernel_launches import KernelLaunches
 from tests.common.triton_launch_keys import moved_arguments, recorded_launch_keys
 
-OUTPUTS = ("sorted_token_idx", "sorted_weights", "sorted_expert_ids", "offs", "inv_map")
+OUTPUTS = ("sorted_token_idx", "sorted_weights", "sorted_expert_ids", "offs", "inv_map", "slot_positions")
 SORT_KERNELS = (_histogram_kernel, _scan_kernel, _place_kernel)
 
 
@@ -94,7 +94,7 @@ def receive(case: Case, device, seed: int = 0) -> Receive:
 
 
 def sort_with_grad(sort, case: Case, inputs: Receive) -> tuple[list[torch.Tensor], torch.Tensor]:
-    """``sort``'s five outputs on ``inputs`` and the gate-weight gradient ``inputs.upstream`` gives."""
+    """``sort``'s outputs on ``inputs`` and the gate-weight gradient ``inputs.upstream`` gives."""
     leaf = inputs.weights.clone().requires_grad_(True)
     outputs = sort(inputs.experts, leaf, case.local_experts, inputs.counts)
     (grad,) = torch.autograd.grad(outputs[1], leaf, inputs.upstream)
@@ -157,7 +157,7 @@ def device_rows_mismatches(device, padding_rows: int = 37) -> list[str]:
         if case.ep_size == 1:
             continue
         inputs = receive(case, device, seed=index)
-        (want_token, want_weight, want_expert, want_offs, want_inv), want_grad = sort_with_grad(
+        (want_token, want_weight, want_expert, want_offs, want_inv, want_slots), want_grad = sort_with_grad(
             _counting_sort, case, inputs
         )
         rows, top_k = inputs.experts.shape
@@ -170,7 +170,7 @@ def device_rows_mismatches(device, padding_rows: int = 37) -> list[str]:
             [inputs.upstream, torch.rand(outputs[1].numel() - inputs.upstream.numel(), device=device)]
         )
         (grad,) = torch.autograd.grad(outputs[1], leaf, upstream)
-        token, weight, expert, offs, inv = (output.detach() for output in outputs)
+        token, weight, expert, offs, inv, slots = (output.detach() for output in outputs)
         n, sentinel = want_token.numel(), experts.numel()
         checks = {
             "sorted rows": torch.equal(token[:n], want_token) and not token[n:].any(),
@@ -180,6 +180,8 @@ def device_rows_mismatches(device, padding_rows: int = 37) -> list[str]:
             "inverse map": torch.equal(inv[:rows], torch.where(want_inv == n, sentinel, want_inv))
             and bool((inv[rows:] == sentinel).all()),
             "gate-weight gradient": torch.equal(grad[:rows], want_grad) and not grad[rows:].any(),
+            "slot positions": torch.equal(slots[: rows * top_k], torch.where(want_slots == n, sentinel, want_slots))
+            and bool((slots[rows * top_k :] == sentinel).all()),
         }
         findings += [f"{case.name}: {name}" for name, ok in checks.items() if not ok]
     return findings

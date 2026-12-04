@@ -54,7 +54,7 @@ def _eager(x, weights, experts, up_w, down_w):
 
 
 def _kernel(x, weights, experts, up_w, down_w, counts, *, output_unused=False, out_width=None):
-    sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+    sorted_token_idx, sorted_weights, _, offs, inv_map, _ = sort_routing_by_expert(
         experts, weights, up_w.shape[0], counts
     )
     return expert_ffn(

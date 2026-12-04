@@ -1,8 +1,11 @@
 """Expert-sorted routing for the grouped-GEMM MoE compute. On CUDA a counting sort in three Triton launches, sized by
 the dispatch's host-side receive counts, by every slot at ``ep_size`` 1, or by every slot of a receive whose valid row
-count stays on the device; off CUDA the torch construction."""
+count stays on the device; off CUDA the torch construction. A sort of the same ids replays with new weights in one
+scatter."""
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +25,18 @@ RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expe
 NONLOCAL_EXPERT_ID_MESSAGE = (
     "An expert id outside the local experts at ep_size 1, where the routing hands over only local ids"
 )
+
+
+class RoutingSort(NamedTuple):
+    """:func:`sort_routing_by_expert`'s result. ``slot_positions[s]`` is slot ``s``'s sorted position (int32), the
+    sentinel ``len(sorted_token_idx)`` for a slot that sorts nowhere."""
+
+    sorted_token_idx: torch.Tensor
+    sorted_weights: torch.Tensor | None
+    sorted_expert_ids: torch.Tensor
+    offs: torch.Tensor
+    inv_map: torch.Tensor
+    slot_positions: torch.Tensor
 
 
 @triton.jit
@@ -147,6 +162,15 @@ def _place_kernel(
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
+def _slot_weight_grad(
+    sorted_weights_grad: torch.Tensor, dest: torch.Tensor, weights_shape: torch.Size
+) -> torch.Tensor:
+    """Each slot's gradient read back at its sorted position; the zero padded on at the sentinel is every slot's that
+    sorts nowhere. gather, as index_select takes a separate kernel for an index of up to 16 rows: one kernel at every
+    receive size, loaded by the warm-up."""
+    return F.pad(sorted_weights_grad, (0, 1)).gather(0, dest).view(weights_shape)
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
@@ -207,20 +231,17 @@ class _CountingSort(torch.autograd.Function):
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
-        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
+        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map, dest)
         # The integer outputs take no gradient; materialized, each would cost a zero-fill in every backward.
         ctx.set_materialize_grads(False)
-        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
+        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
 
     @staticmethod
-    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
+    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad, _dest_grad):
         if sorted_weights_grad is None:
             return None, None, None, None, None
         (dest,) = ctx.saved_tensors
-        # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
-        # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
-        grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None, None
+        return _slot_weight_grad(sorted_weights_grad, dest, ctx.weights_shape), None, None, None, None
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
@@ -232,8 +253,8 @@ def _counting_sort(
     num_local_experts: int,
     counts: tuple[int, ...] | None,
     valid_rows: torch.Tensor | None = None,
-):
-    return _CountingSort.apply(weights, experts, num_local_experts, counts, valid_rows)
+) -> RoutingSort:
+    return RoutingSort(*_CountingSort.apply(weights, experts, num_local_experts, counts, valid_rows))
 
 
 def _argsort_routing(
@@ -242,7 +263,7 @@ def _argsort_routing(
     num_local_experts: int,
     counts: tuple[int, ...] | None,
     valid_rows: torch.Tensor | None = None,
-):
+) -> RoutingSort:
     """``counts`` sizes the compaction, None when every id is local; ``valid_rows`` as for the counting sort, read
     back on the host."""
     n_rows, top_k = experts.shape
@@ -251,6 +272,7 @@ def _argsort_routing(
     flat_experts = experts.reshape(-1)
     flat_weights = weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
+    slots = torch.arange(n_rows * top_k, device=experts.device)
     valid = (flat_experts >= 0) & (flat_experts < num_local_experts)
     if counts is None:
         # An id outside the range would be sorted in as an expert of its own, misaligning the groups.
@@ -263,16 +285,22 @@ def _argsort_routing(
         flat_experts = flat_experts[valid_idx]
         flat_weights = flat_weights[valid_idx]
         flat_token_idx = flat_token_idx[valid_idx]
+        slots = slots[valid_idx]
     order = torch.argsort(flat_experts, stable=True)
     sorted_expert_ids = flat_experts[order]
     sorted_token_idx = flat_token_idx[order]
     # unique_consecutive(return_counts=True) would size its output from the run count.
     offs = torch.cumsum(sync_free_bincount(sorted_expert_ids, num_local_experts, dtype=torch.long), 0).to(torch.int32)
     inv_map = build_inv_map(sorted_token_idx, n_rows, top_k)
-    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
+    n_sorted = sorted_token_idx.numel()
+    dest = torch.full((n_rows * top_k,), n_sorted, dtype=torch.int32, device=experts.device)
+    dest[slots[order]] = torch.arange(n_sorted, dtype=torch.int32, device=experts.device)
+    return RoutingSort(sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map, dest)
 
 
-def _padded_argsort_routing(experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, valid_rows: int):
+def _padded_argsort_routing(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, valid_rows: int
+) -> RoutingSort:
     """The rows from ``valid_rows`` on as padding: the local slots of the rows before it sorted, the outputs sized for
     every slot with zeros after, the sentinel past every slot."""
     n_rows, top_k = experts.shape
@@ -281,10 +309,15 @@ def _padded_argsort_routing(experts: torch.Tensor, weights: torch.Tensor, num_lo
     padded[valid_rows:] = -1
     local = (padded >= 0) & (padded < num_local_experts)
     counts = tuple(torch.bincount(padded[local], minlength=num_local_experts).tolist())
-    token_idx, sorted_weights, expert_ids, offs, inv_map = _argsort_routing(padded, weights, num_local_experts, counts)
+    token_idx, sorted_weights, expert_ids, offs, inv_map, dest = _argsort_routing(
+        padded, weights, num_local_experts, counts
+    )
     pad = bound - token_idx.numel()
     inv_map = torch.where(inv_map == token_idx.numel(), bound, inv_map)
-    return F.pad(token_idx, (0, pad)), F.pad(sorted_weights, (0, pad)), F.pad(expert_ids, (0, pad)), offs, inv_map
+    dest = torch.where(dest == token_idx.numel(), bound, dest)
+    return RoutingSort(
+        F.pad(token_idx, (0, pad)), F.pad(sorted_weights, (0, pad)), F.pad(expert_ids, (0, pad)), offs, inv_map, dest
+    )
 
 
 def sort_routing_by_expert(
@@ -293,7 +326,7 @@ def sort_routing_by_expert(
     num_local_experts: int,
     counts: tuple[int, ...] | None,
     valid_rows: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> RoutingSort:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
     ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
     local; a size that disagrees with the ids trips a device-side assert. ``valid_rows``, a one-element int32 tensor in
@@ -311,9 +344,34 @@ def sort_routing_by_expert(
     return _argsort_routing(experts, weights, num_local_experts, counts, valid_rows)
 
 
+class _ReplayedSortedWeights(torch.autograd.Function):
+    """``weights`` at the sorted positions a sort of the same ids found, with that sort's backward."""
+
+    @staticmethod
+    def forward(ctx, weights: torch.Tensor, dest: torch.Tensor, n_sorted: int):
+        # Every slot that sorts nowhere lands on the sentinel past the end, which is dropped; a padded sort's tail
+        # stays zero, as the sort leaves it.
+        sorted_weights = weights.new_zeros(n_sorted + 1).scatter_(0, dest, weights.reshape(-1))[:n_sorted]
+        ctx.save_for_backward(dest)
+        ctx.weights_shape = weights.shape
+        return sorted_weights
+
+    @staticmethod
+    def backward(ctx, sorted_weights_grad):
+        (dest,) = ctx.saved_tensors
+        return _slot_weight_grad(sorted_weights_grad, dest, ctx.weights_shape), None, None
+
+
+def replay_routing_sort(sort: RoutingSort, weights: torch.Tensor) -> RoutingSort:
+    """``sort`` with ``weights`` sorted in place of its own: what :func:`sort_routing_by_expert` returns for the ids
+    ``sort`` sorted and these weights, bit for bit both ways, in one scatter."""
+    n_sorted = sort.sorted_token_idx.shape[0]
+    return sort._replace(sorted_weights=_ReplayedSortedWeights.apply(weights, sort.slot_positions, n_sorted))
+
+
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
     """Sort one synthetic receive forward and backward with grad enabled, under host counts and under a device row
-    count; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed:
+    count, and replay the second; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed:
     int64 (DeepEP's ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts to it)."""
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
@@ -321,5 +379,6 @@ def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.de
     sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
     valid_rows = torch.ones(1, dtype=torch.int32, device=device)
-    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)[1]
-    torch.autograd.grad(sorted_weights.sum(), weights)
+    sort = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)
+    torch.autograd.grad(sort.sorted_weights.sum(), weights)
+    torch.autograd.grad(replay_routing_sort(sort, weights).sorted_weights.sum(), weights)
