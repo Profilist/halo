@@ -41,10 +41,21 @@ AUX_LOSS_FAMILIES = ("gpt_oss", "qwen3_5_moe_text", "qwen3_moe")
 
 
 def torch_fused_linear_cross_entropy(
-    input, weight, target, bias=None, *, ignore_index, reduction, softcap, accum_dtype, return_predicted_tokens
+    input,
+    weight,
+    target,
+    bias=None,
+    *,
+    ignore_index,
+    reduction,
+    softcap,
+    accum_dtype,
+    return_predicted_tokens,
+    chunk_mem_const,
 ):
     """Liger's ``liger_fused_linear_cross_entropy`` contract in plain torch; argmax is written as ``-1`` at an
-    ignored target."""
+    ignored target. ``chunk_mem_const`` sizes Liger's row chunks and changes no value, so the whole plane computes
+    here."""
     assert accum_dtype is torch.float32 and return_predicted_tokens
     logits = F.linear(input, weight, bias).float()
     if softcap is not None:

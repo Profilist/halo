@@ -17,6 +17,8 @@ from halo.trainers.parallelism.mode_setup import ModeSetupMixin
 
 _BF16 = {"compute_dtype": torch.bfloat16, "fp32_reduce": False}
 _FP32 = {"compute_dtype": torch.float32, "fp32_reduce": False}
+# The run's declared tokens per forward, which the wrap's unit sizing takes.
+FORWARD_TOKENS = 4096
 
 
 class _FakeMesh:
@@ -141,6 +143,7 @@ class _PureTPHost(ModeSetupMixin):
             data_parallel_size=dp_size,
             fsdp_reduces_in_fp32=True,
             fsdp_reshard_after_forward=False,
+            forward_token_budget=FORWARD_TOKENS,
         )
 
     def _top_level_model(self):
@@ -161,6 +164,7 @@ def test_a_tp_run_wraps_over_the_mesh_the_loader_attached():
 
     assert wrap.call_args.args == (model, _DP_TP_MESH)
     assert wrap.call_args.kwargs["fp32_reduce"] is True, "the wrap dropped fsdp_reduces_in_fp32"
+    assert wrap.call_args.kwargs["forward_tokens"] == FORWARD_TOKENS, "the wrap dropped the forward token budget"
     assert host._device_mesh is _DP_TP_MESH
     assert host._fsdp_wrapped is True
 
@@ -204,6 +208,7 @@ class _EPTPHost(ModeSetupMixin):
             data_parallel_size=4,
             fsdp_reduces_in_fp32=False,
             fsdp_reshard_after_forward=False,
+            forward_token_budget=FORWARD_TOKENS,
         )
         self._excluded = excluded
 
