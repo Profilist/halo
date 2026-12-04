@@ -223,8 +223,9 @@ def test_the_recompute_replays_the_scan_and_skips_the_projection(device) -> None
 
 def test_the_state_walk_keeps_the_mixer_bits(device) -> None:
     """On SM100/SM103 the fused mixer's forward, and the Lightning mixer under a scoped reentrant checkpoint whose
-    recompute replays the scan, take the state walk, and their outputs and gradients equal those of the Triton
-    chunk-state and state-passing kernels (``HALO_MAMBA2_STATE_WALK=0``) bit for bit."""
+    recompute replays the scan, take the state walk, and with fp32 states (``HALO_MAMBA2_COMPACT_STATES=0``) their
+    outputs and gradients equal those of the Triton chunk-state and state-passing kernels (``HALO_MAMBA2_STATE_WALK=0``)
+    bit for bit."""
     blackwell = torch.cuda.get_device_capability(device)[0] == 10
     walks = []
     stock = mamba2_scan.walk_chunk_states
@@ -244,6 +245,7 @@ def test_the_state_walk_keeps_the_mixer_bits(device) -> None:
             walks.clear()
             with (
                 patch.object(mamba2_state_walk, "_ENABLED", walk == "1"),
+                patch.object(mamba2_state_walk, "_COMPACT_STATES", False),
                 patch.object(mamba2_scan, "walk_chunk_states", spy),
             ):
                 runs[walk] = (_run(_fused, inputs, weights, geometry), _mixer_step(mixer, hidden, replayed))
