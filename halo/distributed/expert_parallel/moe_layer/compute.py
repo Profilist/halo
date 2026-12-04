@@ -322,9 +322,15 @@ class EPExpertComputeMixin:
         so the FFN casts its weights to ``output_dtype``. With the output unused the routing weight scales the
         activation instead, as ``(w·a)·W = w·(a·W)``: the backward then reads neither the down projection's output nor
         the unpermute's, so neither is computed."""
-        if valid_rows is None and self._runs_quack_expert_ffn(tokens, experts, output_dtype, recv_counts):
+        if self._runs_quack_expert_ffn(tokens, experts, output_dtype, recv_counts, valid_rows):
             return self._compute_experts_quack(
-                tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+                tokens,
+                experts,
+                weights,
+                output_dtype,
+                recv_counts=recv_counts,
+                valid_rows=valid_rows,
+                output_unused=output_unused,
             )
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts, valid_rows=valid_rows)
@@ -364,9 +370,12 @@ class EPExpertComputeMixin:
         experts: torch.Tensor,
         output_dtype: torch.dtype,
         recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None = None,
     ) -> bool:
         """Read per call: adapters toggle (a reference forward runs them off), the precision is set after load, and the
-        receive sizes the work. Ranks may differ, as both paths are local to the rank."""
+        receive sizes the work. Ranks may differ, as both paths are local to the rank. A receive padded for its device
+        row count is sized ``ep_size`` times the agreed capacity, so it is judged by that capacity's slots, the same on
+        every call of a forward, a first pass and the recompute replaying it alike."""
         if not (
             self._quack_expert_ffn
             and not (self._expert_adapters_enabled and self._expert_lora_attrs)
@@ -374,7 +383,10 @@ class EPExpertComputeMixin:
             and tokens.dtype == output_dtype == torch.bfloat16
         ):
             return False
-        rows = experts.numel() if recv_counts is None else sum(recv_counts)
+        if valid_rows is not None:
+            rows = experts.shape[0] // self.ep_size * experts.shape[1]
+        else:
+            rows = experts.numel() if recv_counts is None else sum(recv_counts)
         return rows >= EXPERT_FFN_MIN_ROWS_PER_GROUP * self.experts_per_rank
 
     def _compute_experts_quack(
@@ -385,13 +397,15 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None = None,
         output_unused: bool,
     ) -> torch.Tensor:
         """Sort -> :func:`expert_ffn`, which gathers the rows itself; the routing weights stay fp32 through the weighted
-        combine and the down projection's backward, in the first pass and the recompute alike."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        combine and the down projection's backward, in the first pass and the recompute alike. Over a padded sort the
+        varlen GEMMs stop at ``offs[-1]`` on the device, and nothing gathers the padding back."""
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 and valid_rows is None else None
         sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
+            experts, weights, self.experts_per_rank, counts, valid_rows
         )
         return expert_ffn(
             tokens,

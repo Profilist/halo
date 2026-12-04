@@ -237,10 +237,17 @@ def _counting_sort(
 
 
 def _argsort_routing(
-    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    valid_rows: torch.Tensor | None = None,
 ):
-    """``counts`` sizes the compaction, None when every id is local."""
+    """``counts`` sizes the compaction, None when every id is local; ``valid_rows`` as for the counting sort, read
+    back on the host."""
     n_rows, top_k = experts.shape
+    if valid_rows is not None:
+        return _padded_argsort_routing(experts, weights, num_local_experts, int(valid_rows.item()))
     flat_experts = experts.reshape(-1)
     flat_weights = weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
@@ -265,6 +272,21 @@ def _argsort_routing(
     return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
 
 
+def _padded_argsort_routing(experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, valid_rows: int):
+    """The rows from ``valid_rows`` on as padding: the local slots of the rows before it sorted, the outputs sized for
+    every slot with zeros after, the sentinel past every slot."""
+    n_rows, top_k = experts.shape
+    bound = n_rows * top_k
+    padded = experts.clone()
+    padded[valid_rows:] = -1
+    local = (padded >= 0) & (padded < num_local_experts)
+    counts = tuple(torch.bincount(padded[local], minlength=num_local_experts).tolist())
+    token_idx, sorted_weights, expert_ids, offs, inv_map = _argsort_routing(padded, weights, num_local_experts, counts)
+    pad = bound - token_idx.numel()
+    inv_map = torch.where(inv_map == token_idx.numel(), bound, inv_map)
+    return F.pad(token_idx, (0, pad)), F.pad(sorted_weights, (0, pad)), F.pad(expert_ids, (0, pad)), offs, inv_map
+
+
 def sort_routing_by_expert(
     experts: torch.Tensor,
     weights: torch.Tensor,
@@ -274,31 +296,30 @@ def sort_routing_by_expert(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
     ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
-    local; a size that disagrees with the ids trips a device-side assert. ``valid_rows``, a one-element int32 CUDA
-    tensor in place of ``counts``, marks the rows from it on as padding: the outputs then hold every slot, the local
+    local; a size that disagrees with the ids trips a device-side assert. ``valid_rows``, a one-element int32 tensor in
+    place of ``counts``, marks the rows from it on as padding: the outputs then hold every slot, the local
     ones first, zeros after ``offs[-1]``. On CUDA nothing is read back and the kernels take only unspecialized launch
     scalars, so one compile serves every receive, where the torch argsort picks kernels by slot count. A per-sort copy
     of the counts would stage through a pinned host block and grow the pinned pool. Both paths return the same integers
     in the same order."""
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
-    if valid_rows is not None and (counts is not None or not experts.is_cuda):
-        raise ValueError("A device row count replaces the host counts and takes the CUDA sort")
+    if valid_rows is not None and counts is not None:
+        raise ValueError("A device row count replaces the host counts")
     if experts.is_cuda:
         return _counting_sort(experts, weights, num_local_experts, counts, valid_rows)
-    return _argsort_routing(experts, weights, num_local_experts, counts)
+    return _argsort_routing(experts, weights, num_local_experts, counts, valid_rows)
 
 
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
-    """Sort one synthetic receive forward and backward with grad enabled, under host counts and, on CUDA, under a
-    device row count; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed: int64 (DeepEP's
-    ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts to it)."""
+    """Sort one synthetic receive forward and backward with grad enabled, under host counts and under a device row
+    count; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed:
+    int64 (DeepEP's ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts to it)."""
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
     sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
-    if device.type == "cuda":
-        valid_rows = torch.ones(1, dtype=torch.int32, device=device)
-        sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)[1]
-        torch.autograd.grad(sorted_weights.sum(), weights)
+    valid_rows = torch.ones(1, dtype=torch.int32, device=device)
+    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)[1]
+    torch.autograd.grad(sorted_weights.sum(), weights)

@@ -6,16 +6,21 @@ dispatch's loss and gradients to a tolerance a padding row leaking into them wou
 the second step. Steps whose rows differ in length across ranks run eagerly on every rank, so no rank replays a call
 another runs eagerly, and still match the eager run.
 
+``--expert-path`` picks torch's grouped GEMMs or the quack expert FFN, which then runs over the padded receive too.
+
 The negative control replays the forward graph of one step's first pass for the next step's input, which the loss check
 must catch.
 """
 
+import argparse
 import contextlib
 from unittest import mock
 
 import torch
 from transformers.trainer_utils import enable_full_determinism
 
+from halo.distributed.expert_parallel.deepep.capacity import ep_dispatch_capacity
+from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
@@ -62,6 +67,16 @@ def _train(ctx, mode: str, *, seq_by_step=None, control: bool = False):
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", mode == "graphs"))
         stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", mode != "synced"))
+        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.expert_path == "quack"))
+        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
+        # The received rows of every quack expert FFN call: the padded receive is ep_size x the agreed capacity.
+        quack_rows = []
+        expert_ffn = compute.expert_ffn
+        stack.enter_context(
+            mock.patch.object(
+                compute, "expert_ffn", lambda x, *a, **k: quack_rows.append(x.shape[0]) or expert_ffn(x, *a, **k)
+            )
+        )
         model = _model(ctx)
         optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3, foreach=False)
         moe_blocks = [block for block in model.model.layers if isinstance(block.mixer, ep_layer.EPMoELayerBase)]
@@ -91,6 +106,8 @@ def _train(ctx, mode: str, *, seq_by_step=None, control: bool = False):
                     "nodes": _moe_nodes(outputs),
                 }
             )
+            records[-1]["quack_rows"] = set(quack_rows)
+            quack_rows.clear()
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             for _, layer in named_ep_layers(model):
@@ -104,12 +121,30 @@ def _differing(a: dict, b: dict) -> list[str]:
     return [name for name in a if not torch.equal(a[name], b[name])]
 
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--expert-path", choices=("torch", "quack"), default="torch")
+ARGS = parser.parse_args()
+
+
 @gpu_test_main(exact_world_size=2, prefix="ep_checkpoint_graphs")
 def run(ctx):
     enable_full_determinism(SEED)
     checks, metrics = {}, {}
     graphs = _train(ctx, "graphs")
     eager = _train(ctx, "sync_free")
+    # A replay runs no Python: the quack calls show in the eager first step and capture of the graphed run, and in
+    # every step of the eager run.
+    padded = {ctx.world_size * ep_dispatch_capacity(BATCH * SEQ)}
+    log(
+        f"quack expert FFN received rows per step, graphs {[sorted(r['quack_rows']) for r in graphs]} eager "
+        f"{[sorted(r['quack_rows']) for r in eager]}, padded {padded}"
+    )
+    if ARGS.expert_path == "quack":
+        checks["quack_runs_over_the_padded_receive"] = graphs[0]["quack_rows"] == padded and all(
+            record["quack_rows"] == padded for record in eager
+        )
+    else:
+        checks["torch_path_runs_no_quack"] = not any(record["quack_rows"] for record in graphs + eager)
     synced = _train(ctx, "synced")
     for step, (g, e, s) in enumerate(zip(graphs, eager, synced, strict=True)):
         differing = _differing(g["grads"], e["grads"])
