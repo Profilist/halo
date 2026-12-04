@@ -11,6 +11,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -35,6 +36,9 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+# A reentrant recompute leaves the expert output its replayed combine never reads uncomputed, the down projection's
+# product and the weighted unpermute's included (on); 0 computes it as the first pass does.
+RECOMPUTE_OUTPUT_SKIP = env_flag("HALO_EP_RECOMPUTE_OUTPUT_SKIP", True)
 
 
 class EPExpertComputeMixin:
@@ -179,13 +183,7 @@ class EPExpertComputeMixin:
         if self._expert_kernels_warmed or not (grouped or dispatched):
             return
         self._expert_kernels_warmed = True
-        self._quack_expert_ffn = (
-            EXPERT_FFN_ENABLED
-            and grouped
-            and dtype == torch.bfloat16
-            and not self.ep_config.experts_fsdp_managed
-            and supports_quack_expert_ffn(device, self._expert_ffn_activation)
-        )
+        self._quack_expert_ffn = self._takes_quack_expert_ffn(device, dtype)
         width = 2 * self._expert_intermediate_width()
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
@@ -213,6 +211,18 @@ class EPExpertComputeMixin:
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+
+    def _takes_quack_expert_ffn(self, device: torch.device, dtype: torch.dtype) -> bool:
+        """Whether the grouped path may run on :func:`expert_ffn`: bf16, the experts out of FSDP2, a GPU and activation
+        it supports, and no expert tensor parallelism, whose sharded FFN no quack test covers."""
+        return (
+            EXPERT_FFN_ENABLED
+            and self._use_grouped_mm
+            and dtype == torch.bfloat16
+            and self.expert_tp_size == 1
+            and not self.ep_config.experts_fsdp_managed
+            and supports_quack_expert_ffn(device, self._expert_ffn_activation)
+        )
 
     def _expert_intermediate_width(self) -> int:
         """This rank's expert FFN width ``M``: ``down_proj`` is ``[E, M, H]`` on every layout, ETP included."""
@@ -302,9 +312,12 @@ class EPExpertComputeMixin:
     def _supports_output_skip(self) -> bool:
         """Whether an unused expert output is left uncomputed: where the FFN ends in its down projection, at a dispatch
         group, whose replayed combine ignores it, and off low precision, whose quantized down projection would round the
-        routing weight into its input."""
+        routing weight into its input; never with ``HALO_EP_RECOMPUTE_OUTPUT_SKIP=0``."""
         return (
-            self._FFN_ENDS_IN_DOWN_PROJECTION and self.ep_size > 1 and (self._lowp is None or not self._lowp.enabled)
+            RECOMPUTE_OUTPUT_SKIP
+            and self._FFN_ENDS_IN_DOWN_PROJECTION
+            and self.ep_size > 1
+            and (self._lowp is None or not self._lowp.enabled)
         )
 
     def _compute_experts_grouped(

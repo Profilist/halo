@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.trainers.parallelism import grad_clipping, grad_sync
 from halo.trainers.parallelism.ep_layers import EPLayersMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, clip_coefficient, local_grad_norm_sq
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
@@ -124,6 +125,33 @@ def test_any_other_optimizer_or_a_param_outside_it_keeps_div_in_place():
     optimizer = AdamWBF16([("e0", experts[0])], use_triton=False)
     assert _Sweep(optimizer, experts)._run_deferred_grad_sweep() == 1
     assert all((p.grad == 0.5).all() for p in experts) and optimizer._grad_divisors == {}
+
+
+def test_the_fold_turns_off(monkeypatch):
+    """``HALO_EP_FOLD_EXPERT_DIVIDE=0``: the sweep divides in place even for AdamWBF16 and a power of two."""
+    monkeypatch.setattr(grad_sync, "EP_FOLD_EXPERT_DIVIDE", False)
+    experts = _experts()
+    optimizer = AdamWBF16([(f"e{i}", p) for i, p in enumerate(experts)], use_triton=False)
+    assert _Sweep(optimizer, experts)._run_deferred_grad_sweep() == 1
+    assert all((p.grad == 0.5).all() for p in experts) and optimizer._grad_divisors == {}
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_the_host_cache_turns_off(monkeypatch, cached):
+    """``HALO_EP_CLIP_HOST_CACHE=0``: the sweep splits the parameters and the optimizer's ids are walked every step."""
+    monkeypatch.setattr(grad_clipping, "EP_CLIP_HOST_CACHE", cached)
+    experts = _experts()
+    optimizer = AdamWBF16([(f"e{i}", p) for i, p in enumerate(experts)], use_triton=False)
+    sweep = _Sweep(optimizer, experts)
+    splits = []
+    classify = sweep._classify_deferred_params
+    sweep._classify_deferred_params = lambda ep_cfg: splits.append(1) or classify(ep_cfg)
+    for step in range(3):
+        sweep.state.global_step = step
+        optimizer._grad_divisors.clear()
+        assert sweep._run_deferred_grad_sweep() == 8
+    assert len(splits) == (1 if cached else 3)
+    assert hasattr(sweep, "_stepped_param_ids_of") == cached
 
 
 class _Norm(GradientClippingMixin):

@@ -162,6 +162,13 @@ def test_unit_sizing_rule():
     assert fsdp.layers_per_shard_group(False, 1, 2 * fsdp.SHORT_FORWARD_UNIT_BYTES, 52) == fsdp.LAYERS_PER_UNIT
 
 
+def test_the_short_forward_units_turn_off(monkeypatch):
+    """``HALO_FSDP_SHORT_FORWARD_UNITS=0``: a short forward keeps the ZeRO-2 default, as a long one does."""
+    monkeypatch.setattr(fsdp, "SHORT_FORWARD_UNITS", False)
+    assert fsdp.layers_per_shard_group(False, fsdp.SHORT_FORWARD_TOKENS, 77 * 10**6, 52) == fsdp.LAYERS_PER_UNIT
+    assert fsdp.layers_per_shard_group(True, 1, 2**20, 52) == 1
+
+
 def test_a_model_with_no_layers_shards_its_root():
     """Anti-vacuity: pins which module the fallback shards."""
     model = _SentenceTransformerLike()

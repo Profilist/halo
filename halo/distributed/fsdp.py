@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -52,6 +53,8 @@ SHORT_FORWARD_TOKENS = 4096
 SHORT_FORWARD_UNIT_BYTES = 1 << 30
 # Nothing overlaps the first unit's gather or the last unit's reduce, so a short forward keeps at least this many units.
 SHORT_FORWARD_MIN_UNITS = 4
+# Short forwards take those wider units (on); 0 keeps LAYERS_PER_UNIT at every length.
+SHORT_FORWARD_UNITS = env_flag("HALO_FSDP_SHORT_FORWARD_UNITS", True)
 
 
 class IdentityParamSet:
@@ -240,10 +243,11 @@ def layers_per_shard_group(
     """One under ZeRO-3; under ZeRO-2 :data:`LAYERS_PER_UNIT`, or, on a forward of at most
     :data:`SHORT_FORWARD_TOKENS` declared tokens, as many of ``num_layers`` layers of ``layer_bytes`` parameters (the
     largest layer's) as :data:`SHORT_FORWARD_UNIT_BYTES` holds, within :data:`SHORT_FORWARD_MIN_UNITS` units and
-    never fewer than the default. ``forward_tokens`` 0 is undeclared."""
+    never fewer than the default; ``HALO_FSDP_SHORT_FORWARD_UNITS=0`` keeps the default there too. ``forward_tokens``
+    0 is undeclared."""
     if reshard_after_forward:
         return 1
-    if 0 < forward_tokens <= SHORT_FORWARD_TOKENS and layer_bytes > 0:
+    if SHORT_FORWARD_UNITS and 0 < forward_tokens <= SHORT_FORWARD_TOKENS and layer_bytes > 0:
         widest = -(-num_layers // SHORT_FORWARD_MIN_UNITS)
         return max(LAYERS_PER_UNIT, min(SHORT_FORWARD_UNIT_BYTES // layer_bytes, widest))
     return LAYERS_PER_UNIT

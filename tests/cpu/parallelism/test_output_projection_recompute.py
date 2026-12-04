@@ -120,6 +120,18 @@ def test_a_biased_or_hooked_projection_computes_its_product(variant):
     assert products == 4
 
 
+def test_under_autocast_the_projection_computes_its_product():
+    """Autocast casts the product's operands, which the graph-only backward would multiply at their stored dtypes."""
+    layer = _layer()
+
+    def run(layer, x):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            return _checkpoint(reentrant=True, scoped=True)(layer, x)
+
+    _, gradients, products = _step(layer, run)
+    assert products == 4 and all(gradient.isfinite().all() for gradient in gradients)
+
+
 def _upstream_layer() -> _UpstreamLayer:
     torch.manual_seed(0)
     return _UpstreamLayer()

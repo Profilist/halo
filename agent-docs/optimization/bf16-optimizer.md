@@ -49,7 +49,8 @@ The compiled FMA association of an element depends on its register, so a launch 
 the scale they read: `grad * (scale / divisor)` rounds as `grad.div_(divisor)` and then the scale would, bit for bit
 for gradients in the normal range. The
 single-group EP sweep defers its expert divide this way instead of a pass over every expert gradient
-([Expert Parallelism → Gradient synchronization](../parallelism/expert-parallelism.md#gradient-synchronization)).
+([Expert Parallelism → Gradient synchronization](../parallelism/expert-parallelism.md#gradient-synchronization));
+`HALO_EP_FOLD_EXPERT_DIVIDE=0` has it divide in place instead.
 
 `skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. With the flag set, the fused kernel steps no block and the eager bf16 path keeps every old value. The fp32 path carries the flag in its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can turn +0.0.
 
