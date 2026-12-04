@@ -63,7 +63,7 @@ def test_a_forward_asks_the_buffer_once(dispatcher):
     assert dispatcher.backend.ensures == 2, "the next forward answered from the last one's agreement"
     dispatcher.agree_dispatch(24, TOP_K)
     assert dispatcher.backend.ensures == 3, "another dispatch size answered from the first's agreement"
-    dispatcher.backend._arena = SimpleNamespace(buffer=object())
+    dispatcher.backend._arena = SimpleNamespace(buffer=object(), release=lambda free_buffer: None)
     dispatcher.agree_dispatch(24, TOP_K)
     assert dispatcher.backend.ensures == 4, "a rebuilt buffer answered from the old one's agreement"
     dispatcher.destroy(free_buffer=False)
