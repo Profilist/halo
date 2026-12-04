@@ -14,7 +14,13 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
-from halo.kernels.mamba2_state_walk import uses_state_walk, walk_chunk_states, warm_state_walk
+from halo.kernels.mamba2_state_walk import (
+    uses_gradient_walk,
+    uses_state_walk,
+    walk_chunk_states,
+    walk_state_gradients,
+    warm_state_walk,
+)
 
 _DOT_DTYPES = (torch.bfloat16, torch.float16)
 # The smallest side ``tl.dot`` takes, and the chunks, heads and states the pinned tiles hold.
@@ -1190,19 +1196,24 @@ def chunk_scan_backward(
     dy = dy.contiguous()
     dfinal = None if dfinal is None else dfinal.contiguous()
 
-    dstates = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
-    _entering_state_bwd_kernel[(heads, chunks, batch)](
-        dy, C, scan.cumsum, dstates, length, chunks, heads, C.stride(1), C.stride(2),
-        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-        BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
-    )  # fmt: skip
-    dlast = torch.empty(batch, heads, chunks, state_blocks, **fp32)
-    dinitial = None if initial_states is None else torch.empty(batch, heads, head_dim, state, **fp32)
-    _state_passing_bwd_kernel[(state_blocks, heads, batch)](
-        dstates, scan.states, scan.cumsum, dfinal, dinitial, dlast, chunks, heads, CHUNK=chunk, SIZE=size,
-        BLOCK=tiles.passing_block, HAS_DFINAL=dfinal is not None, HAS_INITIAL=initial_states is not None,
-        num_warps=tiles.passing_warps, num_stages=1,
-    )  # fmt: skip
+    if uses_gradient_walk(dy, C):
+        dstates, dlast, dinitial = walk_state_gradients(
+            dy, C, scan.cumsum, scan.states, dfinal, initial_states is not None, chunk
+        )
+    else:
+        dstates = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+        _entering_state_bwd_kernel[(heads, chunks, batch)](
+            dy, C, scan.cumsum, dstates, length, chunks, heads, C.stride(1), C.stride(2),
+            HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
+            BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+        )  # fmt: skip
+        dlast = torch.empty(batch, heads, chunks, state_blocks, **fp32)
+        dinitial = None if initial_states is None else torch.empty(batch, heads, head_dim, state, **fp32)
+        _state_passing_bwd_kernel[(state_blocks, heads, batch)](
+            dstates, scan.states, scan.cumsum, dfinal, dinitial, dlast, chunks, heads, CHUNK=chunk, SIZE=size,
+            BLOCK=tiles.passing_block, HAS_DFINAL=dfinal is not None, HAS_INITIAL=initial_states is not None,
+            num_warps=tiles.passing_warps, num_stages=1,
+        )  # fmt: skip
 
     if gradients is None:
         gradients = ScanGradients(

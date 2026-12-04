@@ -203,6 +203,38 @@ def test_the_state_walk_keeps_every_bit(
         assert torch.equal(grad, base_grads[name]), f"the walk moved d{name}"
 
 
+def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk, initial: bool) -> None:
+    """On SM100/SM103 the backward takes the gradient walk; every gradient the state's gradient reaches unrounded (x, B,
+    C, D, the entering state) equals the Triton kernels' bit for bit, and the time step's, A's and dt_bias's, which also
+    take the per-slice sums of ``cs_last``'s gradient in another order, within 1e-5."""
+    inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    stock = mamba2_scan.walk_state_gradients
+    runs = {}
+    for enabled in (True, False):
+        walks = []
+
+        def spy(*arguments):
+            walks.append(True)
+            return stock(*arguments)
+
+        with (
+            patch.object(mamba2_state_walk, "_GRADIENT_ENABLED", enabled),
+            patch.object(mamba2_scan, "walk_state_gradients", spy),
+        ):
+            runs[enabled] = _run(_kernel, inputs, weights, final_weights, chunk)
+        assert bool(walks) == (enabled and blackwell), f"gradient walk on={enabled}: taken {bool(walks)}"
+    (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
+    assert torch.equal(output, base_output) and torch.equal(final, base_final)
+    for name, grad in grads.items():
+        if name in ("dt", "A", "dt_bias"):
+            assert fro_rel_err(grad, base_grads[name]) <= 1e-5, f"d{name}: {fro_rel_err(grad, base_grads[name]):.2e}"
+        else:
+            assert torch.equal(grad, base_grads[name]), f"the gradient walk moved d{name}"
+
+
 def test_the_state_walk_reads_any_layout(device) -> None:
     """x with a gap between heads and B on an unaligned base, which TMA cannot read as they are, still take the walk
     (on copies), to the Triton kernels' bits."""
@@ -337,6 +369,18 @@ def run(ctx):
             checks,
             f"the_state_walk_keeps_every_bit[{name}-{batch}x{length}-chunk{chunk}-initial={initial}]",
             functools.partial(test_the_state_walk_keeps_every_bit, device, geometry, batch, length, chunk, initial),
+        )
+    for name, geometry, batch, length, chunk, initial in (
+        ("lightning", _LIGHTNING, 1, 1000, 128, False),
+        ("lightning", _LIGHTNING, 3, 517, 128, True),
+        ("lightning", _LIGHTNING, 1, 300, 64, False),
+        ("super_vl", _SUPER_VL, 2, 700, 128, False),
+        ("head_dim32", _HEAD_DIM_32, 2, 517, 128, True),
+    ):
+        record_check(
+            checks,
+            f"the_gradient_walk_keeps_its_bits[{name}-{batch}x{length}-chunk{chunk}-initial={initial}]",
+            functools.partial(test_the_gradient_walk_keeps_its_bits, device, geometry, batch, length, chunk, initial),
         )
     record_check(
         checks,
