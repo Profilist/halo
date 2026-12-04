@@ -1,8 +1,8 @@
 """Triton kernels for Mamba-2's chunked scan (SSD), forward and backward, as one autograd function: C·Bᵀ once per
 group, time steps, decays and the state passing in fp32, bf16 or fp16 operands into fp32-accumulating dots. Every decay
 is the exponential of a direct sum of its steps' increments, never of a difference of prefix sums, which cancels in
-fp32. No dot reduces inside a loop, no kernel pipelines one and none takes an atomic, so a run is repeatable and clear
-of the register-operand races Triton 3.6 has with pipelined dots on Hopper and Blackwell."""
+fp32. No Triton dot reduces inside a loop or is pipelined, and no kernel takes an atomic, so a run is repeatable and clear
+of the register-operand races Triton 3.6 has with pipelined dots (the Gluon state walk fences its MMA operands)."""
 
 from __future__ import annotations
 
@@ -1124,7 +1124,7 @@ def chunk_scan_forward(
         C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
         STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
     )  # fmt: skip
-    if uses_state_walk(x, B, chunk):
+    if uses_state_walk(x, B):
         states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
     else:
         states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)

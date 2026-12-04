@@ -27,8 +27,9 @@ from tests.common.rank_log import log
 # (heads, head_dim, groups, state): Lightning, then Super VL's sixteen heads per group.
 _LIGHTNING = (64, 64, 8, 128)
 _SUPER_VL = (128, 64, 8, 128)
-# Head width 80, off a power of two, at four heads per group.
+# Head width 80, off a power of two, at four heads per group; head width 32, the state walk's narrowest slices.
 _HEAD_DIM_80 = (32, 80, 4, 128)
+_HEAD_DIM_32 = (32, 32, 4, 128)
 # The paths Nemotron-H does not take: fp16, no D, no dt_bias, raw time steps clamped on both sides.
 _BARE = {"dtype": torch.float16, "bare": True, "softplus": False, "dt_limit": (0.01, 0.5)}
 # (batch, length, chunk): inside one chunk, on and off chunk edges, several rows, a row of chunks, chunk 64.
@@ -164,35 +165,91 @@ def test_the_warm_up_covers_every_band(device) -> None:
     )
 
 
-def test_the_state_walk_keeps_every_bit(device, geometry, batch, length, chunk, initial: bool) -> None:
-    """On SM100/SM103 the forward takes the state walk, and its output, final state and every gradient equal those of
-    the Triton chunk-state and state-passing kernels (``HALO_MAMBA2_STATE_WALK=0``) bit for bit; elsewhere the walk is
-    never taken."""
-    inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device)
-    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
-    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
-    walks = []
+def _walk_spy(walks):
     stock = mamba2_scan.walk_chunk_states
 
     def spy(*arguments):
         walks.append(True)
         return stock(*arguments)
 
-    runs = {}
-    for walk in ("1", "0"):
-        with (
-            patch.dict(os.environ, {"HALO_MAMBA2_STATE_WALK": walk}),
-            patch.object(mamba2_scan, "walk_chunk_states", spy),
-        ):
-            walks.clear()
-            runs[walk] = _run(_kernel, inputs, weights, final_weights, chunk)
-            taken = bool(walks)
-        blackwell = torch.cuda.get_device_capability(device)[0] == 10
-        assert taken == (walk == "1" and blackwell), f"HALO_MAMBA2_STATE_WALK={walk}: walk taken {taken}"
-    (output, final, grads), (base_output, base_final, base_grads) = runs["1"], runs["0"]
+    return patch.object(mamba2_scan, "walk_chunk_states", spy)
+
+
+def _walk_and_base(device, run):
+    """``run()`` with the state walk on and off: both results, the walk taken exactly when on, on SM100/SM103."""
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    results = {}
+    for enabled in (True, False):
+        walks = []
+        with patch.object(mamba2_state_walk, "_ENABLED", enabled), _walk_spy(walks):
+            results[enabled] = run()
+        assert bool(walks) == (enabled and blackwell), f"walk on={enabled}: taken {bool(walks)}"
+    return results[True], results[False]
+
+
+def test_the_state_walk_keeps_every_bit(
+    device, geometry, batch, length, chunk, initial: bool, dtype=torch.bfloat16
+) -> None:
+    """On SM100/SM103 the forward takes the state walk, and its output, final state and every gradient equal those of
+    the Triton chunk-state and state-passing kernels (``HALO_MAMBA2_STATE_WALK=0``) bit for bit; elsewhere the walk is
+    never taken."""
+    inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device, dtype=dtype)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    walked, base = _walk_and_base(device, lambda: _run(_kernel, inputs, weights, final_weights, chunk))
+    (output, final, grads), (base_output, base_final, base_grads) = walked, base
     assert torch.equal(output, base_output) and torch.equal(final, base_final), "the walk moved the output"
     for name, grad in grads.items():
         assert torch.equal(grad, base_grads[name]), f"the walk moved d{name}"
+
+
+def test_the_state_walk_reads_any_layout(device) -> None:
+    """x with a gap between heads and B on an unaligned base, which TMA cannot read as they are, still take the walk
+    (on copies), to the Triton kernels' bits."""
+    inputs = _inputs(1, 700, _LIGHTNING, 128, initial=False, device=device)
+    x, B = inputs["hidden_states"], inputs["B"]
+    gapped = torch.zeros(*x.shape[:3], x.shape[3] + 16, device=device, dtype=x.dtype)
+    gapped[..., : x.shape[3]] = x
+    flat = torch.zeros(B.numel() + 1, device=device, dtype=B.dtype)
+    flat[1:] = B.flatten()
+    inputs.update(hidden_states=gapped[..., : x.shape[3]], B=flat[1:].view(B.shape))
+    assert inputs["hidden_states"].stride(2) != x.shape[3] and inputs["B"].data_ptr() % 16
+    weights = torch.randn(*x.shape, device=device, dtype=torch.float64)
+    (output, final, grads), (base_output, base_final, base_grads) = _walk_and_base(
+        device, lambda: _run(_kernel, inputs, weights, None, 128)
+    )
+    assert torch.equal(output, base_output) and torch.equal(final, base_final), "the walk moved the output"
+    for name, grad in grads.items():
+        assert torch.equal(grad, base_grads[name]), f"the walk moved d{name}"
+
+
+def test_the_state_walk_keeps_each_row_to_itself(device) -> None:
+    """Infinities and NaNs in a row's x and B leave the row before it alone: its output and final state stay finite and
+    equal the Triton kernels', though its last chunk ends inside the next row's first chunk."""
+    inputs = _inputs(2, 200, _LIGHTNING, 128, initial=False, device=device)
+    inputs["hidden_states"][1, :8] = float("inf")
+    inputs["B"][1, 8:16] = float("nan")
+
+    def forward():
+        with torch.no_grad():
+            return _kernel(**inputs, chunk=128)
+
+    (output, final), (base_output, base_final) = _walk_and_base(device, forward)
+    assert output[0].isfinite().all() and final[0].isfinite().all(), "the next row's non-finite values leaked in"
+    assert torch.equal(output[0], base_output[0]) and torch.equal(final[0], base_final[0])
+
+
+def test_the_state_walk_takes_no_empty_rows(device) -> None:
+    """An empty batch or row takes the Triton kernels, which an empty batch returns empty from."""
+    heads, head_dim, groups, state = _LIGHTNING
+    for batch, length in ((0, 300), (2, 0)):
+        x = torch.zeros(batch, length, heads, head_dim, device=device, dtype=torch.bfloat16)
+        B = torch.zeros(batch, length, groups, state, device=device, dtype=torch.bfloat16)
+        assert not mamba2_state_walk.uses_state_walk(x, B), f"{batch}x{length} took the walk"
+    inputs = _inputs(1, 300, _LIGHTNING, 128, initial=False, device=device)
+    empty = {name: value[:0] if value is not None and value.dim() > 1 else value for name, value in inputs.items()}
+    output, final = _kernel(**empty, chunk=128)
+    assert output.shape == (0, 300, heads, head_dim) and final.shape == (0, heads, head_dim, state)
 
 
 def test_the_family_dispatch(device) -> None:
@@ -274,12 +331,24 @@ def run(ctx):
         ("lightning", _LIGHTNING, 2, 1000, 128, True),
         ("lightning", _LIGHTNING, 1, 300, 64, False),
         ("super_vl", _SUPER_VL, 2, 700, 128, False),
+        ("head_dim32", _HEAD_DIM_32, 2, 517, 128, True),
     ):
         record_check(
             checks,
             f"the_state_walk_keeps_every_bit[{name}-{batch}x{length}-chunk{chunk}-initial={initial}]",
             functools.partial(test_the_state_walk_keeps_every_bit, device, geometry, batch, length, chunk, initial),
         )
+    record_check(
+        checks,
+        "the_state_walk_keeps_every_bit[lightning-fp16-3x517-initial=True]",
+        functools.partial(test_the_state_walk_keeps_every_bit, device, _LIGHTNING, 3, 517, 128, True, torch.float16),
+    )
+    for check in (
+        test_the_state_walk_reads_any_layout,
+        test_the_state_walk_keeps_each_row_to_itself,
+        test_the_state_walk_takes_no_empty_rows,
+    ):
+        record_check(checks, check.__name__.removeprefix("test_"), functools.partial(check, device))
     record_check(
         checks,
         "repeat_calls_are_identical[lightning-1x2048]",

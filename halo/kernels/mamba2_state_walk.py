@@ -25,18 +25,18 @@ from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from halo.env import env_flag
 
-# The CTA barrier: ``thread_barrier`` in upstream Triton 3.6, ``barrier`` in the NVIDIA build the Blackwell image ships.
+# The CTA barrier: ``thread_barrier`` in upstream Triton 3.6, ``barrier`` in the NVIDIA build of the Blackwell image.
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
+_ENABLED = env_flag("HALO_MAMBA2_STATE_WALK", True)
 # The MMA's M is the state (tensor memory's 128 lanes); a slice is 16 to 64 state rows.
 _STATE = 128
-_CHUNKS = (64, 128)
 _HEAD_DIMS = (32, 64)
 _MIN_SLICE = 16
 _WARPS = 4
 # Shared-memory buffers of B and x per slice width: four chunks in flight at 32 rows or fewer, three at 64.
 _BUFFERS = {16: 4, 32: 4, 64: 3}
-# TMA's alignment of a tensor's base and of its row stride, in bytes.
+# TMA's alignment of a tensor's base and of its strides, in bytes.
 _TMA_ALIGN = 16
 
 
@@ -47,12 +47,13 @@ def _issue_contribution(
     """Chunk ``c``'s ``Bᵀ·(x∘state_scale)`` into ``acc[c % 2]``, asynchronously; ``mma_bars[c % 2]`` signals it."""
     slot = c % BUFFERS
     mbarrier.wait(ready.index(slot), (c // BUFFERS) & 1)
-    x = x_bufs.index(slot).load(x_layout)
     xs = xs_bufs.index(c % 2)
+    x = x_bufs.index(slot).reshape([xs.shape[0], xs.shape[1]]).load(x_layout)
     xs.store((x.to(gl.float32) * scale[:, None]).to(x.dtype))
     fence_async_shared()
     _cta_barrier()
-    tcgen05_mma(b_bufs.index(slot).permute((1, 0)), xs, acc.index(c % 2), use_acc=False)
+    b = b_bufs.index(slot)
+    tcgen05_mma(b.reshape([b.shape[1], b.shape[2]]).permute((1, 0)), xs, acc.index(c % 2), use_acc=False)
     tcgen05_commit(mma_bars.index(c % 2))
 
 
@@ -75,18 +76,19 @@ def _state_walk_kernel(
     SLICE: gl.constexpr,
     BUFFERS: gl.constexpr,
     HAS_INITIAL: gl.constexpr,
+    XS_LAYOUT: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     part = gl.program_id(0)
     head = gl.program_id(1)
-    batch = gl.program_id(2).to(gl.int64)
-    first_row = (batch * length).to(gl.int32)
+    row = gl.program_id(2)
+    batch = row.to(gl.int64)
     b_column = (head // HEADS_PER_GROUP) * STATE
     x_column = head * HEAD_DIM + part * SLICE
 
-    b_bufs = gl.allocate_shared_memory(b_desc.dtype, [BUFFERS, CHUNK, STATE], b_desc.layout)
-    x_bufs = gl.allocate_shared_memory(x_desc.dtype, [BUFFERS, CHUNK, SLICE], x_desc.layout)
-    xs_bufs = gl.allocate_shared_memory(x_desc.dtype, [2, CHUNK, SLICE], x_desc.layout)
+    b_bufs = gl.allocate_shared_memory(b_desc.dtype, [BUFFERS, 1, CHUNK, STATE], b_desc.layout)
+    x_bufs = gl.allocate_shared_memory(x_desc.dtype, [BUFFERS, 1, CHUNK, SLICE], x_desc.layout)
+    xs_bufs = gl.allocate_shared_memory(x_desc.dtype, [2, CHUNK, SLICE], XS_LAYOUT)
     ready = gl.allocate_shared_memory(gl.int64, [BUFFERS, 1], mbarrier.MBarrierLayout())
     for i in gl.static_range(BUFFERS):
         mbarrier.init(ready.index(i), count=1)
@@ -97,17 +99,13 @@ def _state_walk_kernel(
     acc = allocate_tensor_memory(gl.float32, [2, STATE, SLICE], tmem_layout)
     state_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (STATE, SLICE), tmem_layout, num_warps)
 
-    # Rows past the sequence (the next row's, or zeros past the tensor) meet a zero scale, so they add nothing.
+    # Each batch row is its own bound of the [batch, length, columns] descriptors: rows past it come in as zeros.
     nbytes: gl.constexpr = b_desc.block_type.nbytes + x_desc.block_type.nbytes
     for i in gl.static_range(BUFFERS):
         go = i < chunks
         mbarrier.expect(ready.index(i), nbytes, pred=go)
-        tma.async_copy_global_to_shared(
-            b_desc, [first_row + i * CHUNK, b_column], ready.index(i), b_bufs.index(i), pred=go
-        )
-        tma.async_copy_global_to_shared(
-            x_desc, [first_row + i * CHUNK, x_column], ready.index(i), x_bufs.index(i), pred=go
-        )
+        tma.async_copy_global_to_shared(b_desc, [row, i * CHUNK, b_column], ready.index(i), b_bufs.index(i), pred=go)
+        tma.async_copy_global_to_shared(x_desc, [row, i * CHUNK, x_column], ready.index(i), x_bufs.index(i), pred=go)
 
     x_layout: gl.constexpr = gl.BlockedLayout([1, SLICE // 4], [8, 4], [num_warps, 1], [1, 0])
     local = gl.arange(0, CHUNK, gl.SliceLayout(1, x_layout))
@@ -118,7 +116,7 @@ def _state_walk_kernel(
     sequence = batch * heads + head
     padded = chunks * CHUNK
     if HAS_INITIAL:
-        running = gl.load(initial_ptr + sequence * HEAD_DIM * STATE + offsets)
+        running = gl.load(initial_ptr + sequence * HEAD_DIM * STATE + offsets).to(gl.float32)
     else:
         running = gl.zeros([STATE, SLICE], gl.float32, state_layout)
     scales = state_scale_ptr + sequence * padded + local
@@ -142,12 +140,14 @@ def _state_walk_kernel(
         go = ahead < chunks
         mbarrier.expect(ready.index(slot), nbytes, pred=go)
         tma.async_copy_global_to_shared(
-            b_desc, [first_row + ahead * CHUNK, b_column], ready.index(slot), b_bufs.index(slot), pred=go
+            b_desc, [row, ahead * CHUNK, b_column], ready.index(slot), b_bufs.index(slot), pred=go
         )
         tma.async_copy_global_to_shared(
-            x_desc, [first_row + ahead * CHUNK, x_column], ready.index(slot), x_bufs.index(slot), pred=go
+            x_desc, [row, ahead * CHUNK, x_column], ready.index(slot), x_bufs.index(slot), pred=go
         )
     gl.store(final_ptr + sequence * HEAD_DIM * STATE + offsets, running)
+    # No warp invalidates a barrier another may still be waiting on.
+    _cta_barrier()
     for i in gl.static_range(BUFFERS):
         mbarrier.invalidate(ready.index(i))
     for i in gl.static_range(2):
@@ -155,7 +155,7 @@ def _state_walk_kernel(
 
 
 @functools.cache
-def _multiprocessors(device: int) -> int | None:
+def _multiprocessors(device: int | None) -> int | None:
     """The SM count of a Blackwell SM100/SM103 GPU, the only GPUs whose tensor memory and tcgen05 the walk runs on;
     ``None`` on any other."""
     properties = torch.cuda.get_device_properties(device)
@@ -163,66 +163,72 @@ def _multiprocessors(device: int) -> int | None:
 
 
 @functools.cache
-def _shared_layout(rows: int, columns: int, dtype: torch.dtype) -> gl.NVMMASharedLayout:
-    return gl.NVMMASharedLayout.get_default_for(
-        [rows, columns], gl.bfloat16 if dtype == torch.bfloat16 else gl.float16
+def _shared_layout(shape: tuple[int, ...], dtype: torch.dtype) -> gl.NVMMASharedLayout:
+    return gl.NVMMASharedLayout.get_default_for(list(shape), gl.bfloat16 if dtype == torch.bfloat16 else gl.float16)
+
+
+def supports_state_walk(device: torch.device, dtype: torch.dtype, head_dim: int, state: int) -> bool:
+    """Whether the walk takes a layer: SM100/SM103 Blackwell, a 16-bit dtype, state 128 and head width 32 or 64."""
+    return (
+        device.type == "cuda"
+        and _multiprocessors(device.index) is not None
+        and dtype in (torch.bfloat16, torch.float16)
+        and state == _STATE
+        and head_dim in _HEAD_DIMS
     )
 
 
-def _rows_merge(tensor: torch.Tensor) -> bool:
-    return tensor.shape[0] == 1 or tensor.stride(0) == tensor.shape[1] * tensor.stride(1)
+def uses_state_walk(x: torch.Tensor, B: torch.Tensor) -> bool:
+    """Whether the scan's forward takes the walk for its chunk states: ``HALO_MAMBA2_STATE_WALK`` on (the default), a
+    non-empty batch and a layer :func:`supports_state_walk` takes; any layout of x and B, as the walk copies one TMA
+    cannot read."""
+    return _ENABLED and x.numel() > 0 and supports_state_walk(x.device, x.dtype, x.shape[3], B.shape[3])
 
 
-def _is_tma_matrix(tensor: torch.Tensor, columns_per_row: int) -> bool:
-    """Whether ``[batch, length, a, b]`` reads as one TMA matrix of ``batch * length`` rows: contiguous inner axes,
-    batch rows that merge, base and row stride on TMA's 16 bytes."""
+def _tma_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor [batch, length, a, b]`` itself where TMA reads it as ``[batch, length, a * b]``: contiguous inner axes,
+    and base and strides on TMA's 16 bytes; else a contiguous copy."""
     size = tensor.element_size()
-    return (
+    batch_stride_ok = tensor.shape[0] == 1 or (tensor.stride(0) * size) % _TMA_ALIGN == 0
+    if (
         tensor.stride(3) == 1
         and tensor.stride(2) == tensor.shape[3]
-        and tensor.shape[2] * tensor.shape[3] == columns_per_row
-        and _rows_merge(tensor)
         and tensor.data_ptr() % _TMA_ALIGN == 0
         and (tensor.stride(1) * size) % _TMA_ALIGN == 0
-    )
+        and batch_stride_ok
+    ):
+        return tensor
+    return tensor.contiguous()
 
 
-def _supports_geometry(dtype: torch.dtype, head_dim: int, state: int, chunk: int) -> bool:
-    return dtype in (torch.bfloat16, torch.float16) and state == _STATE and head_dim in _HEAD_DIMS and chunk in _CHUNKS
-
-
-def uses_state_walk(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
-    """Whether the scan's forward takes the walk for its chunk states: ``HALO_MAMBA2_STATE_WALK`` on (the default),
-    SM100/SM103 Blackwell, a 16-bit dtype, state 128, head width 32 or 64, chunk 64 or 128, and x and B that TMA reads
-    as matrices of the batch's rows."""
-    _, _, heads, head_dim = x.shape
-    groups, state = B.shape[2:]
-    return (
-        x.is_cuda
-        and env_flag("HALO_MAMBA2_STATE_WALK", True)
-        and _multiprocessors(x.device.index) is not None
-        and B.dtype == x.dtype
-        and _supports_geometry(x.dtype, head_dim, state, chunk)
-        and _is_tma_matrix(x, heads * head_dim)
-        and _is_tma_matrix(B, groups * state)
-    )
+def _descriptor(tensor: torch.Tensor, chunk: int, columns: int) -> TensorDescriptor:
+    """The ``[batch, length, a * b]`` descriptor of a :func:`_tma_rows` tensor, ``[1, chunk, columns]`` a box, so each
+    batch row bounds its own reads."""
+    batch, length = tensor.shape[:2]
+    # A batch of one takes any batch stride; TMA wants a multiple of 16 bytes even there.
+    batch_stride = tensor.stride(0) if batch > 1 else length * tensor.stride(1)
+    width = tensor.shape[2] * tensor.shape[3]
+    block = (1, chunk, columns)
+    return TensorDescriptor(
+        tensor, [batch, length, width], [batch_stride, tensor.stride(1), 1], list(block),
+        _shared_layout(block, tensor.dtype),
+    )  # fmt: skip
 
 
 def _launch(x, B, state_scale, cumsum, initial_states, chunk, parts):
+    x, B = _tma_rows(x), _tma_rows(B)
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
     slice_ = head_dim // parts
-    b_layout, x_layout = _shared_layout(chunk, state, x.dtype), _shared_layout(chunk, slice_, x.dtype)
-    b_desc = TensorDescriptor(B, [batch * length, groups * state], [B.stride(1), 1], [chunk, state], b_layout)
-    x_desc = TensorDescriptor(x, [batch * length, heads * head_dim], [x.stride(1), 1], [chunk, slice_], x_layout)
     fp32 = {"device": x.device, "dtype": torch.float32}
     states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
     final = torch.empty(batch, heads, head_dim, state, **fp32)
     _state_walk_kernel[(parts, heads, batch)](
-        b_desc, x_desc, state_scale, cumsum, initial_states, states, final, length, chunks, heads,
-        HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, SLICE=slice_,
-        BUFFERS=_BUFFERS[slice_], HAS_INITIAL=initial_states is not None, num_warps=_WARPS,
+        _descriptor(B, chunk, state), _descriptor(x, chunk, slice_), state_scale, cumsum, initial_states, states,
+        final, length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
+        SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_INITIAL=initial_states is not None,
+        XS_LAYOUT=_shared_layout((chunk, slice_), x.dtype), num_warps=_WARPS,
     )  # fmt: skip
     return states, final
 
@@ -254,11 +260,7 @@ def warm_state_walk(
 ) -> None:
     """Compile the walk for every slice count and entering-state option a layer of this geometry can take, so no step
     compiles one; a no-op where :func:`uses_state_walk` never holds. Rank-local."""
-    if not (
-        env_flag("HALO_MAMBA2_STATE_WALK", True)
-        and _multiprocessors(device.index) is not None
-        and _supports_geometry(dtype, head_dim, state, chunk)
-    ):
+    if not (_ENABLED and supports_state_walk(device, dtype, head_dim, state)):
         return
     length = chunk + chunk // 2 + 1
     x = torch.zeros(1, length, heads, head_dim, device=device, dtype=dtype)
