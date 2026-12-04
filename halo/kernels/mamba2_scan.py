@@ -20,9 +20,11 @@ from halo.kernels.mamba2_chunk_group import (
     group_dc_db,
     group_dcb,
     group_dx_dcb,
+    persistent_chunk_out,
     uses_fused_backward,
     uses_group_backward,
     uses_group_forward,
+    uses_persistent_forward,
 )
 from halo.kernels.mamba2_state_walk import (
     uses_gradient_walk,
@@ -1181,7 +1183,8 @@ def chunk_scan_forward(
     if output is not None:
         return output, final, saved
     if group_forward:
-        return group_chunk_out(x, B, C, states, dt, cumsum, into, out_of, across, within, D), final, saved
+        out = persistent_chunk_out if uses_persistent_forward(x, states) else group_chunk_out
+        return out(x, B, C, states, dt, cumsum, into, out_of, across, within, D), final, saved
     y = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
     _chunk_out_fwd_kernel[(heads, chunks * (chunk // rows), batch)](
         x, C, cb, states, dt, cumsum, into, out_of, across, within, D, y, length, chunks, heads, groups, x.stride(1),
