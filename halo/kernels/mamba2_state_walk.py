@@ -1,7 +1,7 @@
-"""Mamba-2's chunk states on Blackwell as one Gluon walk per sequence: the state entering each chunk, written once, and
-the state past the last, bit-identical to the scan's chunk-state and state-passing kernels. TMA brings B and x a few
-chunks ahead, each chunk's Bᵀ·(x∘state_scale) runs as a tcgen05 MMA a chunk ahead into tensor memory, and the running
-state stays in fp32 registers, so the walk's only serial step per chunk is ``H = exp(cs_last)·H + contribution``."""
+"""Mamba-2's state recurrence on Blackwell as Gluon walks, one per sequence slice: forward, the state entering each chunk
+(bit-identical to the scan's chunk-state and state-passing kernels); backward, last chunk first, the gradient of the
+state each chunk adds. TMA brings two tiles a few chunks ahead, each chunk's contribution runs as a tcgen05 MMA a chunk
+ahead into tensor memory, and the running state stays in fp32 registers: one serial multiply-add per chunk."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from halo.env import env_flag
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
 _ENABLED = env_flag("HALO_MAMBA2_STATE_WALK", True)
+_GRADIENT_ENABLED = env_flag("HALO_MAMBA2_STATE_GRADIENT_WALK", True)
 # The MMA's M is the state (tensor memory's 128 lanes); a slice is 16 to 64 state rows.
 _STATE = 128
 _HEAD_DIMS = (32, 64)
@@ -36,6 +37,8 @@ _MIN_SLICE = 16
 _WARPS = 4
 # Shared-memory buffers of B and x per slice width: four chunks in flight at 32 rows or fewer, three at 64.
 _BUFFERS = {16: 4, 32: 4, 64: 3}
+# The gradient walk also holds the next chunk's entering state: eight warps keep a 64-row slice in registers.
+_GRADIENT_WARPS = {16: 4, 32: 4, 64: 8}
 # TMA's alignment of a tensor's base and of its strides, in bytes.
 _TMA_ALIGN = 16
 
@@ -44,7 +47,9 @@ _TMA_ALIGN = 16
 def _issue_contribution(
     c, scale, b_bufs, x_bufs, xs_bufs, ready, mma_bars, acc, x_layout: gl.constexpr, BUFFERS: gl.constexpr
 ):
-    """Chunk ``c``'s ``Bᵀ·(x∘state_scale)`` into ``acc[c % 2]``, asynchronously; ``mma_bars[c % 2]`` signals it."""
+    """Step ``c``'s ``Bᵀ·(x∘scale)`` into ``acc[c % 2]``, asynchronously; ``mma_bars[c % 2]`` signals it. The forward
+    walk passes B, x and the decay to the chunk's end times the time step; the backward walk C, dy and the decay from
+    the chunk's start."""
     slot = c % BUFFERS
     mbarrier.wait(ready.index(slot), (c // BUFFERS) & 1)
     xs = xs_bufs.index(c % 2)
@@ -154,6 +159,122 @@ def _state_walk_kernel(
         mbarrier.invalidate(mma_bars.index(i))
 
 
+@gluon.jit(do_not_specialize=["length", "chunks"])
+def _gradient_walk_kernel(
+    c_desc,
+    dy_desc,
+    cumsum_ptr,
+    states_ptr,
+    dfinal_ptr,
+    dstates_ptr,
+    dlast_ptr,
+    dinitial_ptr,
+    length,
+    chunks,
+    heads,
+    HEADS_PER_GROUP: gl.constexpr,
+    CHUNK: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    STATE: gl.constexpr,
+    SLICE: gl.constexpr,
+    BUFFERS: gl.constexpr,
+    HAS_DFINAL: gl.constexpr,
+    HAS_DINITIAL: gl.constexpr,
+    XS_LAYOUT: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """Last chunk first: the gradient of the state each chunk adds (the next chunk's entering state), then that of the
+    state entering it, ``G_c = Cᵀ·(dy∘exp(cs)) + exp(cs_last)·G_{c+1}``, and per state row of this slice its share of
+    ``cs_last``'s gradient ``exp(cs_last)·Σ G_{c+1}∘H_c``."""
+    part = gl.program_id(0)
+    head = gl.program_id(1)
+    row = gl.program_id(2)
+    batch = row.to(gl.int64)
+    c_column = (head // HEADS_PER_GROUP) * STATE
+    dy_column = head * HEAD_DIM + part * SLICE
+    parts = gl.num_programs(0)
+
+    c_bufs = gl.allocate_shared_memory(c_desc.dtype, [BUFFERS, 1, CHUNK, STATE], c_desc.layout)
+    dy_bufs = gl.allocate_shared_memory(dy_desc.dtype, [BUFFERS, 1, CHUNK, SLICE], dy_desc.layout)
+    dys_bufs = gl.allocate_shared_memory(dy_desc.dtype, [2, CHUNK, SLICE], XS_LAYOUT)
+    ready = gl.allocate_shared_memory(gl.int64, [BUFFERS, 1], mbarrier.MBarrierLayout())
+    for i in gl.static_range(BUFFERS):
+        mbarrier.init(ready.index(i), count=1)
+    mma_bars = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
+    for i in gl.static_range(2):
+        mbarrier.init(mma_bars.index(i), count=1)
+    tmem_layout: gl.constexpr = TensorMemoryLayout([STATE, SLICE], col_stride=1)
+    acc = allocate_tensor_memory(gl.float32, [2, STATE, SLICE], tmem_layout)
+    state_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (STATE, SLICE), tmem_layout, num_warps)
+
+    # Step i takes chunk chunks - 1 - i.
+    nbytes: gl.constexpr = c_desc.block_type.nbytes + dy_desc.block_type.nbytes
+    for i in gl.static_range(BUFFERS):
+        go = i < chunks
+        start = (chunks - 1 - i) * CHUNK
+        mbarrier.expect(ready.index(i), nbytes, pred=go)
+        tma.async_copy_global_to_shared(c_desc, [row, start, c_column], ready.index(i), c_bufs.index(i), pred=go)
+        tma.async_copy_global_to_shared(dy_desc, [row, start, dy_column], ready.index(i), dy_bufs.index(i), pred=go)
+
+    dy_layout: gl.constexpr = gl.BlockedLayout([1, SLICE // 4], [8, 4], [num_warps, 1], [1, 0])
+    local = gl.arange(0, CHUNK, gl.SliceLayout(1, dy_layout))
+    state = gl.arange(0, STATE, gl.SliceLayout(1, state_layout))
+    dim = part * SLICE + gl.arange(0, SLICE, gl.SliceLayout(0, state_layout))
+    offsets = dim[None, :] * STATE + state[:, None]
+    sequence = batch * heads + head
+    padded = chunks * CHUNK
+    if HAS_DFINAL:
+        running = gl.load(dfinal_ptr + sequence * HEAD_DIM * STATE + offsets).to(gl.float32)
+    else:
+        running = gl.zeros([STATE, SLICE], gl.float32, state_layout)
+    cumsums = cumsum_ptr + sequence * padded + local
+    lasts = cumsum_ptr + sequence * padded + CHUNK - 1
+    last_chunk = chunks - 1
+    entering = gl.load(states_ptr + ((batch * chunks + last_chunk) * heads + head) * HEAD_DIM * STATE + offsets)
+    _issue_contribution(
+        0, gl.exp(gl.load(cumsums + last_chunk * CHUNK)), c_bufs, dy_bufs, dys_bufs, ready, mma_bars, acc, dy_layout,
+        BUFFERS,
+    )  # fmt: skip
+    # The next step's scale and this step's decay load a step ahead, off the per-chunk chain.
+    scale_next = gl.exp(gl.load(cumsums + gl.maximum(last_chunk - 1, 0) * CHUNK))
+    last = gl.load(lasts + last_chunk * CHUNK)
+    for i in range(chunks):
+        c = last_chunk - i
+        scale_after = gl.exp(gl.load(cumsums + gl.maximum(c - 2, 0) * CHUNK))
+        last_next = gl.load(lasts + gl.maximum(c - 1, 0) * CHUNK)
+        state_offset = ((batch * chunks + c) * heads + head) * HEAD_DIM * STATE
+        entering_next = gl.load(states_ptr + state_offset - gl.minimum(c, 1) * heads * HEAD_DIM * STATE + offsets)
+        if i + 1 < chunks:
+            _issue_contribution(
+                i + 1, scale_next, c_bufs, dy_bufs, dys_bufs, ready, mma_bars, acc, dy_layout, BUFFERS
+            )  # fmt: skip
+        gl.store(dstates_ptr + state_offset + offsets, running)
+        decay = gl.exp(last)
+        # Per state row, so no step waits on a reduction across warps; the caller sums the rows.
+        rows_sum = gl.sum(running * entering, 1) * decay
+        gl.store(dlast_ptr + ((sequence * chunks + c) * parts + part) * STATE + state, rows_sum)
+        mbarrier.wait(mma_bars.index(i % 2), (i // 2) & 1)
+        running = acc.index(i % 2).load(state_layout) + decay * running
+        scale_next, last, entering = scale_after, last_next, entering_next
+        slot = i % BUFFERS
+        ahead = i + BUFFERS
+        go = ahead < chunks
+        start = (last_chunk - ahead) * CHUNK
+        mbarrier.expect(ready.index(slot), nbytes, pred=go)
+        tma.async_copy_global_to_shared(c_desc, [row, start, c_column], ready.index(slot), c_bufs.index(slot), pred=go)
+        tma.async_copy_global_to_shared(
+            dy_desc, [row, start, dy_column], ready.index(slot), dy_bufs.index(slot), pred=go
+        )
+    if HAS_DINITIAL:
+        gl.store(dinitial_ptr + sequence * HEAD_DIM * STATE + offsets, running)
+    # No warp invalidates a barrier another may still be waiting on.
+    _cta_barrier()
+    for i in gl.static_range(BUFFERS):
+        mbarrier.invalidate(ready.index(i))
+    for i in gl.static_range(2):
+        mbarrier.invalidate(mma_bars.index(i))
+
+
 @functools.cache
 def _multiprocessors(device: int | None) -> int | None:
     """The SM count of a Blackwell SM100/SM103 GPU, the only GPUs whose tensor memory and tcgen05 the walk runs on;
@@ -183,6 +304,12 @@ def uses_state_walk(x: torch.Tensor, B: torch.Tensor) -> bool:
     non-empty batch and a layer :func:`supports_state_walk` takes; any layout of x and B, as the walk copies one TMA
     cannot read."""
     return _ENABLED and x.numel() > 0 and supports_state_walk(x.device, x.dtype, x.shape[3], B.shape[3])
+
+
+def uses_gradient_walk(dy: torch.Tensor, C: torch.Tensor) -> bool:
+    """Whether the scan's backward takes the walk for its state gradients: ``HALO_MAMBA2_STATE_GRADIENT_WALK`` on (the
+    default), a non-empty batch and a layer :func:`supports_state_walk` takes."""
+    return _GRADIENT_ENABLED and dy.numel() > 0 and supports_state_walk(dy.device, dy.dtype, dy.shape[3], C.shape[3])
 
 
 def _tma_rows(tensor: torch.Tensor) -> torch.Tensor:
@@ -233,8 +360,33 @@ def _launch(x, B, state_scale, cumsum, initial_states, chunk, parts):
     return states, final
 
 
+def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts):
+    dy, C = _tma_rows(dy), _tma_rows(C)
+    batch, length, heads, head_dim = dy.shape
+    groups, state = C.shape[2:]
+    chunks = triton.cdiv(length, chunk)
+    slice_ = head_dim // parts
+    fp32 = {"device": dy.device, "dtype": torch.float32}
+    dstates = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+    dlast = torch.empty(batch, heads, chunks, parts, state, **fp32)
+    dinitial = torch.empty(batch, heads, head_dim, state, **fp32) if has_initial else None
+    _gradient_walk_kernel[(parts, heads, batch)](
+        _descriptor(C, chunk, state), _descriptor(dy, chunk, slice_), cumsum, states, dfinal, dstates, dlast, dinitial,
+        length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
+        SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_DFINAL=dfinal is not None, HAS_DINITIAL=has_initial,
+        XS_LAYOUT=_shared_layout((chunk, slice_), dy.dtype), num_warps=_GRADIENT_WARPS[slice_],
+    )  # fmt: skip
+    return dstates, dlast.view(batch, heads, chunks, parts * state), dinitial
+
+
 def _slice_counts(head_dim: int) -> tuple[int, ...]:
     return (1, 2) if head_dim // 2 >= _MIN_SLICE else (1,)
+
+
+def _parts(batch: int, heads: int, head_dim: int, device: torch.device) -> int:
+    """Two slices per head where twice the programs still fit the GPU at one per SM, as a walk's chunks run in series."""
+    sms = _multiprocessors(device.index)
+    return max(p for p in _slice_counts(head_dim) if p == 1 or p * batch * heads <= sms)
 
 
 def walk_chunk_states(
@@ -248,25 +400,47 @@ def walk_chunk_states(
     """The state entering each chunk ``[batch, chunks, heads, head_dim, state]`` and the state past the last
     ``[batch, heads, head_dim, state]``, fp32, from ``x [batch, length, heads, head_dim]``, ``B [batch, length, groups,
     state]``, the time-step kernel's ``state_scale`` and ``cumsum [batch, heads, padded]`` and an optional fp32
-    entering state, where :func:`uses_state_walk` holds. A head takes two slices where twice the programs still fit
-    the GPU at one per SM, as a walk's chunks run in series."""
+    entering state, where :func:`uses_state_walk` holds."""
     batch, _, heads, head_dim = x.shape
-    parts = max(p for p in _slice_counts(head_dim) if p == 1 or p * batch * heads <= _multiprocessors(x.device.index))
-    return _launch(x, B, state_scale, cumsum, initial_states, chunk, parts)
+    return _launch(x, B, state_scale, cumsum, initial_states, chunk, _parts(batch, heads, head_dim, x.device))
+
+
+def walk_state_gradients(
+    dy: torch.Tensor,
+    C: torch.Tensor,
+    cumsum: torch.Tensor,
+    states: torch.Tensor,
+    dfinal: torch.Tensor | None,
+    has_initial: bool,
+    chunk: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """From ``dy [batch, length, heads, head_dim]``, ``C [batch, length, groups, state]``, the time-step kernel's
+    ``cumsum``, the forward's entering states and an optional fp32 gradient of the final state: the gradient of the
+    state each chunk adds ``[batch, chunks, heads, head_dim, state]``, each chunk's ``cs_last`` gradient in parts per
+    slice and state row ``[batch, heads, chunks, parts * state]`` and, where ``has_initial``, the entering state's gradient, all fp32, where
+    :func:`uses_gradient_walk` holds."""
+    batch, _, heads, head_dim = dy.shape
+    parts = _parts(batch, heads, head_dim, dy.device)
+    return _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts)
 
 
 def warm_state_walk(
     device: torch.device, dtype: torch.dtype, heads: int, head_dim: int, groups: int, state: int, chunk: int
 ) -> None:
-    """Compile the walk for every slice count and entering-state option a layer of this geometry can take, so no step
-    compiles one; a no-op where :func:`uses_state_walk` never holds. Rank-local."""
-    if not (_ENABLED and supports_state_walk(device, dtype, head_dim, state)):
+    """Compile both walks for every slice count, entering-state and final-gradient option a layer of this geometry can
+    take, so no step compiles one; a no-op where neither walk is on or takes the layer. Rank-local."""
+    if not ((_ENABLED or _GRADIENT_ENABLED) and supports_state_walk(device, dtype, head_dim, state)):
         return
     length = chunk + chunk // 2 + 1
     x = torch.zeros(1, length, heads, head_dim, device=device, dtype=dtype)
     B = torch.zeros(1, length, groups, state, device=device, dtype=dtype)
     vectors = torch.zeros(1, heads, 2 * chunk, device=device)
     entering = torch.zeros(1, heads, head_dim, state, device=device)
+    states = torch.zeros(1, 2, heads, head_dim, state, device=device)
     for parts in _slice_counts(head_dim):
         for initial in (None, entering):
-            _launch(x, B, vectors, vectors, initial, chunk, parts)
+            if _ENABLED:
+                _launch(x, B, vectors, vectors, initial, chunk, parts)
+            if _GRADIENT_ENABLED:
+                for dfinal in (None, entering):
+                    _gradient_launch(x, B, vectors, states, dfinal, initial is not None, chunk, parts)
