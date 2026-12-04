@@ -11,6 +11,8 @@ from halo.checkpoint.writing import (
 )
 from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK
 from halo.distributed.expert_parallel.deepep.settings import (
+    DEEPEP_COMBINE_GRAD_NUM_SMS,
+    DEEPEP_COMBINE_NUM_SMS,
     DEEPEP_GPU_TIMEOUT_S,
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
@@ -37,6 +39,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
+        "HALO_DEEPEP_COMBINE_NUM_SMS": DEEPEP_COMBINE_NUM_SMS,
+        "HALO_DEEPEP_COMBINE_GRAD_NUM_SMS": DEEPEP_COMBINE_GRAD_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
         # In the operator's unit, so a divergence message names a value they can grep for.

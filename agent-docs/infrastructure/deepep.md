@@ -58,8 +58,9 @@ exports.
 ## Environment variables
 
 The DeepEP knobs (`EP_DISABLE_GIN`, `EP_SUPPRESS_NCCL_CHECK`, `CUDA_DEVICE_MAX_CONNECTIONS`,
-`HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`,
-`HALO_DEEPEP_GPU_TIMEOUT_SECONDS`, `HALO_EP_SHARED_OVERLAP`, `HALO_EP_CAPACITY_DEDUP`) and their
+`HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_COMBINE_NUM_SMS`,
+`HALO_DEEPEP_COMBINE_GRAD_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`, `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`,
+`HALO_EP_SHARED_OVERLAP`, `HALO_EP_CAPACITY_DEDUP`) and their
 defaults are cataloged in
 [Environment variables](../reference/configuration-reference.md#environment-variables).
 
@@ -89,8 +90,9 @@ run:
   matmuls round through TF32.
 - `HALO_WEIGHT_SYNC_GATHER_AHEAD` sets the order in which a push issues its expert gathers, and
   `HALO_WEIGHT_SYNC_PARITY_PROBE` whether a rank runs the first push's probe forward.
-- `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`,
-  `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK` and `EP_DISABLE_GIN` are wire parameters both ends of the all-to-all share.
+- `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_COMBINE_NUM_SMS`,
+  `HALO_DEEPEP_COMBINE_GRAD_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`, `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK` and
+  `EP_DISABLE_GIN` are wire parameters both ends of the all-to-all share.
 
 `agree_rank_uniform_env` (`halo/distributed/rank_uniform_env.py`) gathers them after the device bind and
 before the weight load, and `load_distributed_model` repeats it as a latched backstop; a mismatch
@@ -232,7 +234,19 @@ Under `full_determinism` the `elastic` buffer is built with
 
 `ElasticBuffer` computes the SM count from the MoE shape (`get_theoretical_num_sms(num_experts,
 num_topk)`); when that divides by zero on an inter-node Blackwell topology the dispatcher warns and
-uses 24. `HALO_DEEPEP_NUM_SMS=<n>` pins it to A/B the communication/compute split; sweep per shape.
+uses 24. `HALO_DEEPEP_NUM_SMS=<n>` pins it on every pass to A/B the communication/compute split; sweep per shape.
+
+Within one NVLink domain the elastic backend gives the forward combine and its backward, the dispatch of the output
+gradient, counts of their own: `HALO_DEEPEP_COMBINE_NUM_SMS` and `HALO_DEEPEP_COMBINE_GRAD_NUM_SMS` (64 each). No
+routed-expert compute overlaps those two, and a transfer with the GPU to itself moves its bytes sooner on more SMs: at
+Lightning's `ep8` shape on 8× B200, 64 SMs take the forward combine from 0.59 to 0.47 ms and the output gradient's
+dispatch from 0.56 to 0.44 ms per layer at 8,192 tokens per rank, and 2.90 to 2.65 ms and 2.50 to 2.34 ms at 49,152.
+The dispatch and the dispatch's backward keep the automatic count, as compute runs beside them
+([Overlap with compute](#overlap-with-compute)).
+
+Within a domain a combine and a cached dispatch carry no per-channel layout, so they may run on a count other than the
+dispatch's. Across domains the hybrid kernels' channel tables are cut by the dispatch's count, so every pass keeps it.
+`0` on either knob, or a `HALO_DEEPEP_NUM_SMS` pin, gives that pass the dispatch's count.
 
 The pin applies to both backends: elastic passes it per call, legacy through `Buffer.set_num_sms`
 before V1 reads its per-rank `Config` tables. V1 splits SMs into send/recv channel pairs, so an odd
@@ -279,7 +293,8 @@ the host:
   gradients do not change. Only a hook-free leaf weight that the running backward accumulates into is queued (never
   under `torch.autograd.grad`), and what a window still holds when its backward ends is computed then.
 
-`HALO_DEEPEP_NUM_SMS` moves the split between the transfer and the compute beside it.
+`HALO_DEEPEP_NUM_SMS` moves the split between the transfer and the compute beside it; the passes nothing overlaps
+take their own count ([SM control](#sm-control)).
 
 ## Dispatch token ceiling
 
