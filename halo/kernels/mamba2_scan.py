@@ -18,6 +18,8 @@ from halo.kernels.mamba2_chunk_group import (
     group_chunk_out,
     group_dc_db,
     group_dcb,
+    group_dx_dcb,
+    uses_fused_backward,
     uses_group_backward,
     uses_group_forward,
 )
@@ -1257,28 +1259,32 @@ def chunk_scan_backward(
         )
     dx, ddt_raw, dB, dC = gradients
     decays = (scan.into_block, scan.out_of_block, scan.across_blocks, scan.within_block)
-    ddt_x = torch.empty(batch, heads, padded, **fp32)
-    dstate_cumsum = torch.empty_like(ddt_x)
-    dd = torch.empty(batch, chunks, row_tiles, heads, **fp32) if D is not None else None
-    _dx_bwd_kernel[(heads, chunks * row_tiles, batch)](
-        x, B, dy, scan.cb, dstates, scan.dt, scan.to_end, *decays, D, dx, ddt_x, dstate_cumsum, dd, length, chunks,
-        heads, groups, x.stride(1), x.stride(2), B.stride(1), B.stride(2), dx.stride(1), HAS_D=D is not None,
-        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-        BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=tiles.dx_warps, num_stages=1,
-    )  # fmt: skip
-
-    if uses_group_backward(x, chunk):
-        dcb, dintra = group_dcb(x, dy, scan.cb, scan.dt, *decays, groups)
+    if uses_fused_backward(x, chunk, dstates):
+        ddt_x, dstate_cumsum, dd, dcb, dintra = group_dx_dcb(
+            x, B, C, dy, dstates, scan.dt, scan.to_end, *decays, D, dx
+        )
     else:
-        dcb = torch.empty_like(scan.cb)
-        dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
-        for band in _dcb_bands(chunk, dcb_rows, groups, batch * chunks):
-            _dcb_bwd_kernel[(groups, chunks * band.blocks, batch)](
-                x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1),
-                x.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p,
-                ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
-                GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
-            )  # fmt: skip
+        ddt_x = torch.empty(batch, heads, padded, **fp32)
+        dstate_cumsum = torch.empty_like(ddt_x)
+        dd = torch.empty(batch, chunks, row_tiles, heads, **fp32) if D is not None else None
+        _dx_bwd_kernel[(heads, chunks * row_tiles, batch)](
+            x, B, dy, scan.cb, dstates, scan.dt, scan.to_end, *decays, D, dx, ddt_x, dstate_cumsum, dd, length,
+            chunks, heads, groups, x.stride(1), x.stride(2), B.stride(1), B.stride(2), dx.stride(1),
+            HAS_D=D is not None, HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
+            BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=tiles.dx_warps, num_stages=1,
+        )  # fmt: skip
+        if uses_group_backward(x, chunk):
+            dcb, dintra = group_dcb(x, dy, scan.cb, scan.dt, *decays, groups)
+        else:
+            dcb = torch.empty_like(scan.cb)
+            dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
+            for band in _dcb_bands(chunk, dcb_rows, groups, batch * chunks):
+                _dcb_bwd_kernel[(groups, chunks * band.blocks, batch)](
+                    x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1),
+                    x.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p,
+                    ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
+                    GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
+                )  # fmt: skip
     if uses_group_backward(x, chunk):
         dout_cumsum = group_dc_db(x, B, C, dy, dcb, scan.states, dstates, scan.cumsum, scan.state_scale, dB, dC)
     else:
