@@ -193,14 +193,16 @@ def test_the_mixer_takes_the_fused_path_where_it_applies(device) -> None:
 
 def test_the_recompute_replays_the_scan_and_skips_the_projection(device) -> None:
     """Under a scoped reentrant checkpoint the recompute takes the first pass's scan output and computes no output
-    projection, and every gradient equals the plain checkpoint's bit for bit."""
+    projection, and every gradient equals the plain checkpoint's bit for bit. Each first pass, under no_grad, says its
+    saved state is discarded; each recompute keeps it."""
     mixer, hidden = _lightning_mixer(device)
-    replayed = []
+    replayed, discarded = [], []
     stock = nemotron_h.mamba2_conv_scan
 
-    def spy(*arguments):
+    def spy(*arguments, discards_saved):
         replayed.append(arguments[-1] is not None)
-        return stock(*arguments)
+        discarded.append(discards_saved)
+        return stock(*arguments, discards_saved=discards_saved)
 
     results, products = [], []
     for wrap in (lambda function: function, scoped_checkpoint_func):
@@ -211,6 +213,7 @@ def test_the_recompute_replays_the_scan_and_skips_the_projection(device) -> None
             results.append(_mixer_step(mixer, hidden, wrap(functools.partial(checkpoint, use_reentrant=True))))
         products.append(linear.call_count)
     assert replayed == [False, False, False, True], f"replayed per call: {replayed}"
+    assert discarded == [True, False, True, False], f"saved state discarded per call: {discarded}"
     assert products == [4, 3], f"projections computed per checkpoint: {products}"
     (plain, plain_grads), (replay, replay_grads) = results
     assert torch.equal(plain, replay)

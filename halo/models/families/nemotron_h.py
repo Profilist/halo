@@ -186,9 +186,19 @@ def _replay_slot(owner: object) -> tuple[dict | None, torch.Tensor | None]:
     return None, output
 
 
+def _is_saved_state_discarded(*values) -> bool:
+    """Whether autograd records no graph for a call on ``values``, so no backward reads what it saves: grad off (a
+    reentrant checkpoint's first pass, a no_grad forward) or no tensor among them taking a gradient."""
+    return not (
+        torch.is_grad_enabled() and any(isinstance(value, torch.Tensor) and value.requires_grad for value in values)
+    )
+
+
 def _triton_scan(*arguments):
     cache, output = _replay_slot(_triton_scan)
-    scanned, final_state = mamba2_chunk_scan(*arguments, output=output)
+    scanned, final_state = mamba2_chunk_scan(
+        *arguments, output=output, discards_saved=_is_saved_state_discarded(*arguments)
+    )
     if cache is not None:
         # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
         # the checkpoint's backward again from inside itself.
@@ -318,15 +328,13 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
     batch, length, _ = hidden_states.shape
     projected = mixer.in_proj(hidden_states)
     cache, output = _replay_slot(_fused_forward)
+    parameters = (mixer.conv1d.weight, mixer.conv1d.bias, mixer.A_log, mixer.D, mixer.dt_bias)
     scanned, gate = mamba2_conv_scan(
         projected,
-        mixer.conv1d.weight,
-        mixer.conv1d.bias,
-        mixer.A_log,
-        mixer.D,
-        mixer.dt_bias,
+        *parameters,
         _geometry(mixer),
         output,
+        discards_saved=_is_saved_state_discarded(projected, *parameters),
     )
     if cache is not None:
         # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run

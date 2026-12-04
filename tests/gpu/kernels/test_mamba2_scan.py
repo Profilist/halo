@@ -368,33 +368,73 @@ def test_the_family_dispatch(device) -> None:
 
 def test_the_recompute_replays_the_first_pass(device) -> None:
     """Under a scoped reentrant checkpoint the recompute takes the first pass's output, and every gradient equals the
-    plain checkpoint's bit for bit."""
+    plain checkpoint's and the uncheckpointed layer's bit for bit. Each first pass, under no_grad, says its saved state
+    is discarded (on SM100/SM103 it then launches no C·Bᵀ kernel); each recompute and the uncheckpointed pass keep it."""
     inputs = _inputs(2, 700, _LIGHTNING, 128, initial=False, device=device)
     fixed = {"A": inputs["A"], "D": inputs["D"], "dt_bias": inputs["dt_bias"]}
     options = {"chunk_size": 128, "dt_softplus": True, "dt_limit": (0.0, float("inf")), "return_final_states": False}
     weights = torch.randn_like(inputs["hidden_states"], dtype=torch.float32)
-    replayed = []
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    calls = []
     stock = nemotron_h.mamba2_chunk_scan
+    cb_kernel = mamba2_scan._cb_fwd_kernel
 
-    def spy(*arguments, output=None):
-        replayed.append(output is not None)
-        return stock(*arguments, output=output)
+    class CountedLaunch:
+        def __getitem__(self, grid):
+            calls[-1][2] += 1
+            return cb_kernel[grid]
+
+    def spy(*arguments, output=None, discards_saved):
+        calls.append([output is not None, discards_saved, 0])
+        return stock(*arguments, output=output, discards_saved=discards_saved)
 
     def layer(hidden_states, dt, B, C):
         return nemotron_h._document_chunk_scan(hidden_states, dt, B=B, C=C, initial_states=None, **fixed, **options)
 
+    def uncheckpointed(function, *arguments):
+        return function(*arguments)
+
     results = []
-    for wrap in (lambda function: function, scoped_checkpoint_func):
-        leaves = [inputs[key].detach().clone().requires_grad_(True) for key in ("hidden_states", "dt", "B", "C")]
-        with patch.object(nemotron_h, "mamba2_chunk_scan", spy):
-            output = wrap(functools.partial(checkpoint, use_reentrant=True))(layer, *leaves)
-            (output.float() * weights).sum().backward()
-        results.append((output.detach(), [leaf.grad for leaf in leaves]))
-    assert replayed == [False, False, False, True], f"replayed per call: {replayed}"
-    (plain, plain_grads), (replay, replay_grads) = results
-    assert torch.equal(plain, replay)
-    for name, ours, theirs in zip(("hidden_states", "dt", "B", "C"), replay_grads, plain_grads, strict=True):
-        assert torch.equal(ours, theirs), f"d{name} moved under the replay"
+    for wrap in (uncheckpointed, functools.partial(checkpoint, use_reentrant=True)):
+        for scoped in (False, True):
+            if wrap is uncheckpointed and scoped:
+                continue
+            leaves = [inputs[key].detach().clone().requires_grad_(True) for key in ("hidden_states", "dt", "B", "C")]
+            with (
+                patch.object(nemotron_h, "mamba2_chunk_scan", spy),
+                patch.object(mamba2_scan, "_cb_fwd_kernel", CountedLaunch()),
+            ):
+                output = (scoped_checkpoint_func(wrap) if scoped else wrap)(layer, *leaves)
+                (output.float() * weights).sum().backward()
+            results.append((output.detach(), [leaf.grad for leaf in leaves]))
+    first_pass_launches = 0 if blackwell and mamba2_chunk_group._FORWARD_ENABLED else 1
+    expected = [[False, False, 1], [False, True, first_pass_launches], [False, False, 1]]
+    expected += [[False, True, first_pass_launches], [True, False, 1]]
+    assert calls == expected, f"(replayed, discards saved, C·Bᵀ launches) per call: {calls}"
+    (base, base_grads), *checkpointed = results
+    for output, grads in checkpointed:
+        assert torch.equal(output, base)
+        for name, ours, theirs in zip(("hidden_states", "dt", "B", "C"), grads, base_grads, strict=True):
+            assert torch.equal(ours, theirs), f"d{name} moved under the checkpoint"
+
+
+def test_a_backward_through_a_discarding_pass_raises(device) -> None:
+    """On SM100/SM103 a pass that says its saved state is discarded keeps no C·Bᵀ, so a backward through it refuses to
+    run instead of reading what was never computed."""
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        return
+    inputs = _inputs(1, 300, _LIGHTNING, 128, initial=False, device=device)
+    x = inputs["hidden_states"].detach().clone().requires_grad_(True)
+    output, _ = mamba2_chunk_scan(
+        x, inputs["dt"], inputs["A"], inputs["B"], inputs["C"], 128, inputs["D"], inputs["dt_bias"], None, True,
+        discards_saved=True,
+    )  # fmt: skip
+    try:
+        output.float().sum().backward()
+    except RuntimeError as error:
+        assert "discards_saved=True" in str(error), str(error)
+    else:
+        raise AssertionError("a backward through a discarding pass ran")
 
 
 @gpu_test_main(exact_world_size=1, prefix="mamba2_scan")
@@ -491,6 +531,11 @@ def run(ctx):
     record_check(checks, "the_family_dispatch", lambda: test_the_family_dispatch(device))
     record_check(
         checks, "the_recompute_replays_the_first_pass", lambda: test_the_recompute_replays_the_first_pass(device)
+    )
+    record_check(
+        checks,
+        "a_backward_through_a_discarding_pass_raises",
+        lambda: test_a_backward_through_a_discarding_pass_raises(device),
     )
     return {"checks": checks}
 
