@@ -292,7 +292,8 @@ Hybrid sync, with one EP group:
   (`deferred_grad_reductions`) a backward's end starts nothing: under reentrant checkpointing each nested
   backward fires one layer's hooks, and their buckets reduce beside the layers after it, finished as the
   step's backward returns; outside it, each nested backward reduces its layer's gradients in one collective
-  as it ends. The hooks skip sync while accelerate's `GradientState.sync_gradients` is False (accumulation
+  as it ends. `HALO_GRAD_HOOK_ASYNC=0` has each hook block on its own all-reduce instead. The hooks skip sync
+  while accelerate's `GradientState.sync_gradients` is False (accumulation
   steps). A gradient that accumulates again after its reduce reduces on its own, which the average absorbs,
   being linear in the gradient.
 - **Expert parameters**: the DeepEP backward already aggregates within the EP group, so their sync is a

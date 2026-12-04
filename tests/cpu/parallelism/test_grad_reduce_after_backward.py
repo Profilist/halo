@@ -79,6 +79,27 @@ def _outside_backward_worker(rank: int) -> None:
     torch.testing.assert_close(grad, reference / WORLD_SIZE, rtol=1e-5, atol=1e-5)
 
 
+def _blocking_worker(rank: int) -> None:
+    """``HALO_GRAD_HOOK_ASYNC=0``: the hook's reduce finishes inside the backward, leaving nothing in flight."""
+    in_hook = []
+
+    def hook(p):
+        reduce_grad_after_backward(p.grad, divisor=WORLD_SIZE, fp32=True)
+        in_hook.append((p.grad.clone(), len(grad_reduce._pending_grads), len(grad_reduce._reducing_buckets)))
+
+    weight = torch.nn.Parameter(torch.zeros(WIDTH, WIDTH))
+    weight.register_post_accumulate_grad_hook(hook)
+    x = _rank_input(rank, 0)
+    reference = x.clone()
+    dist.all_reduce(reference)
+    with mock.patch.object(grad_reduce, "GRAD_HOOK_ASYNC", False):
+        (weight * x).sum().backward()
+    ((grad, pending, buckets),) = in_hook
+    assert pending == 0 and buckets == 0, (pending, buckets)
+    torch.testing.assert_close(grad, reference / WORLD_SIZE, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(weight.grad, reference / WORLD_SIZE, rtol=1e-5, atol=1e-5)
+
+
 def _hooked_grads(rank: int, *, buckets: bool, deferred: bool, cap_bytes: int, shared: bool = False):
     """The weights' gradients after a backward of three reentrant checkpoints whose hooks reduce, the sizes of the
     all-reduces it ran, and whether every hooked gradient was empty when the backward returned. Each checkpoint takes
@@ -156,6 +177,10 @@ def test_a_step_that_raises_leaves_no_bucket_behind(monkeypatch):
 
 def test_buckets_reduce_bit_for_bit_in_fewer_collectives():
     run_gloo_ranks(_bucket_worker, WORLD_SIZE)
+
+
+def test_the_overlap_turns_off():
+    run_gloo_ranks(_blocking_worker, WORLD_SIZE)
 
 
 def test_outside_a_backward_the_reduce_finishes_in_place():

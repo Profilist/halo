@@ -23,6 +23,9 @@ BUCKET_MAX_INFLIGHT = 2
 # In-backward hook reduces pack into flat buckets of HALO_GRAD_BUCKET_MB, one all-reduce each, instead of one per
 # gradient with its own copy, zero, divide and add.
 GRAD_HOOK_BUCKETS = env_flag("HALO_GRAD_HOOK_BUCKETS", True)
+# The EP router and shared-expert hooks reduce without blocking, overlapping the rest of the backward (on); 0 runs each
+# hook's reduce_grad in place, as before the hooks overlapped.
+GRAD_HOOK_ASYNC = env_flag("HALO_GRAD_HOOK_ASYNC", True)
 # Hook buckets reducing while the next one fills: the hooks hold at most two buckets' worth beyond the gradients.
 HOOK_BUCKETS_IN_FLIGHT = 1
 
@@ -226,13 +229,13 @@ def reduce_grad_after_backward(
     collective overlaps the rest of that backward. What later accumulates into ``grad`` reduces on its own, which the
     sum makes the same. A reentrant checkpoint's backward is a backward of its own. In-flight copies stay within
     ``HALO_GRAD_BUCKET_MB`` (a copy above it alone), the oldest finishing first. Outside a backward, :func:`reduce_grad`
-    itself.
+    itself, as with ``HALO_GRAD_HOOK_ASYNC=0`` everywhere.
 
     Under ``HALO_GRAD_HOOK_BUCKETS`` the copies pack into flat buffers of that size, each reduced in one collective
     once full or as the backward ends (inside :func:`deferred_grad_reductions`, as it exits), with
     :data:`HOOK_BUCKETS_IN_FLIGHT` in flight: the same divides per element, and on two ranks the same sums. Every rank
     must hook the same gradients in the same order, as a bucket's boundaries follow them."""
-    if not in_backward_pass():
+    if not GRAD_HOOK_ASYNC or not in_backward_pass():
         reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
         return
     if GRAD_HOOK_BUCKETS:
