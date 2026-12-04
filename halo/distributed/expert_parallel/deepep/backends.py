@@ -27,6 +27,8 @@ from halo.distributed.expert_parallel.deepep.capacity import (
     reject_oversized_dispatch,
 )
 from halo.distributed.expert_parallel.deepep.settings import (
+    DEEPEP_COMBINE_GRAD_NUM_SMS,
+    DEEPEP_COMBINE_NUM_SMS,
     DEEPEP_DEFAULT_GPU_TIMEOUT_S,
     DEEPEP_DEFAULT_INTERNODE_NUM_SMS,
     DEEPEP_GPU_TIMEOUT_S,
@@ -318,6 +320,9 @@ class _ElasticBackend(DeepEPBackend):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
+        # The forward combine's and its backward's SMs: no routed-expert compute runs beside those two transfers.
+        self._combine_num_sms = 0
+        self._combine_grad_num_sms = 0
         # This forward's agreement: the capacity, which bounds a sync-free receive tighter than the arena's headroom
         # does, whether every rank of the group dispatches the same tokens, and the call digest they all sent.
         self._capacity_needed = 0
@@ -356,6 +361,8 @@ class _ElasticBackend(DeepEPBackend):
         built = self._arena.ensure(target)
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
+        self._combine_num_sms = self._lone_pass_num_sms(DEEPEP_COMBINE_NUM_SMS)
+        self._combine_grad_num_sms = self._lone_pass_num_sms(DEEPEP_COMBINE_GRAD_NUM_SMS)
         if built:
             self._log_built(self._arena.capacity, deterministic)
             if self._needs_pad:
@@ -409,6 +416,13 @@ class _ElasticBackend(DeepEPBackend):
             )
             return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
 
+    def _lone_pass_num_sms(self, requested: int) -> int:
+        """The SMs of a pass no routed-expert compute runs beside: ``requested`` within one NVLink domain; the
+        dispatch's count across domains, whose channel tables it cuts, at 0, or under ``HALO_DEEPEP_NUM_SMS``."""
+        if DEEPEP_NUM_SMS or not requested or self._d.spans_domains:
+            return self._resolved_num_sms
+        return requested
+
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
         mode = "inter-node (Gin)" if d.spans_domains else "intra-node (NVLink)"
@@ -419,7 +433,8 @@ class _ElasticBackend(DeepEPBackend):
         det_info = ", deterministic dispatch" if deterministic else ""
         logger.info(
             f"DeepEP ElasticBuffer ({mode}, {scope}): ep_size={d.ep_size}, hidden={d.hidden_dim}"
-            f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms}{tp_info}"
+            f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms} (combine "
+            f"{self._combine_num_sms}, its backward {self._combine_grad_num_sms}){tp_info}"
             f"{det_info}"
         )
 
@@ -476,14 +491,18 @@ class _ElasticBackend(DeepEPBackend):
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
+            self._pad(x),
+            handle=handle,
+            topk_weights=topk_weights,
+            num_sms=self._combine_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
         )
         return self._slice(combined_x)
 
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, _ = self.buffer.dispatch(
-            self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
+            self._pad(grad_combined_x), handle=handle, num_sms=self._combine_grad_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
 

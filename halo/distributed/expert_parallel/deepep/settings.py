@@ -11,8 +11,13 @@ EP_CAPACITY_DEDUP = env_flag("HALO_EP_CAPACITY_DEDUP", True)
 # ranks on host-blocking collectives. Raise it only for a legitimately skewed phase that can outlast it.
 DEEPEP_DEFAULT_GPU_TIMEOUT_S = 100
 DEEPEP_GPU_TIMEOUT_S = env_positive_int("HALO_DEEPEP_GPU_TIMEOUT_SECONDS", DEEPEP_DEFAULT_GPU_TIMEOUT_S)
-# Dispatch/combine SM count (0 = auto), honoured by both backends.
+# Dispatch/combine SM count (0 = auto), honoured by both backends; set, it overrides every pass's count below.
 DEEPEP_NUM_SMS = env_non_negative_int("HALO_DEEPEP_NUM_SMS", 0)
+# SMs of the forward combine and its backward (the output gradient's dispatch), which no routed-expert compute runs
+# beside, within one NVLink domain on the elastic backend: a transfer alone finishes sooner on more SMs than the
+# automatic count the dispatch and the dispatch's backward keep, which compute shares. 0 takes the dispatch's count.
+DEEPEP_COMBINE_NUM_SMS = env_non_negative_int("HALO_DEEPEP_COMBINE_NUM_SMS", 64)
+DEEPEP_COMBINE_GRAD_NUM_SMS = env_non_negative_int("HALO_DEEPEP_COMBINE_GRAD_NUM_SMS", 64)
 # RDMA queue-pair count (0 = auto); more QPs help the latency-bound all-to-all on EFA Gin. The
 # elastic backend only: V1 takes no per-call QP count, so the legacy backend warns instead.
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
