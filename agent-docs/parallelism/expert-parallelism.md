@@ -494,7 +494,9 @@ The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HA
   the largest and the smallest token count, so whether a call can replay (a sync-free forward every rank runs at the
   same length) is the same on every rank: all of them replay a call or none does, as the gradient hooks reduce what a
   replay returns in another order than an eager backward. A rebuilt arena, a changed capacity or a replaced
-  expert-load counter (held by the key, so no id is reused) drops the graphs on every rank alike.
+  expert-load counter (held by the key, so no id is reused) drops the graphs on every rank alike. A call no rank may
+  replay goes straight to the eager checkpoint, and the forward's later asks (the sync-free and overlap decisions, the
+  dispatch) reuse the first agreement, so a block past the budget costs the host what an unregistered one does.
 - Its ranks agree (`rank_consensus` over the dispatch group) to capture at the same replayable call, as the warm-up
   runs DeepEP's collectives. A capture that raises on any rank leaves every rank on the eager checkpoint, since a
   capture runs no collective; a warm-up that raises ends the run, as its peers wait in the warm-up's collectives.

@@ -490,13 +490,12 @@ class _LayerGraphs:
         return self.hooks
 
     def run_collective(self, call: _Call | None, hooks: CollectiveGraphHooks, eager: Callable[[], torch.Tensor]):
-        """:meth:`run` for a layer running collectives. Its warm-up runs them, so its ranks agree to capture at its
-        :data:`CAPTURE_CALL`-th call that every rank may replay; a call no rank may replay (no grad, off the prepared
-        conditions) is not counted. The hooks reduce the gradients a replay returns in another order than an eager
-        backward does, so a rank falls back alone only where its peers do too (a second forward in flight)."""
+        """:meth:`run` for a layer running collectives, on a call every rank may replay (a call none may, with no grad
+        or off the prepared conditions, runs eagerly before this and is not counted). Its warm-up runs the collectives,
+        so its ranks agree to capture at its :data:`CAPTURE_CALL`-th such call. The hooks reduce the gradients a replay
+        returns in another order than an eager backward does, so a rank falls back alone only where its peers do too (a
+        second forward in flight)."""
         layer = self.layer()
-        if not (self.replayable and torch.is_grad_enabled()):
-            return eager()
         self.calls += 1
         captured = self.captured
         if captured is not None:
@@ -579,9 +578,14 @@ def graphed_checkpoint_func(layer: nn.Module, inner: Callable) -> Callable:
     def graphed(function: Callable, *args, **kwargs):
         graphs = layer._checkpoint_graphs
         hooks = graphs.prepare(args)
-        call = graphs.call(function, args, kwargs)
         if hooks is not None:
+            if not (graphs.replayable and torch.is_grad_enabled()):
+                # No rank replays it (no grad, off the prepared conditions): the eager checkpoint, as an unregistered
+                # layer runs it, with nothing built for a graph.
+                return inner(function, *args, **kwargs)
+            call = graphs.call(function, args, kwargs)
             return graphs.run_collective(call, hooks, functools.partial(inner, function, *args, **kwargs))
+        call = graphs.call(function, args, kwargs)
         if call is None:
             return inner(function, *args, **kwargs)
         return graphs.run(call, inner)

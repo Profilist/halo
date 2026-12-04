@@ -20,7 +20,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.distributed.expert_parallel.deepep.settings import EP_OVERLAP_MIN_TOKENS, EP_WGRAD_OVERLAP
+from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP, EP_OVERLAP_MIN_TOKENS, EP_WGRAD_OVERLAP
 from halo.kernels.deferred_weight_grads import open_weight_grad_window, take_deferred_weight_grads
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
@@ -179,6 +179,9 @@ class DeepEPDispatcher:
         self._noop = self.ep_size <= 1
         self._live = False
         self.backend: DeepEPBackend | None = None
+        # The last agreement and what it was for: (forward generation, tokens, top-k). The layer asks before its
+        # dispatch whether to keep the counts on the device, to overlap and to replay, and the dispatch asks again.
+        self._agreed: tuple[tuple[int, int, int], AgreedDispatch] | None = None
 
         if self._noop:
             if is_global_main_process():
@@ -232,7 +235,7 @@ class DeepEPDispatcher:
                 slot["handle"],
             )
             return (*replayed, slot["recv_counts"])
-        self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+        self.agree_dispatch(x.shape[0], topk_idx.shape[1])
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
             x, topk_idx, topk_weights, self, sync_free
         )
@@ -250,9 +253,17 @@ class DeepEPDispatcher:
 
     def agree_dispatch(self, num_tokens: int, num_topk: int) -> AgreedDispatch:
         """COLLECTIVE over the EP group, once per forward: build or grow the buffer a dispatch of ``num_tokens`` tokens
-        by ``num_topk`` experts takes, as the dispatch does first, and return what every rank agreed on."""
+        by ``num_topk`` experts takes, as the dispatch does first, and return what every rank agreed on. Asked again in
+        the same forward for the same dispatch, with the capacity deduplicated per forward, it answers from the first
+        ask without a second look at the buffer: the per-forward capacity cannot grow it, and every rank asks alike."""
+        key = (capacity_scope.generation, num_tokens, num_topk)
+        agreed = self._agreed
+        if EP_CAPACITY_DEDUP and agreed is not None and agreed[0] == key and agreed[1].buffer is self.backend.buffer:
+            return agreed[1]
         self._ensure_buffer(num_tokens, num_topk)
-        return AgreedDispatch(self.backend.buffer, self.backend.capacity_needed, self.backend.tokens_uniform)
+        answer = AgreedDispatch(self.backend.buffer, self.backend.capacity_needed, self.backend.tokens_uniform)
+        self._agreed = (key, answer)
+        return answer
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         """A sync-free dispatch's received row count, on the device."""
@@ -297,6 +308,7 @@ class DeepEPDispatcher:
         if not self._live:
             return
         self._live = False  # first, against re-entry
+        self._agreed = None
         _live_dispatchers.pop(id(self), None)
         self.backend.destroy(free_buffer=free_buffer)
 
