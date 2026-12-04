@@ -15,7 +15,7 @@ import torch
 import triton
 from torch.utils.checkpoint import checkpoint
 
-from halo.kernels import mamba2_group_backward, mamba2_scan, mamba2_state_walk
+from halo.kernels import mamba2_chunk_group, mamba2_scan, mamba2_state_walk
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -254,7 +254,7 @@ def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, init
             return stock(*arguments)
 
         with (
-            patch.object(mamba2_group_backward, "_ENABLED", enabled),
+            patch.object(mamba2_chunk_group, "_BACKWARD_ENABLED", enabled),
             patch.object(mamba2_scan, "group_dc_db", spy),
         ):
             runs[enabled] = _run(_kernel, inputs, weights, final_weights, 128)
@@ -269,6 +269,38 @@ def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, init
             assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
         else:
             assert torch.equal(grad, base_grads[name]), f"the group backward moved d{name}"
+
+
+def test_the_group_forward_keeps_its_output(device, geometry, batch, length, initial: bool) -> None:
+    """On SM100/SM103 the forward takes the Gluon output kernel, and its output equals the Triton output kernel's
+    within 1e-4 rel L2: both round fp32 sums to bf16, accumulated in another order, so a few elements land one bf16
+    step apart. The final state and every gradient, which it does not reach, are bit-identical."""
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    stock = mamba2_scan.group_chunk_out
+    runs = {}
+    for enabled in (True, False):
+        calls = []
+
+        def spy(*arguments):
+            calls.append(True)
+            return stock(*arguments)
+
+        with (
+            patch.object(mamba2_chunk_group, "_FORWARD_ENABLED", enabled),
+            patch.object(mamba2_scan, "group_chunk_out", spy),
+        ):
+            runs[enabled] = _run(_kernel, inputs, weights, final_weights, 128)
+        assert bool(calls) == (enabled and blackwell), f"group forward on={enabled}: taken {bool(calls)}"
+    (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
+    error = fro_rel_err(output, base_output)
+    log(f"  output vs the Triton output kernel: {error:.2e}")
+    assert error <= 1e-4, f"output: {error:.2e}"
+    assert torch.equal(final, base_final), "the group forward moved the final state"
+    for name, grad in grads.items():
+        assert torch.equal(grad, base_grads[name]), f"the group forward moved d{name}"
 
 
 def test_the_state_walk_reads_any_layout(device) -> None:
@@ -429,17 +461,27 @@ def run(ctx):
             f"the_group_backward_keeps_its_bits[{name}-{batch}x{length}-initial={initial}]",
             functools.partial(test_the_group_backward_keeps_its_bits, device, geometry, batch, length, initial),
         )
+    for name, geometry, batch, length, initial in (
+        ("lightning", _LIGHTNING, 1, 1000, False),
+        ("lightning", _LIGHTNING, 3, 517, True),
+        ("super_vl", _SUPER_VL, 2, 700, False),
+        ("head_dim32", _HEAD_DIM_32, 2, 517, True),
+    ):
+        record_check(
+            checks,
+            f"the_group_forward_keeps_its_output[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(test_the_group_forward_keeps_its_output, device, geometry, batch, length, initial),
+        )
     record_check(
         checks,
         "the_state_walk_keeps_every_bit[lightning-fp16-3x517-initial=True]",
         functools.partial(test_the_state_walk_keeps_every_bit, device, _LIGHTNING, 3, 517, 128, True, torch.float16),
     )
-    for check in (
-        test_the_state_walk_reads_any_layout,
-        test_the_state_walk_keeps_each_row_to_itself,
-        test_the_state_walk_takes_no_empty_rows,
-    ):
-        record_check(checks, check.__name__.removeprefix("test_"), functools.partial(check, device))
+    record_check(checks, "the_state_walk_reads_any_layout", lambda: test_the_state_walk_reads_any_layout(device))
+    record_check(
+        checks, "the_state_walk_keeps_each_row_to_itself", lambda: test_the_state_walk_keeps_each_row_to_itself(device)
+    )
+    record_check(checks, "the_state_walk_takes_no_empty_rows", lambda: test_the_state_walk_takes_no_empty_rows(device))
     record_check(
         checks,
         "repeat_calls_are_identical[lightning-1x2048]",

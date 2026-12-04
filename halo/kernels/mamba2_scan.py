@@ -14,7 +14,13 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
-from halo.kernels.mamba2_group_backward import group_dc_db, group_dcb, uses_group_backward
+from halo.kernels.mamba2_chunk_group import (
+    group_chunk_out,
+    group_dc_db,
+    group_dcb,
+    uses_group_backward,
+    uses_group_forward,
+)
 from halo.kernels.mamba2_state_walk import (
     uses_gradient_walk,
     uses_state_walk,
@@ -1149,6 +1155,8 @@ def chunk_scan_forward(
     saved = SavedChunkScan(dt, cumsum, to_end, state_scale, into, out_of, across, within, cb, states)
     if output is not None:
         return output, final, saved
+    if uses_group_forward(x, chunk):
+        return group_chunk_out(x, B, C, states, dt, cumsum, into, out_of, across, within, D), final, saved
     y = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
     _chunk_out_fwd_kernel[(heads, chunks * (chunk // rows), batch)](
         x, C, cb, states, dt, cumsum, into, out_of, across, within, D, y, length, chunks, heads, groups, x.stride(1),
