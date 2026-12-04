@@ -1,28 +1,35 @@
 """Liger's fused linear cross-entropy without its host sync and chunk loop on short rows
 (``halo/model_loading/liger/cross_entropy.py``): the backward scales its gradients unconditionally with Liger's own
 kernel, never building a device tensor from a host scalar, and the loss runs in as few chunks as the logits budget
-allows, one on a short row."""
+allows, one on a short row. The forward Liger's autograd function reaches is Halo's, which leaves every call it does not
+run to Liger's, and the cross-entropy kernel Liger launches never specializes on the label count."""
 
 import inspect
 
+import liger_kernel.ops.cross_entropy as liger_ce_ops
 import liger_kernel.ops.fused_linear_cross_entropy as liger_flce_ops
 import pytest
 import torch
 import triton
 
+from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import (
     FUSED_LOSS_CHUNK_LOGITS,
     fused_loss_chunk_budget,
-    patch_liger_flce_backward,
+    patch_liger_flce,
 )
 
 
 @pytest.fixture
 def patched(monkeypatch):
-    monkeypatch.setattr(
-        liger_flce_ops, "fused_linear_cross_entropy_backward", liger_flce_ops.fused_linear_cross_entropy_backward
-    )
-    patch_liger_flce_backward()
+    for owner, name in (
+        (liger_flce_ops, "fused_linear_cross_entropy_backward"),
+        (liger_flce_ops, "fused_linear_cross_entropy_forward"),
+        (liger_flce_ops, "liger_cross_entropy_kernel"),
+        (liger_ce_ops, "liger_cross_entropy_kernel"),
+    ):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    patch_liger_flce()
 
 
 class _RecordingMul:
@@ -63,6 +70,67 @@ def test_liger_backward_reaches_the_replacement(patched):
     source = inspect.getsource(liger_flce_ops.LigerFusedLinearCrossEntropyFunction.backward)
     assert "fused_linear_cross_entropy_backward(" in source
     assert liger_flce_ops.fused_linear_cross_entropy_backward.__module__ == "halo.model_loading.liger.cross_entropy"
+
+
+def test_liger_forward_and_kernel_reach_the_replacements(patched):
+    source = inspect.getsource(liger_flce_ops.LigerFusedLinearCrossEntropyFunction.forward)
+    assert "fused_linear_cross_entropy_forward(" in source
+    assert liger_flce_ops.fused_linear_cross_entropy_forward is cross_entropy._fused_loss_forward
+    assert liger_flce_ops.liger_cross_entropy_kernel is cross_entropy._CROSS_ENTROPY_KERNEL
+    assert liger_ce_ops.liger_cross_entropy_kernel is cross_entropy._CROSS_ENTROPY_KERNEL
+
+
+def test_the_kernel_never_specializes_on_the_label_count():
+    kernel = cross_entropy._CROSS_ENTROPY_KERNEL
+    assert (
+        kernel.fn.__module__ == "liger_kernel.ops.cross_entropy" and kernel.fn.__name__ == "liger_cross_entropy_kernel"
+    )
+    assert [p.name for p in kernel.params if p.do_not_specialize] == ["n_non_ignore", "sum_non_ignore_weight"]
+
+
+class _CudaOperand:
+    """What the forward's gate reads off a CUDA operand."""
+
+    is_cuda = True
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+
+    def dim(self) -> int:
+        return 2
+
+
+_RUNS_ITSELF = {"_input": _CudaOperand(), "weight": _CudaOperand(), "reduction": "sum", "accum_dtype": None}
+
+
+def test_a_plain_cuda_loss_runs_on_the_labelled_rows():
+    assert cross_entropy._takes_labelled_rows(dict(_RUNS_ITSELF))
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"reduction": "none"},
+        {"ce_weight": torch.ones(5)},
+        {"return_z_loss": True},
+        {"use_token_scaling": True},
+        {"bias": torch.zeros(5)},
+        {"token_grad_output": torch.ones(3)},
+        {"compute_gradients": False},
+        {"_input": torch.zeros(3, 4), "weight": torch.zeros(5, 4)},
+    ],
+    ids=["reduction_none", "ce_weight", "z_loss", "token_scaling", "bias", "token_grad", "deferred", "cpu"],
+)
+def test_calls_halo_does_not_run_go_to_liger(monkeypatch, override):
+    options = {**_RUNS_ITSELF, **override}
+    assert not cross_entropy._takes_labelled_rows(options)
+    seen = []
+    monkeypatch.setattr(cross_entropy, "_LIGER_FLCE_FORWARD", lambda **kwargs: seen.append(kwargs) or "liger")
+    assert cross_entropy._fused_loss_forward(**options) == "liger" and seen == [options]
+
+
+def test_the_knob_sends_every_call_to_liger(monkeypatch):
+    monkeypatch.setattr(cross_entropy, "SKIP_UNLABELLED_ROWS", False)
+    assert not cross_entropy._takes_labelled_rows(dict(_RUNS_ITSELF))
 
 
 def _liger_chunk_size(rows: int, vocab: int, hidden: int, chunk_mem_const: int) -> int:

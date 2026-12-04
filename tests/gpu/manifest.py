@@ -609,9 +609,11 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_fused_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_moe_gate_scale.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
+    "kernels/test_moe_topk_select.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_row_pad.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "ep", "moe"), timeout=600),
     "kernels/test_linear_fp32.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600),
     "kernels/test_liger_flce_short_rows.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_liger_flce_labelled_rows.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_hyper_connection_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "deepseek_v4", "glm5"), timeout=900
     ),
@@ -670,6 +672,7 @@ MANIFEST: dict[str, TestSpec] = {
     "models/test_nemotron_h_checkpoint_graphs.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600
     ),
+    "models/test_nemotron_h_fused_mlp.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stage_once.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stream_safety.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),

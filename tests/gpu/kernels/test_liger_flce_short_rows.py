@@ -7,7 +7,7 @@ import liger_kernel.ops.fused_linear_cross_entropy as liger_flce_ops
 import torch
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 
-from halo.model_loading.liger.cross_entropy import fused_loss_chunk_budget, patch_liger_flce_backward
+from halo.model_loading.liger.cross_entropy import fused_loss_chunk_budget, patch_liger_flce
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
@@ -53,7 +53,7 @@ def test_backward_matches_liger_without_a_sync() -> None:
     for grad_scale in (1.0, 1 / 977):
         liger_flce_ops.fused_linear_cross_entropy_backward = LIGER_BACKWARD
         expected = _loss_and_grads(hidden, weight, target, 1, grad_scale)
-        patch_liger_flce_backward()
+        patch_liger_flce()
         got = _loss_and_grads(hidden, weight, target, 1, grad_scale, sync_free_backward=True)
         for a, b in zip(expected, got, strict=True):
             assert torch.equal(a, b), f"grad_output {grad_scale}: the replaced backward scaled differently"

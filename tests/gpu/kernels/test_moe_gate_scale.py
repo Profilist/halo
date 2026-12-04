@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """The routing-weight kernels match an fp64 reference, forward and backward: ``w * act(h)`` with ``act`` the identity
-or ReLU², the activation's gradient and the weight's, at the run dtypes, on row-strided operands and every row count."""
+or ReLU², the activation's gradient and the weight's, at the run dtypes, on row-strided operands and every row count.
+Without a weight, ReLU² alone has torch's ``square(relu(x))`` bits both ways, NaN, infinities and signed zeros included,
+on every row count from one compile."""
 
 import torch
 import torch.nn.functional as F
@@ -120,6 +122,7 @@ def test_device_rows_skip_the_padding() -> None:
         width,
         width,
         RELU_SQUARED=True,
+        HAS_WEIGHTS=True,
         ROWS=moe_gate_scale._ROWS,
         BLOCK_M=moe_gate_scale._BLOCK_M,
         DEVICE_ROWS=True,
@@ -127,6 +130,42 @@ def test_device_rows_skip_the_padding() -> None:
     assert torch.equal(out[live:], marker), "a padding row was written"
     unit = gate_scaled(hidden, torch.ones(rows, device="cuda"), relu_squared=True, rows=count)
     assert torch.equal(_bits(unit[:live]), _bits(torch.square(F.relu(hidden[:live])))), "unit weights are not ReLU2"
+
+
+def test_relu_squared_has_torchs_bits(dtype, rows, width) -> None:
+    """Forward and backward against the eager two-op form, on a row-strided input holding every special value."""
+    generator = torch.Generator(device="cuda").manual_seed(rows + width)
+    wide = torch.randn(rows, width + 32, generator=generator, device="cuda", dtype=dtype)
+    if rows:
+        wide[0, :6] = torch.tensor([float("nan"), float("inf"), float("-inf"), -0.0, 0.0, -1e-30], dtype=dtype)
+    grad = torch.randn(rows, width, generator=generator, device="cuda", dtype=dtype)
+    if rows:
+        grad[0, :6] = -1.0
+    results = []
+    for act in (moe_gate_scale.relu_squared, lambda h: torch.square(F.relu(h))):
+        hidden = wide[:, :width].detach().clone().requires_grad_(True)
+        out = act(hidden)
+        out.backward(grad)
+        results.append((out, hidden.grad))
+    for got, want in zip(*results, strict=True):
+        assert got.dtype == want.dtype and torch.equal(_bits(got), _bits(want)), "ReLU² differs from torch's bits"
+
+
+def test_relu_squared_compiles_once() -> None:
+    kernels = (moe_gate_scale._gate_scale_fwd_kernel, moe_gate_scale._gate_scale_bwd_kernel)
+    device = torch.cuda.current_device()
+
+    def run(rows: int) -> None:
+        hidden = torch.randn(rows, 3712, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        moe_gate_scale.relu_squared(hidden).sum().backward()
+
+    for kernel in kernels:
+        kernel.device_caches.clear()
+    run(16)
+    warm = [len(kernel.device_caches[device][0]) for kernel in kernels]
+    for rows in (1, 3, 17, 8192, 49152):
+        run(rows)
+    assert [len(kernel.device_caches[device][0]) for kernel in kernels] == warm, "a row count compiled a new binary"
 
 
 @gpu_test_main(exact_world_size=1, prefix="moe_gate_scale", partial_state=False)
@@ -143,6 +182,14 @@ def run(ctx) -> dict:
     record_check(checks, "takes_row_strided_operands", test_takes_row_strided_operands)
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(checks, "device_rows_skip_the_padding", test_device_rows_skip_the_padding)
+    for dtype in (torch.bfloat16, torch.float32):
+        for rows, width in ((49152, 3712), (37, 100), (0, 3712)):
+            record_check(
+                checks,
+                f"relu_squared_has_torchs_bits[{dtype}-{rows}x{width}]",
+                lambda: test_relu_squared_has_torchs_bits(dtype, rows, width),
+            )
+    record_check(checks, "relu_squared_compiles_once", test_relu_squared_compiles_once)
     return {"checks": checks}
 
 

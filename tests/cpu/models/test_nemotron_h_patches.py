@@ -50,6 +50,7 @@ _STOCK_ATTRIBUTES = {
     (_SCALE, "__init__"): _SCALE.__init__,
     (nemotron_modeling.NemotronHAttention, "__init__"): nemotron_modeling.NemotronHAttention.__init__,
     (nemotron_modeling.NemotronHMLP, "__init__"): nemotron_modeling.NemotronHMLP.__init__,
+    (nemotron_modeling.NemotronHMLP, "forward"): nemotron_modeling.NemotronHMLP.forward,
     (nemotron_modeling.NemotronHMoE, "__init__"): nemotron_modeling.NemotronHMoE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
@@ -306,6 +307,27 @@ def test_without_its_markers_the_row_crosses(patched):
 def test_upstreams_scan_crosses_under_the_same_markers(stock):
     """The conv keeps the row apart and upstream's scan swallows ``seq_idx``, so only the patch isolates it."""
     assert _row_vs_alone(_crossing_model(), _packed_row(_LENGTHS), _LENGTHS) > _CROSSED
+
+
+def test_a_relu2_mlp_takes_the_kernel_between_its_projections(patched, monkeypatch):
+    """The kernel's call stands where upstream's relu2 stood, the projections untouched; off CUDA, upstream's forward."""
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    torch.manual_seed(0)
+    mlp = nemotron_modeling.NemotronHMLP(config, intermediate_size=24)
+    assert mlp._relu_squared
+    x = torch.randn(2, 5, config.hidden_size)
+    stock = mlp.down_proj(torch.square(F.relu(mlp.up_proj(x))))
+    assert torch.equal(mlp(x), stock)
+    calls = []
+
+    def recorded(hidden):
+        calls.append(hidden.shape)
+        return torch.square(F.relu(hidden))
+
+    monkeypatch.setattr(nemotron_h, "relu_squared", recorded)
+    monkeypatch.setattr(nemotron_h, "_takes_relu_squared_kernel", lambda module, hidden: True)
+    assert torch.equal(mlp(x), stock)
+    assert calls == [torch.Size([10, 24])]
 
 
 def test_a_packed_row_under_reentrant_checkpointing_matches_the_plain_row(patched):

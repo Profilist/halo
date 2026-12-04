@@ -10,6 +10,7 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.fp32_matmul import linear_fp32, replayed_linear_fp32_columns
+from halo.kernels.moe_topk_select import supports_topk_select, topk_select
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 
@@ -141,8 +142,13 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         return router_logits.sigmoid()
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select on the biased scores; weights read the unbiased ones."""
+        """Select on the biased scores; weights read the unbiased ones. Plain top-k selects in one kernel
+        (:func:`topk_select`), the same indices in the same order as the torch selection."""
         scores = self._routing_scores(router_logits)
+        if self.n_group == 1 and supports_topk_select(scores, self.top_k):
+            indices = topk_select(scores.detach(), self.top_k, self._selection_biases(scores))
+            indices = self._apply_routing_replay(indices)
+            return indices, self._selected_gate_weights(scores.gather(1, indices))
         return self._group_limited_topk(self._selection_scores(scores), scores)
 
     def _group_limited_topk(

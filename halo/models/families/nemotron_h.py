@@ -17,6 +17,8 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.env import env_flag
+from halo.kernels.fp32_matmul import warm_replayed_linear_fp32_columns
+from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.gated_rms_norm import gated_rms_norm
 from halo.kernels.mamba2_mixer import (
     Mamba2Geometry,
@@ -25,6 +27,8 @@ from halo.kernels.mamba2_mixer import (
     warm_mamba2_conv_scan,
 )
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
+from halo.kernels.moe_gate_scale import relu_squared, warm_relu_squared
+from halo.kernels.moe_topk_select import warm_topk_select
 from halo.kernels.residual_rms_norm import residual_rms_norm, supports_residual_rms_norm, warm_residual_rms_norm
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.checkpoint_graphs import CollectiveGraphHooks, register_graph_safe_layer
@@ -156,6 +160,10 @@ def replays_scan_output() -> bool:
 
 def uses_block_norm_kernel() -> bool:
     return env_flag("HALO_NEMOTRON_H_BLOCK_NORM", True)
+
+
+def uses_mlp_relu_squared_kernel() -> bool:
+    return env_flag("HALO_NEMOTRON_H_MLP_RELU2", True)
 
 
 def _replay_slot(owner: object) -> tuple[dict | None, torch.Tensor | None]:
@@ -488,6 +496,58 @@ def warm_block_norm_kernels(model: nn.Module) -> None:
                 warm_residual_rms_norm(device, dtype, hidden)
 
 
+def _takes_relu_squared_kernel(mlp: nn.Module, hidden: torch.Tensor) -> bool:
+    """A relu2 MLP's CUDA up projection with autocast off, whose torch relu2 returns the input's dtype."""
+    return (
+        mlp._relu_squared
+        and hidden.is_cuda
+        and uses_mlp_relu_squared_kernel()
+        and not torch.is_autocast_enabled(hidden.device.type)
+    )
+
+
+def _patch_mlp() -> None:
+    """The MLP's relu2 (a block's own and a MoE's shared expert) in one kernel each way with torch's bits, where the eager
+    form launches two forward and three backward kernels over the ``[tokens, intermediate]`` plane."""
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    original_init = mlp_cls.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self._relu_squared = is_relu_squared_activation(self.act_fn)
+
+    @functools.wraps(mlp_cls.forward)
+    def forward(self, x):
+        hidden = self.up_proj(x)
+        if _takes_relu_squared_kernel(self, hidden):
+            return self.down_proj(relu_squared(hidden.reshape(-1, hidden.shape[-1])).view(hidden.shape))
+        return self.down_proj(self.act_fn(hidden))
+
+    mlp_cls.__init__ = __init__
+    patch_layer_forward(mlp_cls, forward)
+
+
+def warm_moe_kernels(model: nn.Module) -> None:
+    """Compile the kernels of each CUDA MoE of ``model`` the EP layer runs (its router's top-k selection and the sparse
+    backward of its replayed logits) and of each relu2 MLP, in every dtype it can compute in, so no step compiles one.
+    Rank-local, no collective."""
+    for module in model.modules():
+        if isinstance(module, nemotron_modeling.NemotronHTopkRouter) and module.weight.device.type == "cuda":
+            device = module.weight.device
+            warm_topk_select(module.num_experts, module.top_k, (1, 2), device)
+            for dtype in _compute_dtypes(module.weight.dtype):
+                warm_replayed_linear_fp32_columns(module.hidden_dim, module.num_experts, module.top_k, device, dtype)
+        if (
+            isinstance(module, nemotron_modeling.NemotronHMLP)
+            and module._relu_squared
+            and module.up_proj.weight.device.type == "cuda"
+            and uses_mlp_relu_squared_kernel()
+        ):
+            for dtype in _compute_dtypes(module.up_proj.weight.dtype):
+                warm_relu_squared(module.intermediate_size, module.up_proj.weight.device, dtype)
+
+
 def _install_output_projection_at_init(owner: type, attr: str) -> None:
     original_init = owner.__init__
 
@@ -633,6 +693,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
     )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
     verify_upstream_parameters(nemotron_modeling.NemotronHMoE.__init__, ("self", "config", "layer_idx"), patch)
     verify_upstream_parameters(
         nemotron_modeling.NemotronHBlock.forward,
@@ -646,12 +707,14 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_gated_norm()
     _patch_output_projections()
+    _patch_mlp()
     _patch_block()
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels)
     register_kernel_warmup(warm_block_norm_kernels)
+    register_kernel_warmup(warm_moe_kernels)
     if is_global_main_process():
         scan = "on the Triton kernels" if uses_mamba2_kernels() else "per group in fp32"
         logger.info(
