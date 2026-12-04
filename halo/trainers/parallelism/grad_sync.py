@@ -19,11 +19,17 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.parallelism import grad_clipping
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled, stepped_param_ids
 
 logger = logging.getLogger(__name__)
+
+# With one EP group, a power-of-two expert divide folds into AdamWBF16's scale instead of a div_ over every expert
+# gradient (on); 0 runs the div_.
+EP_FOLD_EXPERT_DIVIDE = env_flag("HALO_EP_FOLD_EXPERT_DIVIDE", True)
 
 
 def register_grad_sync_step_hook(
@@ -183,14 +189,17 @@ class GradientSyncMixin:
             )
         # Classified once per wrap, as the walk over every parameter costs milliseconds of host time a step, and again
         # when a parameter starts or stops training (a callback freezing one), which one pass over them reads.
-        params = self._memoized_param_ids(
-            "deferred_sweep_params", lambda: tuple(p for _name, p in self._top_level_model().named_parameters())
-        )
-        trains = bytes(map(attrgetter("requires_grad"), params))
-        memo = self._param_id_caches.get("deferred_sweep")
-        if memo is None or memo[0] != trains:
-            memo = self._param_id_caches["deferred_sweep"] = (trains, self._classify_deferred_params(ep_cfg))
-        expert_params, world_params, replica_params = memo[1]
+        if grad_clipping.EP_CLIP_HOST_CACHE:
+            params = self._memoized_param_ids(
+                "deferred_sweep_params", lambda: tuple(p for _name, p in self._top_level_model().named_parameters())
+            )
+            trains = bytes(map(attrgetter("requires_grad"), params))
+            memo = self._param_id_caches.get("deferred_sweep")
+            if memo is None or memo[0] != trains:
+                memo = self._param_id_caches["deferred_sweep"] = (trains, self._classify_deferred_params(ep_cfg))
+            expert_params, world_params, replica_params = memo[1]
+        else:
+            expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
@@ -203,7 +212,7 @@ class GradientSyncMixin:
             # grads train with; a power-of-two divide folds into the optimizer's scale bit for bit instead.
             stepped = [param for param in expert_params if param.grad is not None]
             optimizer = _find_grad_divide_optimizer(self, stepped)
-            if optimizer is not None and expert_divisor & (expert_divisor - 1) == 0:
+            if EP_FOLD_EXPERT_DIVIDE and optimizer is not None and expert_divisor & (expert_divisor - 1) == 0:
                 optimizer.defer_grad_divide(stepped, expert_divisor)
                 return expert_divisor
             for param in stepped:

@@ -162,12 +162,16 @@ def _in_reentrant_recompute() -> bool:
     return scope is not None and scope.is_recompute and scope.is_reentrant
 
 
-def _projects_graph_only(linear: nn.Module) -> bool:
+def _projects_graph_only(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Autocast, or operands of two dtypes, would have the product cast them, which the graph-only backward multiplies
+    as stored."""
     return (
         _in_reentrant_recompute()
         and type(linear).forward is nn.Linear.forward
         and linear.bias is None
         and not (linear._forward_hooks or linear._forward_pre_hooks)
+        and hidden_states.dtype == linear.weight.dtype
+        and not torch.is_autocast_enabled(hidden_states.device.type)
     )
 
 
@@ -176,13 +180,13 @@ def output_projection(linear: nn.Module, hidden_states: torch.Tensor) -> torch.T
     through value-free ops only (a residual add). In the recompute of a reentrant checkpoint the backward reads that
     output's graph and never its value, so a bias-free, hook-free ``nn.Linear`` there returns an unwritten tensor
     carrying its backward, and the product is not computed."""
-    if _projects_graph_only(linear):
+    if _projects_graph_only(linear, hidden_states):
         return _GraphOnlyLinear.apply(hidden_states, linear.weight)
     return linear(hidden_states)
 
 
 def _output_projection_forward(linear: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
-    if _projects_graph_only(linear):
+    if _projects_graph_only(linear, hidden_states):
         return _GraphOnlyLinear.apply(hidden_states, linear.weight)
     return nn.Linear.forward(linear, hidden_states)
 

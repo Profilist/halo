@@ -106,6 +106,18 @@ def test_off_a_dispatch_group_or_under_low_precision_the_output_is_computed(fami
         assert torch.equal(unused[name], grad), name
 
 
+@pytest.mark.parametrize("family", ("qwen3_moe", "nemotron_h"))
+def test_the_skip_turns_off(monkeypatch, family):
+    """``HALO_EP_RECOMPUTE_OUTPUT_SKIP=0``: an unused output is computed, and every gradient is the computed path's."""
+    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", False)
+    layer = _layer(family, "ep2", "defaults")
+    computed_gemms, computed = _run(layer, output_unused=False, dtype=torch.float32)
+    unused_gemms, unused = _run(layer, output_unused=True, dtype=torch.float32)
+    assert unused_gemms == computed_gemms
+    for name, grad in computed.items():
+        assert torch.equal(unused[name], grad), name
+
+
 def test_an_fp32_expert_bias_leaves_the_unused_output_at_the_run_dtype():
     """GptOss under fp32_experts keeps fp32 bias masters, which would widen the output; the combine's gradient takes its
     dtype, and with it the unpermute's backward would launch a binary the warm-up never built."""

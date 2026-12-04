@@ -12,8 +12,14 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
+from halo.env import env_flag
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+# The EP clip and grad sweep keep the parameters' structural facts once per wrap: the sweep's split, the FSDP norm's
+# group, the optimizer's parameter ids (on). 0 builds them again every step and reads gradient presence for the
+# deferring-optimizer check, as before.
+EP_CLIP_HOST_CACHE = env_flag("HALO_EP_CLIP_HOST_CACHE", True)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -72,6 +78,8 @@ def scale_shards_to_max_norm_(
 def stepped_param_ids(trainer, optimizer) -> set[int]:
     """Ids of every parameter ``optimizer`` steps, memoized on ``trainer`` per optimizer object and parameter count,
     which a group added later changes: the walk is host time on every step's critical path."""
+    if not EP_CLIP_HOST_CACHE:
+        return {id(p) for group in optimizer.param_groups for p in group["params"]}
     count = sum(len(group["params"]) for group in optimizer.param_groups)
     cached, cached_count, ids = getattr(trainer, "_stepped_param_ids_of", (None, 0, None))
     if cached is not optimizer or cached_count != count:
@@ -168,7 +176,7 @@ class GradientClippingMixin:
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
         # Equal parameter sets have equal subsets with gradients: only differing sets read gradient presence.
-        if {id(p) for p in params} == stepped_param_ids(self, optimizer):
+        if EP_CLIP_HOST_CACHE and {id(p) for p in params} == stepped_param_ids(self, optimizer):
             return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
@@ -189,7 +197,11 @@ class GradientClippingMixin:
             )
         elif self._fsdp_wrapped:
             fsdp_norm_sq = local_grad_norm_sq(shards["fsdp_full"], device=device)
-            group = self._memoized_param_ids("fsdp_norm_group", self._fsdp_norm_group)
+            group = (
+                self._memoized_param_ids("fsdp_norm_group", self._fsdp_norm_group)
+                if EP_CLIP_HOST_CACHE
+                else self._fsdp_norm_group()
+            )
             dist.all_reduce(fsdp_norm_sq, op=dist.ReduceOp.SUM, group=group)
             total_norm_sq = total_norm_sq + fsdp_norm_sq
 

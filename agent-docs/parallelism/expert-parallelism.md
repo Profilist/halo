@@ -292,7 +292,8 @@ Hybrid sync, with one EP group:
   (`deferred_grad_reductions`) a backward's end starts nothing: under reentrant checkpointing each nested
   backward fires one layer's hooks, and their buckets reduce beside the layers after it, finished as the
   step's backward returns; outside it, each nested backward reduces its layer's gradients in one collective
-  as it ends. The hooks skip sync while accelerate's `GradientState.sync_gradients` is False (accumulation
+  as it ends. `HALO_GRAD_HOOK_ASYNC=0` has each hook block on its own all-reduce instead. The hooks skip sync
+  while accelerate's `GradientState.sync_gradients` is False (accumulation
   steps). A gradient that accumulates again after its reduce reduces on its own, which the average absorbs,
   being linear in the gradient.
 - **Expert parameters**: the DeepEP backward already aggregates within the EP group, so their sync is a
@@ -418,8 +419,9 @@ GEMM on it) and no weighted gather in the recompute. The routing weight's gradie
 kernel, `⟨∂L/∂(w·a), a⟩`; on the [quack expert FFN](../optimization/grouped-gemm.md#the-quack-expert-ffn) the
 recompute runs the up projection alone and the backward's epilogue reduces it. The loss is unchanged, since the original pass computes the output as before, and
 gradients move only by where bf16 rounds the weight. The per-expert loop, `ep_size` 1, low precision (whose
-quantized down projection would round the moved weight into its input) and a non-reentrant recompute (which
-refills the original graph's saved tensors in order and must retrace it) compute the output as before.
+quantized down projection would round the moved weight into its input), a non-reentrant recompute (which
+refills the original graph's saved tensors in order and must retrace it) and `HALO_EP_RECOMPUTE_OUTPUT_SKIP=0`
+compute the output as before.
 `test_ep_recompute_skips_unused_output.py` holds the loss and every gradient to the same step without
 checkpointing on Nemotron-H, Qwen3 and GptOss, counts the skipped GEMMs, and drops the weight's gradient as its
 negative control. On one B200, a Lightning layer's expert compute (original pass, recompute and backward) runs

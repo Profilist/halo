@@ -121,7 +121,7 @@ class _ReplayedLinearFp32Columns(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad: torch.Tensor):
         x, weight, columns = ctx.saved_tensors
-        full = grad.new_zeros(x.shape[0], weight.shape[0]).scatter_(1, columns, grad)
+        full = grad.new_zeros(x.shape[0], weight.shape[0]).scatter_add_(1, columns, grad)
         needs_x, needs_weight = ctx.needs_input_grad[:2]
         if _takes_tensor_cores(x, weight):
             grad_x, grad_weight = _linear_fp32_grads(full, x, weight, needs_x, needs_weight)

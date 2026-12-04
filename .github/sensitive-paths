@@ -22,7 +22,13 @@ halo/kernels/lowp/spec.py
 halo/kernels/logprobs.py
 halo/kernels/head_logprobs.py
 halo/kernels/fp32_matmul.py
+halo/kernels/moe_expert_ffn.py
+halo/kernels/moe_gate_scale.py
+halo/kernels/row_pad.py
+halo/kernels/deferred_weight_grads.py
+halo/kernels/quack_if_rewrite.py
 halo/models/gradient_checkpointing.py
+halo/models/checkpoint_graphs.py
 halo/models/moe/**
 halo/models/mtp/**
 halo/model_loading/parallel/**

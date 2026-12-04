@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32, to_autocast_dtype
+from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32, replayed_linear_fp32_columns, to_autocast_dtype
 from halo.models.attention import tree_sparse
 from halo.models.attention.sdpa_flex_sliding import _Fp32ScoreMatmul
 from halo.models.attention.tree_sparse import _SparseLatentAttention
@@ -190,6 +190,21 @@ def test_to_autocast_dtype_casts_what_autocast_casts():
     assert kept is double and autocast_out.dtype == torch.float64, "autocast leaves fp64 alone"
     off_single, off_double = to_autocast_dtype(single, double)
     assert off_single is single and off_double is double
+
+
+def test_replayed_columns_sum_the_gradient_of_a_repeated_column():
+    """A replayed routing mask is never checked for repeats: a column picked twice in a row takes both gradients, as
+    the full product's gather would."""
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(4, 8, generator=generator, requires_grad=True)
+    weight = torch.randn(5, 8, generator=generator, requires_grad=True)
+    columns = torch.tensor([[0, 0], [1, 2], [3, 3], [4, 1]])
+    grad = torch.randn(4, 2, generator=generator)
+    expected = torch.autograd.grad(F.linear(x, weight).gather(1, columns), (x, weight), grad)
+    values = F.linear(x, weight).gather(1, columns).detach()
+    replayed = torch.autograd.grad(replayed_linear_fp32_columns(x, weight, columns, values), (x, weight), grad)
+    for got, want in zip(replayed, expected, strict=True):
+        torch.testing.assert_close(got, want)
 
 
 if __name__ == "__main__":
