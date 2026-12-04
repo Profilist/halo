@@ -18,6 +18,7 @@ from torch.autograd.function import once_differentiable
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.kernels.row_sum import row_sum, uses_row_sum
 from halo.models.checkpoint_graphs import admits_checkpoint_graphs, graphed_checkpoint_func
 
 logger = logging.getLogger(__name__)
@@ -203,6 +204,9 @@ def output_sum(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
     backward when the terms match in shape and dtype."""
     if _in_reentrant_recompute() and first.shape == second.shape and first.dtype == second.dtype:
         return _GraphOnlySum.apply(first, second)
+    # A row-strided term (an EP combine's view of its padded transport buffer) sums in one pass.
+    if uses_row_sum(first, second):
+        return row_sum(first, second)
     return first + second
 
 
