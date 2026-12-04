@@ -14,6 +14,8 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
+from halo.kernels.mamba2_state_walk import uses_state_walk, walk_chunk_states, warm_state_walk
+
 _DOT_DTYPES = (torch.bfloat16, torch.float16)
 # The smallest side ``tl.dot`` takes, and the chunks, heads and states the pinned tiles hold.
 _MIN_DOT = 16
@@ -1122,18 +1124,21 @@ def chunk_scan_forward(
         C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
         STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
     )  # fmt: skip
-    states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
-    _chunk_state_fwd_kernel[(heads, chunks, batch)](
-        x, B, state_scale, states, length, chunks, heads, x.stride(1), x.stride(2), B.stride(1), B.stride(2),
-        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-        BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
-    )  # fmt: skip
-    final = torch.empty(batch, heads, head_dim, state, **fp32)
-    size = head_dim * state
-    _state_passing_fwd_kernel[(triton.cdiv(size, tiles.passing_block), heads, batch)](
-        states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size, BLOCK=tiles.passing_block,
-        HAS_INITIAL=initial_states is not None, num_warps=tiles.passing_warps, num_stages=1,
-    )  # fmt: skip
+    if uses_state_walk(x, B, chunk):
+        states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
+    else:
+        states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+        _chunk_state_fwd_kernel[(heads, chunks, batch)](
+            x, B, state_scale, states, length, chunks, heads, x.stride(1), x.stride(2), B.stride(1), B.stride(2),
+            HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
+            BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+        )  # fmt: skip
+        final = torch.empty(batch, heads, head_dim, state, **fp32)
+        size = head_dim * state
+        _state_passing_fwd_kernel[(triton.cdiv(size, tiles.passing_block), heads, batch)](
+            states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size, BLOCK=tiles.passing_block,
+            HAS_INITIAL=initial_states is not None, num_warps=tiles.passing_warps, num_stages=1,
+        )  # fmt: skip
     saved = SavedChunkScan(dt, cumsum, to_end, state_scale, into, out_of, across, within, cb, states)
     if output is not None:
         return output, final, saved
@@ -1363,7 +1368,8 @@ def warm_mamba2_scan_kernels(
     device: torch.device, dtype: torch.dtype, heads: int, head_dim: int, groups: int, state: int, chunk_size: int
 ) -> None:
     """Compile every forward and backward kernel for one layer geometry, with and without an entering state, on ragged
-    two-chunk rows, one row and as many as the dCB kernel's bands take, so no step compiles one. Rank-local."""
+    two-chunk rows, one row and as many as the dCB kernel's bands take, and the state walk, so no step compiles one.
+    Rank-local."""
     length = chunk_size + chunk_size // 2 + 1
     banded_rows = triton.cdiv(_BANDED_PROGRAMS, groups * 2)
     for batch, initial in ((1, False), (1, True), (banded_rows, False)):
@@ -1379,3 +1385,4 @@ def warm_mamba2_scan_kernels(
         y, final = mamba2_chunk_scan(x, dt, A, B, C, chunk_size, D, dt_bias, entering, True)
         leaves = [x, dt, A, B, C, D, dt_bias] + ([entering] if initial else [])
         torch.autograd.grad((y.float().sum() + final.sum()) if initial else y.float().sum(), leaves)
+    warm_state_walk(device, dtype, heads, head_dim, groups, state, chunk_size)

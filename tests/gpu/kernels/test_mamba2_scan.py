@@ -3,7 +3,8 @@
 geometries and on ragged lengths, with and without an entering state, and under decays whose prefix sums dwarf their
 segment sums; repeat calls bit-identical and finite; the load-time warm-up compiling every kernel a short and a banded
 row take; the Nemotron-H dispatch taking the kernel for bf16 and the fp32 body for fp32; and a scoped checkpoint's
-recompute replaying the first pass's output to the same gradients."""
+recompute replaying the first pass's output to the same gradients; on Blackwell the forward's state walk giving the
+same bits as the Triton chunk-state and state-passing kernels."""
 
 import functools
 import os
@@ -14,7 +15,7 @@ import torch
 import triton
 from torch.utils.checkpoint import checkpoint
 
-from halo.kernels import mamba2_scan
+from halo.kernels import mamba2_scan, mamba2_state_walk
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -137,9 +138,10 @@ def test_repeat_calls_are_identical(device, geometry, batch, length) -> None:
             assert torch.equal(grad, first_grads[name]), f"d{name} changed between identical calls"
 
 
-def _compiled_kernels(module) -> int:
+def _compiled_kernels(*modules) -> int:
     return sum(
         len(cache[0])
+        for module in modules
         for value in vars(module).values()
         if isinstance(value, triton.runtime.JITFunction)
         for cache in value.device_caches.values()
@@ -151,13 +153,46 @@ def test_the_warm_up_covers_every_band(device) -> None:
     compile no kernel: a compile inside a step stalls every rank at its next collective."""
     heads, head_dim, groups, state = _LIGHTNING
     warm_mamba2_scan_kernels(device, torch.bfloat16, heads, head_dim, groups, state, 128)
-    compiled = _compiled_kernels(mamba2_scan)
+    compiled = _compiled_kernels(mamba2_scan, mamba2_state_walk)
     for batch, length in ((1, 1000), (1, 4096), (3, 2100)):
         for initial in (False, True):
             inputs = _inputs(batch, length, _LIGHTNING, 128, initial=initial, device=device)
             weights = torch.randn_like(inputs["hidden_states"], dtype=torch.float64)
             _run(_kernel, inputs, weights, torch.ones_like(inputs["initial_states"]) if initial else None, 128)
-    assert _compiled_kernels(mamba2_scan) == compiled, "a step compiled a kernel the warm-up left out"
+    assert _compiled_kernels(mamba2_scan, mamba2_state_walk) == compiled, (
+        "a step compiled a kernel the warm-up left out"
+    )
+
+
+def test_the_state_walk_keeps_every_bit(device, geometry, batch, length, chunk, initial: bool) -> None:
+    """On SM100/SM103 the forward takes the state walk, and its output, final state and every gradient equal those of
+    the Triton chunk-state and state-passing kernels (``HALO_MAMBA2_STATE_WALK=0``) bit for bit; elsewhere the walk is
+    never taken."""
+    inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    walks = []
+    stock = mamba2_scan.walk_chunk_states
+
+    def spy(*arguments):
+        walks.append(True)
+        return stock(*arguments)
+
+    runs = {}
+    for walk in ("1", "0"):
+        with (
+            patch.dict(os.environ, {"HALO_MAMBA2_STATE_WALK": walk}),
+            patch.object(mamba2_scan, "walk_chunk_states", spy),
+        ):
+            walks.clear()
+            runs[walk] = _run(_kernel, inputs, weights, final_weights, chunk)
+            taken = bool(walks)
+        blackwell = torch.cuda.get_device_capability(device)[0] == 10
+        assert taken == (walk == "1" and blackwell), f"HALO_MAMBA2_STATE_WALK={walk}: walk taken {taken}"
+    (output, final, grads), (base_output, base_final, base_grads) = runs["1"], runs["0"]
+    assert torch.equal(output, base_output) and torch.equal(final, base_final), "the walk moved the output"
+    for name, grad in grads.items():
+        assert torch.equal(grad, base_grads[name]), f"the walk moved d{name}"
 
 
 def test_the_family_dispatch(device) -> None:
@@ -231,6 +266,19 @@ def run(ctx):
             checks,
             f"the_kernel_matches_fp64[lightning-{decays}-2x1000]",
             functools.partial(test_the_kernel_matches_fp64, device, _LIGHTNING, 2, 1000, 128, False, decays=decays),
+        )
+    for name, geometry, batch, length, chunk, initial in (
+        ("lightning", _LIGHTNING, 1, 1000, 128, False),
+        ("lightning", _LIGHTNING, 3, 517, 128, False),
+        ("lightning", _LIGHTNING, 1, 4096, 128, True),
+        ("lightning", _LIGHTNING, 2, 1000, 128, True),
+        ("lightning", _LIGHTNING, 1, 300, 64, False),
+        ("super_vl", _SUPER_VL, 2, 700, 128, False),
+    ):
+        record_check(
+            checks,
+            f"the_state_walk_keeps_every_bit[{name}-{batch}x{length}-chunk{chunk}-initial={initial}]",
+            functools.partial(test_the_state_walk_keeps_every_bit, device, geometry, batch, length, chunk, initial),
         )
     record_check(
         checks,
