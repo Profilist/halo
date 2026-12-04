@@ -525,7 +525,7 @@ def _patch_mlp() -> None:
         return self.down_proj(self.act_fn(hidden))
 
     mlp_cls.__init__ = __init__
-    mlp_cls.forward = forward
+    patch_layer_forward(mlp_cls, forward)
 
 
 def warm_moe_kernels(model: nn.Module) -> None:
