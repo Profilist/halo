@@ -145,6 +145,31 @@ def test_the_sweep_classifies_once_per_wrap():
     assert len(classified) == 2
 
 
+def test_the_sweep_classifies_again_when_a_parameter_starts_or_stops_training():
+    """A classification kept past a freeze would still divide the frozen expert, and one kept past a thaw would leave
+    the thawed expert's gradient whole."""
+    trainer = _StubTrainer()
+    trainer._ep_config = SINGLE_GROUP_SWEEP
+    trainer.optimizer = None
+    classify = trainer._classify_deferred_params
+    classified = []
+    trainer._classify_deferred_params = lambda ep_cfg: classified.append(ep_cfg) or classify(ep_cfg)
+    gate_proj, down_proj = trainer.model[1].gate_proj, trainer.model[1].down_proj
+
+    _swept_expert_grads(trainer, 0)
+    gate_proj.requires_grad_(False)
+    gate_grad, down_grad = _swept_expert_grads(trainer, 1)
+    assert len(classified) == 2, "a freeze kept the last classification"
+    assert torch.equal(gate_grad, torch.ones_like(gate_proj)), "the frozen expert's gradient was still divided"
+    assert torch.equal(down_grad, torch.full_like(down_proj, 0.5))
+    _swept_expert_grads(trainer, 2)
+    assert len(classified) == 2, "an unchanged step classified again"
+    gate_proj.requires_grad_(True)
+    gate_grad, _ = _swept_expert_grads(trainer, 3)
+    assert len(classified) == 3, "a thaw kept the last classification"
+    assert torch.equal(gate_grad, torch.full_like(gate_proj, 0.5)), "the thawed expert's gradient was left whole"
+
+
 def test_the_norm_resolves_its_fsdp_group_once_per_wrap(monkeypatch):
     """The group comes off the first sharded parameter; with none, the stage group."""
     reduced_over = []

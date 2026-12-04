@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 
@@ -27,8 +28,18 @@ GIN_MAX_TOKENS_PER_RANK = env_non_negative_int("HALO_DEEPEP_GIN_MAX_TOKENS_PER_R
 ARENA_HEADROOM = 1.5
 
 
+class ForwardAgreement(NamedTuple):
+    """What a forward's first MoE layer all-reduced over its EP group: the capacity (the most tokens any rank
+    dispatches, aligned), whether every rank dispatches the same count, and the call digest every rank sent, None where
+    they differ (or none was sent: 0)."""
+
+    capacity: int
+    tokens_uniform: bool
+    call_digest: int | None
+
+
 class CapacityScope:
-    """The capacity the first MoE layer of a forward all-reduced per EP group, reused by later layers. Every MoE layer
+    """The agreement the first MoE layer of a forward all-reduced per EP group, reused by later layers. Every MoE layer
     sees the same tokens/rank and the generation advances once per forward on every rank, so a miss and its all-reduce
     land on all ranks of a group together."""
 
@@ -38,22 +49,22 @@ class CapacityScope:
         # the outermost opens a scope, and so does each one that follows another inside it.
         self.open_forwards = 0
         self.nested_forward_ended = False
-        # id(group) -> (group, generation, top_k, capacity, whether every rank dispatches the same tokens). The group
-        # is held because its id is the key, which the allocator could otherwise recycle onto a rebuilt group.
-        self._entries: dict[int, tuple[object, int, int, int, bool]] = {}
+        # id(group) -> (group, generation, top_k, agreement). The group is held because its id is the key, which the
+        # allocator could otherwise recycle onto a rebuilt group.
+        self._entries: dict[int, tuple[object, int, int, ForwardAgreement]] = {}
 
     def bump(self) -> None:
         self.generation += 1
 
-    def lookup(self, group_id: int, top_k: int) -> tuple[int, bool] | None:
-        """``(capacity, tokens_uniform)`` this forward agreed on, or None before its first MoE layer."""
+    def lookup(self, group_id: int, top_k: int) -> ForwardAgreement | None:
+        """What this forward agreed on, or None before its first MoE layer."""
         entry = self._entries.get(group_id)
         if entry is None or entry[1] != self.generation or entry[2] != top_k:
             return None
-        return entry[3], entry[4]
+        return entry[3]
 
-    def store(self, group, group_id: int, top_k: int, capacity: int, tokens_uniform: bool) -> None:
-        self._entries[group_id] = (group, self.generation, top_k, capacity, tokens_uniform)
+    def store(self, group, group_id: int, top_k: int, agreement: ForwardAgreement) -> None:
+        self._entries[group_id] = (group, self.generation, top_k, agreement)
 
     def clear(self) -> None:
         """Drop every entry and the groups they hold (EP teardown)."""

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import gc
+import hashlib
 import logging
 import weakref
 from collections.abc import Callable, Iterator
@@ -20,7 +21,6 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_int
 from halo.log import warn_once
-from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -44,17 +44,19 @@ _shapes_logged: set[tuple] = set()
 
 @dataclass(frozen=True)
 class CollectiveGraphHooks:
-    """What a layer whose forward runs collectives (an EP layer's dispatch) gives its graphs. Its ranks agree over
-    ``group`` to capture, as the warm-up runs the collectives. ``prepare(tokens)`` runs the layer's per-forward
-    collectives on every call before any graph decision and returns ``(key, replayable)``: the objects and sizes a
-    capture bakes in (the transport buffer), a change of which drops the graphs, and whether the call can replay, both
-    the same on every rank, so all of them replay a call or none does. ``state()`` lists the tensors the forward updates
-    in place, put back after the warm-up; ``scope()`` opens the recompute scope the two passes share, whose first-pass
-    results stay alive for the backward graph; ``pinned`` names the parameters whose storage never moves, which the
-    graphs read in place."""
+    """What a layer whose forward runs collectives (an EP layer's dispatch) gives its graphs. Its ranks agree to
+    capture, as the warm-up runs the collectives: ``agree(ok)``, a COLLECTIVE over the layer's group, is whether every
+    rank's ``ok`` holds. ``prepare(tokens, digest)`` runs the layer's per-forward
+    collectives on every call before any graph decision and returns ``(key, replayable)``: the objects a capture bakes
+    in (the transport buffer), a change of which drops the graphs, and whether the call can replay, both the same on
+    every rank, so all of them replay a call or none does. ``digest()`` is what this rank's decision reads (the call's
+    :func:`call_geometry_digest`, a refusal, its parameters, the capture's state), for the collectives to carry: a call
+    replays only where every rank's is the same, so no rank runs eagerly a call its peers replay. ``state()`` lists the tensors the forward updates in place, put back after the warm-up; ``scope()``
+    opens the recompute scope the two passes share, whose first-pass results stay alive for the backward graph;
+    ``pinned`` names the parameters whose storage never moves, which the graphs read in place."""
 
-    group: object
-    prepare: Callable[[int], tuple[tuple, bool]]
+    agree: Callable[[bool], bool]
+    prepare: Callable[[int, Callable[[], int]], tuple[tuple, bool]]
     state: Callable[[], list[torch.Tensor]]
     scope: Callable[[], contextlib.AbstractContextManager]
     pinned: frozenset[int]
@@ -69,6 +71,25 @@ def _same_key(first: tuple | None, second: tuple) -> bool:
     if first is None or len(first) != len(second):
         return False
     return all(a == b if isinstance(a, int) else a is b for a, b in zip(first, second, strict=True))
+
+
+def _stable_digest(value: object) -> int:
+    """A non-negative 62-bit digest of ``value``'s repr, the same in every process, where ``hash()`` is salted."""
+    return int.from_bytes(hashlib.blake2b(repr(value).encode(), digest_size=8).digest(), "big") >> 2
+
+
+def call_geometry_digest(hidden: torch.Tensor, keywords: dict) -> int:
+    """A digest, the same on every rank for the same batch, of a call's geometry: the hidden state's shape, dtype and
+    grad, and each keyword's value, or its geometry for a tensor and its type for any other object."""
+    parts = [tuple(hidden.shape), str(hidden.dtype), hidden.requires_grad]
+    for name, value in keywords.items():
+        if isinstance(value, torch.Tensor):
+            parts.append((name, tuple(value.shape), str(value.dtype)))
+        elif isinstance(value, _SCALAR_TYPES):
+            parts.append((name, repr(value)))
+        else:
+            parts.append((name, type(value).__qualname__))
+    return _stable_digest(parts)
 
 
 def register_graph_safe_layer(
@@ -259,7 +280,7 @@ class _CapturedLayer:
                     tensor.copy_(saved)
         # A capture runs no collective, so a rank whose capture raised leaves its peers' captures whole: every rank
         # drops its graphs together and keeps the eager checkpoint.
-        if hooks is not None and not rank_consensus(captured, group=hooks.group).all_ok:
+        if hooks is not None and not hooks.agree(captured):
             raise _Refused("a rank's capture of a layer running collectives raised")
 
     def _warm_up(self, *, collective: bool) -> tuple[torch.Tensor, tuple]:
@@ -361,6 +382,8 @@ class _CapturedLayer:
                 live.grad = live.grad.clone()
         self.backward_graph.replay()
         self.pending = False
+        # Not held to the next step: under FSDP2 these are the unsharded parameters.
+        self.live_parameters = []
         parameter_gradients: list[torch.Tensor | None] = [None] * len(self.parameters)
         for index, gradient in zip(self.trainable, static_gradients, strict=True):
             parameter_gradients[index] = None if gradient is None else gradient.detach()
@@ -469,10 +492,14 @@ class _LayerGraphs:
                 return f"its parameter {name} of {type(module).__name__}, a {type(parameter).__name__}"
         return _submodule_refusal(layer) or _registration(layer)[1](layer, function.keywords)
 
-    def prepare(self, args: tuple) -> CollectiveGraphHooks | None:
+    def prepare(
+        self, function: Callable, args: tuple, call: Callable[[], _Call | None]
+    ) -> CollectiveGraphHooks | None:
         """A layer running collectives: its per-forward collectives, on every call of every rank before any graph
-        decision, and the hooks; None for any other layer. A rebuilt transport buffer drops the graphs, on every rank
-        alike, as the rebuild is itself collective."""
+        decision, carrying the digest of what this rank's decision reads (built from ``call()`` only where they ask
+        for it), and the hooks; None for any other layer. A rebuilt transport buffer or a replaced expert-load counter
+        drops the graphs, on every rank alike, as the rebuild is itself collective; a call off the capture in any other
+        way only runs eagerly."""
         layer = self.layer()
         if not self.hooks_read:
             self.hooks, self.hooks_read = _registration(layer)[2](layer), True
@@ -483,20 +510,32 @@ class _LayerGraphs:
             # A call the graphs cannot take (_refusal names it), every rank's alike: its forward runs the collectives.
             self.replayable = False
             return self.hooks
-        self.prepared, self.replayable = self.hooks.prepare(hidden.numel() // max(hidden.shape[-1], 1))
+        keywords = function.keywords if isinstance(function, functools.partial) else {}
+        digest = functools.cache(lambda: self._call_digest(call(), hidden, keywords))
+        self.prepared, self.replayable = self.hooks.prepare(hidden.numel() // max(hidden.shape[-1], 1), digest)
         if self.captured is not None and not _same_key(self.baked, self.prepared):
             self.captured, self.refused = None, True
-            _log_refusal(layer, "its transport buffer, receive bound or expert-load counter changed after the capture")
+            _log_refusal(layer, "its transport buffer or expert-load counter changed after the capture")
         return self.hooks
 
+    def _call_digest(self, call: _Call | None, hidden: torch.Tensor, keywords: dict) -> int:
+        """What this rank's replay decision reads, as one digest: the call's geometry, whether a refusal keeps it eager,
+        its parameters' geometry, and whether the capture waits on a backward or reads other parameters."""
+        captured = self.captured
+        busy = (
+            captured is not None and call is not None and (captured.pending or not captured.reads_parameters_of(call))
+        )
+        parameters = None if call is None else call.key.parameters
+        return _stable_digest((call_geometry_digest(hidden, keywords), call is None, parameters, busy))
+
     def run_collective(self, call: _Call | None, hooks: CollectiveGraphHooks, eager: Callable[[], torch.Tensor]):
-        """:meth:`run` for a layer running collectives. Its warm-up runs them, so its ranks agree to capture at its
-        :data:`CAPTURE_CALL`-th call that every rank may replay; a call no rank may replay (no grad, off the prepared
-        conditions) is not counted. The hooks reduce the gradients a replay returns in another order than an eager
-        backward does, so a rank falls back alone only where its peers do too (a second forward in flight)."""
+        """:meth:`run` for a layer running collectives, on a call every rank may replay (a call none may, with no grad
+        or off the prepared conditions, runs eagerly before this and is not counted). Its warm-up runs the collectives,
+        so its ranks agree to capture at its :data:`CAPTURE_CALL`-th such call. The hooks reduce the gradients a replay
+        returns in another order than an eager backward does, so no rank may run eagerly a call its peers replay: the
+        prepared digest holds every fallback below (a refusal, a call off the captured shapes or parameters, a second
+        forward in flight), so the forward's agreement keeps such a call off the graphs on every rank."""
         layer = self.layer()
-        if not (self.replayable and torch.is_grad_enabled()):
-            return eager()
         self.calls += 1
         captured = self.captured
         if captured is not None:
@@ -516,7 +555,7 @@ class _LayerGraphs:
         if self.calls < CAPTURE_CALL:
             self.first_key = None if call is None else call.key
             return eager()
-        if not rank_consensus(call is not None and call.key == self.first_key, group=hooks.group).all_ok:
+        if not hooks.agree(call is not None and call.key == self.first_key):
             self.refused = True
             _log_refusal(layer, "a rank's first two calls differ, and a layer running collectives captures on all")
             return eager()
@@ -578,10 +617,16 @@ def graphed_checkpoint_func(layer: nn.Module, inner: Callable) -> Callable:
     @functools.wraps(inner)
     def graphed(function: Callable, *args, **kwargs):
         graphs = layer._checkpoint_graphs
-        hooks = graphs.prepare(args)
-        call = graphs.call(function, args, kwargs)
+        # Built at most once, and for a layer running collectives only where a decision reads it.
+        build_call = functools.cache(functools.partial(graphs.call, function, args, kwargs))
+        hooks = graphs.prepare(function, args, build_call)
         if hooks is not None:
-            return graphs.run_collective(call, hooks, functools.partial(inner, function, *args, **kwargs))
+            if not (graphs.replayable and torch.is_grad_enabled()):
+                # No rank replays it (no grad, off the prepared conditions): the eager checkpoint, as an unregistered
+                # layer runs it.
+                return inner(function, *args, **kwargs)
+            return graphs.run_collective(build_call(), hooks, functools.partial(inner, function, *args, **kwargs))
+        call = build_call()
         if call is None:
             return inner(function, *args, **kwargs)
         return graphs.run(call, inner)

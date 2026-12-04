@@ -3,6 +3,7 @@ the step-pre-hooks that run them on a step that missed the clip."""
 
 import logging
 from collections.abc import Callable
+from operator import attrgetter
 
 import torch
 import torch.distributed as dist
@@ -180,10 +181,16 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        # Structural, and the walk over every parameter costs milliseconds of host time a step.
-        expert_params, world_params, replica_params = self._memoized_param_ids(
-            "deferred_sweep", lambda: self._classify_deferred_params(ep_cfg)
+        # Classified once per wrap, as the walk over every parameter costs milliseconds of host time a step, and again
+        # when a parameter starts or stops training (a callback freezing one), which one pass over them reads.
+        params = self._memoized_param_ids(
+            "deferred_sweep_params", lambda: tuple(p for _name, p in self._top_level_model().named_parameters())
         )
+        trains = bytes(map(attrgetter("requires_grad"), params))
+        memo = self._param_id_caches.get("deferred_sweep")
+        if memo is None or memo[0] != trains:
+            memo = self._param_id_caches["deferred_sweep"] = (trains, self._classify_deferred_params(ep_cfg))
+        expert_params, world_params, replica_params = memo[1]
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size

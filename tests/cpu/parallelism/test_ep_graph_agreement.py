@@ -1,0 +1,109 @@
+#!/usr/bin/env python
+"""What every rank agrees on before a graphed EP block replays: the call's geometry digest, the same on every rank and
+process for the same batch and different for the same token count in another shape, rides the per-forward capacity
+all-reduce, which hands back the digest only where every rank sent the same one."""
+
+import functools
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from halo.distributed.expert_parallel.deepep import backends as ep_backends
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.dispatcher import AgreedDispatch
+from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
+from halo.models.checkpoint_graphs import call_geometry_digest
+
+HIDDEN = 8
+
+
+def _digest(batch: int, seq: int, **keywords) -> int:
+    return call_geometry_digest(torch.zeros(batch, seq, HIDDEN), keywords)
+
+
+@pytest.mark.cpu
+def test_the_digest_follows_the_geometry_not_the_token_count():
+    assert _digest(1, 1024) == _digest(1, 1024)
+    assert _digest(2, 512) != _digest(1, 1024), "the same tokens in another shape took the same digest"
+    rows = torch.tensor([0, 512, 1024])
+    assert _digest(1, 1024, cu_seq_lens_q=rows) == _digest(1, 1024, cu_seq_lens_q=rows.clone())
+    assert _digest(1, 1024, cu_seq_lens_q=rows) != _digest(1, 1024, cu_seq_lens_q=rows[::2])
+    assert _digest(1, 1024, seq_idx=None) != _digest(1, 1024, seq_idx=torch.zeros(1, 1024))
+    assert _digest(1, 1024, use_cache=False) != _digest(1, 1024, use_cache=True)
+    # Another rank's object of the same type: its repr names an address.
+    assert _digest(1, 1024, cache=object()) == _digest(1, 1024, cache=object())
+    assert 0 <= _digest(1, 1024) < 2**62
+
+
+@pytest.mark.cpu
+def test_the_digest_is_the_same_in_every_process():
+    code = (
+        "import torch; from halo.models.checkpoint_graphs import call_geometry_digest; "
+        f"hidden = torch.zeros(2, 512, {HIDDEN}); "
+        "print(call_geometry_digest(hidden, {'use_cache': False, 'mask': torch.ones(2, 512)}))"
+    )
+    seen = {
+        subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        for seed in ("1", "2")
+    }
+    assert len(seen) == 1, f"the digest moved with the process's hash seed: {seen}"
+
+
+def _agree(monkeypatch, tokens: tuple[int, int], digests: tuple[int, int]):
+    """The forward agreement rank 0 resolves when rank 1 sends ``tokens[1]`` and ``digests[1]``."""
+    real_tensor = torch.tensor
+    monkeypatch.setattr(
+        ep_backends.torch, "tensor", lambda data, **kwargs: real_tensor(data, **{**kwargs, "device": "cpu"})
+    )
+    peer = real_tensor([tokens[1], -tokens[1], digests[1], -digests[1]])
+    monkeypatch.setattr(
+        ep_backends.dist, "all_reduce", lambda tensor, **kwargs: torch.maximum(tensor, peer, out=tensor)
+    )
+    monkeypatch.setattr(ep_backends, "EP_CAPACITY_DEDUP", True)
+    capacity_scope.bump()
+    resolver = SimpleNamespace(_d=SimpleNamespace(dispatch_group=object()))
+    return ep_backends._ElasticBackend._resolve_capacity(resolver, tokens[0], 2, functools.partial(int, digests[0]))
+
+
+@pytest.mark.cpu
+def test_the_agreement_hands_back_the_digest_only_where_every_rank_sent_it(monkeypatch):
+    same = _agree(monkeypatch, (1024, 1024), (7, 7))
+    assert same.tokens_uniform and same.call_digest == 7
+    reshaped = _agree(monkeypatch, (1024, 1024), (7, 9))
+    assert reshaped.tokens_uniform and reshaped.call_digest is None, "a rank's other shape still agreed a digest"
+    uneven = _agree(monkeypatch, (1024, 512), (7, 7))
+    assert not uneven.tokens_uniform and uneven.capacity == 1024
+
+
+def _replayable(monkeypatch, agreed: AgreedDispatch, local_digest: int) -> bool:
+    monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", 2048)
+    layer = SimpleNamespace(
+        expert_load_counter=None, top_k=2, dispatcher=SimpleNamespace(agree_dispatch=lambda *a, **k: agreed)
+    )
+    return ep_layer.EPMoELayerBase._agree_graph_call(layer, 1024, lambda: local_digest)[1]
+
+
+@pytest.mark.cpu
+def test_a_layer_replays_only_its_forwards_agreed_call(monkeypatch):
+    """Every rank sent digest 7 with the forward's first call: a later layer whose own digest is 9 (its own refusal, an
+    MTP head's keywords) runs eagerly, as does any call of a forward whose ranks sent different digests."""
+    agreed = AgreedDispatch(buffer=object(), capacity=1024, tokens_uniform=True, call_digest=7)
+    assert _replayable(monkeypatch, agreed, 7)
+    assert not _replayable(monkeypatch, agreed, 9), "a call off the forward's agreed digest replayed"
+    assert not _replayable(monkeypatch, agreed._replace(call_digest=None), 7)
+    assert not _replayable(monkeypatch, agreed._replace(capacity=4096), 7), "a call past the budget replayed"
+    assert not _replayable(monkeypatch, agreed._replace(tokens_uniform=False), 7)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

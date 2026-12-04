@@ -285,13 +285,16 @@ Hybrid sync, with one EP group:
 - **Router and replicated parameters** (`register_post_accumulate_grad_hook`,
   `halo/distributed/expert_parallel/moe_layer/grad_sync.py`): computed on the local batch before
   all-to-all, then `all_reduce(SUM) / world_size` without blocking (`reduce_grad_after_backward`,
-  `halo/distributed/grad_reduce.py`). The hook moves the gradient into a copy whose reduce runs beside the
-  rest of that backward and adds the average back as the backward ends; the copies in flight stay within
-  `HALO_GRAD_BUCKET_MB`. The hooks skip sync while accelerate's `GradientState.sync_gradients` is False
-  (accumulation steps). Under reentrant checkpointing a hook fires once per nested backward, which ends with
-  its layer, so a shared expert's reduce overlaps its layer's routed backward, which runs after it; each later
-  accumulation reduces on its own, which the average absorbs, being linear in the gradient. A layer
-  recomputed K times pays K all-reduces of its router and shared-expert gradients.
+  `halo/distributed/grad_reduce.py`). The hook moves the gradient into a slice of a flat bucket of
+  `HALO_GRAD_BUCKET_MB` (`HALO_GRAD_HOOK_BUCKETS`, on by default; off, one copy and one collective per
+  gradient), whose all-reduce starts once it is full or its backward ends, two in flight at most, and adds the
+  average back once it is done, with the same sums and divides per element. Inside the trainer's step
+  (`deferred_grad_reductions`) a backward's end starts nothing: under reentrant checkpointing each nested
+  backward fires one layer's hooks, and their buckets reduce beside the layers after it, finished as the
+  step's backward returns; outside it, each nested backward reduces its layer's gradients in one collective
+  as it ends. The hooks skip sync while accelerate's `GradientState.sync_gradients` is False (accumulation
+  steps). A gradient that accumulates again after its reduce reduces on its own, which the average absorbs,
+  being linear in the gradient.
 - **Expert parameters**: the DeepEP backward already aggregates within the EP group, so their sync is a
   divide by `world_size / expert_tp_size`, with no collective. It runs once per optimizer step in the
   trainer's post-backward sweep (`_run_deferred_grad_sweep`, from the clip or, with clipping off,
@@ -491,10 +494,17 @@ loss and gradients equal the host-counted dispatch's. The elementwise expert ker
 The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HALO_EP_CHECKPOINT_GRAPHS`):
 
 - Before every call each rank runs the dispatch's per-forward agreement, whichever path the call takes. It all-reduces
-  the largest and the smallest token count, so whether a call can replay (a sync-free forward every rank runs at the
-  same length) is the same on every rank: all of them replay a call or none does, as the gradient hooks reduce what a
-  replay returns in another order than an eager backward. A rebuilt arena, a changed capacity or a replaced
-  expert-load counter (held by the key, so no id is reused) drops the graphs on every rank alike.
+  the largest and the smallest token count and digest of what the first call's replay decision reads (its geometry,
+  `call_geometry_digest`: the hidden shape and each keyword's value or tensor shape; whether a refusal keeps it eager;
+  its parameters; whether the capture waits on a backward or reads other parameters), so whether a call can replay (a
+  sync-free forward every rank runs at the same length and shape) is the same on every rank: all of them replay a call
+  or none does, as the gradient hooks reduce what a replay returns in another order than an eager backward. The same
+  tokens in another shape on one rank, or a row of several documents there, keep the call eager everywhere (logged
+  once). A rebuilt arena or a replaced expert-load counter (held by the key, so no id is reused) drops the graphs on
+  every rank alike; a call at another capacity, a no-grad one included, only runs eagerly.
+  A call no rank may replay goes straight to the eager checkpoint, and the forward's later asks (the sync-free and
+  overlap decisions, the dispatch) reuse the first agreement, so a block past the budget costs the host what an
+  unregistered one does.
 - Its ranks agree (`rank_consensus` over the dispatch group) to capture at the same replayable call, as the warm-up
   runs DeepEP's collectives. A capture that raises on any rank leaves every rank on the eager checkpoint, since a
   capture runs no collective; a warm-up that raises ends the run, as its peers wait in the warm-up's collectives.

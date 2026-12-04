@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     model_has_expert_lora,
 )
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.grad_reduce import deferred_grad_reductions
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -627,7 +628,9 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            # The EP router hooks' reduces stay in flight across the reentrant checkpoints' nested backwards.
+            with deferred_grad_reductions():
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.

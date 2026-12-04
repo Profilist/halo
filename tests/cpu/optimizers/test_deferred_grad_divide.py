@@ -97,6 +97,9 @@ class _Sweep(EPLayersMixin, GradientSyncMixin):
     def _classify_deferred_params(self, ep_cfg):
         return self._experts, [], []
 
+    def _top_level_model(self) -> nn.Module:
+        return nn.ParameterList(self._experts)
+
 
 def _experts(n: int = 2) -> list[nn.Parameter]:
     experts = [nn.Parameter(torch.zeros(4, dtype=torch.bfloat16)) for _ in range(n)]

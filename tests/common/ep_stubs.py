@@ -29,7 +29,7 @@ class LoopbackBackend(DeepEPBackend):
         self._log = log
         self.counts: list[tuple[int, ...]] = []
 
-    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         pass
 
     def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):

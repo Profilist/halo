@@ -154,9 +154,9 @@ class _CapacityBackend(LoopbackBackend):
     # (the layer's backend, tokens, capacity) per sizing; a layer may size again before its dispatch, from the cache.
     sized: list[tuple[int, int, int]]
 
-    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         resolver = SimpleNamespace(_d=SimpleNamespace(dispatch_group=self.group))
-        needed, _ = ep_backends._ElasticBackend._resolve_capacity(resolver, num_tokens, num_topk)
+        needed = ep_backends._ElasticBackend._resolve_capacity(resolver, num_tokens, num_topk, call_digest).capacity
         type(self).sized.append((id(self), num_tokens, needed))
 
 
