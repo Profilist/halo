@@ -100,6 +100,9 @@ cost more than the overlap of its gather and reduce saves. Its ZeRO-2 units grow
 units, since nothing overlaps the first gather or the last reduce, and never fewer than two layers: 13 layers on
 Nemotron 3.5 Lightning under EP, whose Mamba layer brings 77 MB, so 4 units instead of 26.
 `HALO_FSDP_SHORT_FORWARD_UNITS=0` keeps two layers per unit at every length.
+Under EP, `HALO_EP_REPLICATE_SPINE=1` goes further on such forwards and leaves the non-expert spine replicated,
+synced by the EP router's gradient hooks instead of FSDP2 (off by default until measured; see the
+[configuration reference](../reference/configuration-reference.md)).
 
 ZeRO-2 keeps every layer's parameters gathered from its forward to its backward at any unit size, so a unit adds
 gradient memory. Until its first layer's backward ends, a unit holds its later layer's unreduced gradients and

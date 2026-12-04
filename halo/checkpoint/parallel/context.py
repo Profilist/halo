@@ -63,3 +63,6 @@ class CheckpointLoadContext:
     # The base Trainer's loader owns an unsharded run's whole-weight reload: accelerate-managed FSDP reads its own
     # sharded format, and sentence-transformers rebuilds its pipeline through ``from_pretrained``.
     base_owns_whole_weight_load: bool = False
+    # An EP run whose non-expert spine is replicated (HALO_EP_REPLICATE_SPINE), not FSDP2-wrapped: its optimizer state is
+    # still per-rank (the experts), so it saves shards, under a fingerprint that tells it from the sharded spine.
+    replicated_spine: bool = False

@@ -1047,6 +1047,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_wire_width_combine.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
+    "parallelism/ep/test_ep_replicated_spine.py": TestSpec(
+        nproc=2, markers=("gpu", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
     "parallelism/ep/test_ep_recompute_skips_unused_output.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe", "gpt_oss"))),
