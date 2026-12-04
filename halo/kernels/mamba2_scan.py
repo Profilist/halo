@@ -15,9 +15,12 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
 from halo.kernels.mamba2_chunk_group import (
+    fuses_backward,
     group_chunk_out,
     group_dc_db,
     group_dcb,
+    group_dx_dcb,
+    uses_fused_backward,
     uses_group_backward,
     uses_group_forward,
 )
@@ -1148,9 +1151,12 @@ def chunk_scan_forward(
         LOG_A=log_a, CHUNK=chunk, GROUP=_DECAY_GROUP, BLOCK_H=block_h, num_warps=4,
     )  # fmt: skip
     group_forward = output is None and uses_group_forward(x, chunk)
+    # The Triton output kernel and the separate dx and dCB kernels read C·Bᵀ; the group forward and the fused backward
+    # compute their own.
+    output_reads_cb = output is None and not group_forward
+    backward_reads_cb = not (discards_saved or (uses_gradient_walk(x, C) and fuses_backward(x, chunk)))
     cb = None
-    # The Triton output kernel and the backward read C·Bᵀ; the group forward computes its own.
-    if not (discards_saved and (output is not None or group_forward)):
+    if output_reads_cb or backward_reads_cb:
         cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
         _cb_fwd_kernel[(groups, chunks, batch)](
             C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
@@ -1207,11 +1213,6 @@ def chunk_scan_backward(
     """The scan's backward kernels on :func:`chunk_scan_forward`'s inputs and saved state. ``gradients`` takes ``dx``,
     ``ddt``, ``dB`` and ``dC`` in views laid out as the forward's inputs, in place of new tensors. Returns the gradients
     of ``x, dt, A`` (``A_log`` where ``log_a``) ``, B, C, D, dt_bias, initial_states``."""
-    if scan.cb is None:
-        raise RuntimeError(
-            "The Mamba-2 scan's backward reached a forward that ran with discards_saved=True, which leaves out C·Bᵀ: "
-            "pass discards_saved=True only where no backward runs through that pass's graph."
-        )
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
@@ -1257,28 +1258,39 @@ def chunk_scan_backward(
         )
     dx, ddt_raw, dB, dC = gradients
     decays = (scan.into_block, scan.out_of_block, scan.across_blocks, scan.within_block)
-    ddt_x = torch.empty(batch, heads, padded, **fp32)
-    dstate_cumsum = torch.empty_like(ddt_x)
-    dd = torch.empty(batch, chunks, row_tiles, heads, **fp32) if D is not None else None
-    _dx_bwd_kernel[(heads, chunks * row_tiles, batch)](
-        x, B, dy, scan.cb, dstates, scan.dt, scan.to_end, *decays, D, dx, ddt_x, dstate_cumsum, dd, length, chunks,
-        heads, groups, x.stride(1), x.stride(2), B.stride(1), B.stride(2), dx.stride(1), HAS_D=D is not None,
-        HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-        BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=tiles.dx_warps, num_stages=1,
-    )  # fmt: skip
-
-    if uses_group_backward(x, chunk):
-        dcb, dintra = group_dcb(x, dy, scan.cb, scan.dt, *decays, groups)
+    if uses_fused_backward(x, chunk, dstates):
+        ddt_x, dstate_cumsum, dd, dcb, dintra = group_dx_dcb(
+            x, B, C, dy, dstates, scan.dt, scan.to_end, *decays, D, dx
+        )
     else:
-        dcb = torch.empty_like(scan.cb)
-        dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
-        for band in _dcb_bands(chunk, dcb_rows, groups, batch * chunks):
-            _dcb_bwd_kernel[(groups, chunks * band.blocks, batch)](
-                x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1),
-                x.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p,
-                ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
-                GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
-            )  # fmt: skip
+        if scan.cb is None:
+            raise RuntimeError(
+                "The Mamba-2 scan's backward needs the forward's C·Bᵀ, which a forward that ran with "
+                "discards_saved=True, or one expecting the fused backward, leaves out: pass discards_saved=True only "
+                "where no backward runs through that pass's graph, and keep HALO_MAMBA2_FUSED_BACKWARD and "
+                "HALO_MAMBA2_STATE_GRADIENT_WALK the same on every rank and pass."
+            )
+        ddt_x = torch.empty(batch, heads, padded, **fp32)
+        dstate_cumsum = torch.empty_like(ddt_x)
+        dd = torch.empty(batch, chunks, row_tiles, heads, **fp32) if D is not None else None
+        _dx_bwd_kernel[(heads, chunks * row_tiles, batch)](
+            x, B, dy, scan.cb, dstates, scan.dt, scan.to_end, *decays, D, dx, ddt_x, dstate_cumsum, dd, length,
+            chunks, heads, groups, x.stride(1), x.stride(2), B.stride(1), B.stride(2), dx.stride(1),
+            HAS_D=D is not None, HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
+            BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=tiles.dx_warps, num_stages=1,
+        )  # fmt: skip
+        if uses_group_backward(x, chunk):
+            dcb, dintra = group_dcb(x, dy, scan.cb, scan.dt, *decays, groups)
+        else:
+            dcb = torch.empty_like(scan.cb)
+            dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
+            for band in _dcb_bands(chunk, dcb_rows, groups, batch * chunks):
+                _dcb_bwd_kernel[(groups, chunks * band.blocks, batch)](
+                    x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1),
+                    x.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p,
+                    ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
+                    GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
+                )  # fmt: skip
     if uses_group_backward(x, chunk):
         dout_cumsum = group_dc_db(x, B, C, dy, dcb, scan.states, dstates, scan.cumsum, scan.state_scale, dB, dC)
     else:

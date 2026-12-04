@@ -258,9 +258,10 @@ def test_compact_states_keep_the_exact_gradients(
 
 
 def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk, initial: bool) -> None:
-    """On SM100/SM103 the backward takes the gradient walk; every gradient the state's gradient reaches unrounded (x, B,
-    C, D, the entering state) equals the Triton kernels' bit for bit, and the time step's, A's and dt_bias's, which also
-    take the per-slice sums of ``cs_last``'s gradient in another order, within 1e-5."""
+    """On SM100/SM103 the backward takes the gradient walk; with the separate dx and dCB kernels
+    (``HALO_MAMBA2_FUSED_BACKWARD=0``) every gradient the state's gradient reaches unrounded (x, B, C, D, the entering
+    state) equals the Triton kernels' bit for bit, and the time step's, A's and dt_bias's, which also take the
+    per-slice sums of ``cs_last``'s gradient in another order, within 1e-5."""
     inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
@@ -276,6 +277,7 @@ def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk
 
         with (
             patch.object(mamba2_state_walk, "_GRADIENT_ENABLED", enabled),
+            patch.object(mamba2_chunk_group, "_FUSED_ENABLED", False),
             patch.object(mamba2_scan, "walk_state_gradients", spy),
         ):
             runs[enabled] = _run(_kernel, inputs, weights, final_weights, chunk)
@@ -323,6 +325,65 @@ def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, init
             assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
         else:
             assert torch.equal(grad, base_grads[name]), f"the group backward moved d{name}"
+
+
+def test_the_fused_backward_keeps_its_gradients(
+    device, geometry, batch, length, initial: bool, dtype=torch.bfloat16
+) -> None:
+    """On SM100/SM103 the backward takes the fused persistent dx and dCB kernel, which computes C·Bᵀ itself to the
+    same bits: B's, C's and the entering state's gradients equal those of the separate kernels bit for bit, and x's,
+    D's, the time step's, A's and dt_bias's agree within the bounds below, as the fused kernel scales dx's chunk-state
+    term by the decay to the chunk's end after its MMA where the Triton dx kernel rounds the scaled B to bf16 first."""
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    stock = mamba2_scan.group_dx_dcb
+    runs = {}
+    for enabled in (True, False):
+        calls = []
+
+        def spy(*arguments):
+            calls.append(True)
+            return stock(*arguments)
+
+        with (
+            patch.object(mamba2_chunk_group, "_FUSED_ENABLED", enabled),
+            patch.object(mamba2_scan, "group_dx_dcb", spy),
+        ):
+            runs[enabled] = _run(_kernel, inputs, weights, final_weights, 128)
+        assert bool(calls) == (enabled and blackwell), f"fused backward on={enabled}: taken {bool(calls)}"
+    (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
+    assert torch.equal(output, base_output) and torch.equal(final, base_final)
+    bounds = {"hidden_states": 5e-3, "D": 1e-5, "dt": 5e-3, "A": 5e-3, "dt_bias": 5e-3}
+    errors = {}
+    for name, grad in grads.items():
+        if name in bounds:
+            errors[name] = fro_rel_err(grad, base_grads[name])
+        else:
+            assert torch.equal(grad, base_grads[name]), f"the fused backward moved d{name}"
+    log("  fused vs separate kernels: " + ", ".join(f"d{name} {error:.2e}" for name, error in errors.items()))
+    for name, error in errors.items():
+        assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
+
+
+def test_the_fused_backward_takes_any_grid(device) -> None:
+    """The fused backward's persistent programs give the same bits however many of them share the tiles: one program
+    walking every tile, a few wrapping each barrier's phase many times, or one per SM. A missed wait between its warp
+    roles, or a ring slot reused early, shows as a difference between grids."""
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        return
+    inputs = _inputs(2, 700, _LIGHTNING, 128, initial=True, device=device)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64)
+    runs = []
+    for programs in (1, 3, 7, torch.cuda.get_device_properties(device).multi_processor_count):
+        with patch.object(mamba2_chunk_group, "_multiprocessors", lambda _, programs=programs: programs):
+            runs.append(_run(_kernel, inputs, weights, final_weights, 128))
+    (_, _, first), *rest = runs
+    for _, _, grads in rest:
+        for name, grad in grads.items():
+            assert torch.equal(grad, first[name]), f"d{name} depends on the fused backward's grid"
 
 
 def test_the_group_forward_keeps_its_output(device, geometry, batch, length, initial: bool) -> None:
@@ -423,7 +484,8 @@ def test_the_family_dispatch(device) -> None:
 def test_the_recompute_replays_the_first_pass(device) -> None:
     """Under a scoped reentrant checkpoint the recompute takes the first pass's output, and every gradient equals the
     plain checkpoint's and the uncheckpointed layer's bit for bit. Each first pass, under no_grad, says its saved state
-    is discarded (on SM100/SM103 it then launches no C·Bᵀ kernel); each recompute and the uncheckpointed pass keep it."""
+    is discarded; each recompute and the uncheckpointed pass keep it. C·Bᵀ runs only where a kernel will read it: on
+    SM100/SM103 the group forward and the fused backward compute their own."""
     inputs = _inputs(2, 700, _LIGHTNING, 128, initial=False, device=device)
     fixed = {"A": inputs["A"], "D": inputs["D"], "dt_bias": inputs["dt_bias"]}
     options = {"chunk_size": 128, "dt_softplus": True, "dt_limit": (0.0, float("inf")), "return_final_states": False}
@@ -461,9 +523,14 @@ def test_the_recompute_replays_the_first_pass(device) -> None:
                 output = (scoped_checkpoint_func(wrap) if scoped else wrap)(layer, *leaves)
                 (output.float() * weights).sum().backward()
             results.append((output.detach(), [leaf.grad for leaf in leaves]))
-    first_pass_launches = 0 if blackwell and mamba2_chunk_group._FORWARD_ENABLED else 1
-    expected = [[False, False, 1], [False, True, first_pass_launches], [False, False, 1]]
-    expected += [[False, True, first_pass_launches], [True, False, 1]]
+    # C·Bᵀ runs where the Triton output kernel or the separate dx and dCB kernels will read it.
+    group_forward = blackwell and mamba2_chunk_group._FORWARD_ENABLED
+    fused_backward = blackwell and mamba2_chunk_group._FUSED_ENABLED and mamba2_state_walk._GRADIENT_ENABLED
+    passes = [(False, False), (False, True), (False, False), (False, True), (True, False)]
+    expected = [
+        [replayed, discards, int((not replayed and not group_forward) or not (discards or fused_backward))]
+        for replayed, discards in passes
+    ]
     assert calls == expected, f"(replayed, discards saved, C·Bᵀ launches) per call: {calls}"
     (base, base_grads), *checkpointed = results
     for output, grads in checkpointed:
@@ -473,22 +540,24 @@ def test_the_recompute_replays_the_first_pass(device) -> None:
 
 
 def test_a_backward_through_a_discarding_pass_raises(device) -> None:
-    """On SM100/SM103 a pass that says its saved state is discarded keeps no C·Bᵀ, so a backward through it refuses to
-    run instead of reading what was never computed."""
+    """On SM100/SM103 with the separate dx and dCB kernels (``HALO_MAMBA2_FUSED_BACKWARD=0``), a pass that says its
+    saved state is discarded keeps no C·Bᵀ, so a backward through it refuses to run instead of reading what was never
+    computed."""
     if torch.cuda.get_device_capability(device)[0] != 10:
         return
     inputs = _inputs(1, 300, _LIGHTNING, 128, initial=False, device=device)
     x = inputs["hidden_states"].detach().clone().requires_grad_(True)
-    output, _ = mamba2_chunk_scan(
-        x, inputs["dt"], inputs["A"], inputs["B"], inputs["C"], 128, inputs["D"], inputs["dt_bias"], None, True,
-        discards_saved=True,
-    )  # fmt: skip
-    try:
-        output.float().sum().backward()
-    except RuntimeError as error:
-        assert "discards_saved=True" in str(error), str(error)
-    else:
-        raise AssertionError("a backward through a discarding pass ran")
+    with patch.object(mamba2_chunk_group, "_FUSED_ENABLED", False):
+        output, _ = mamba2_chunk_scan(
+            x, inputs["dt"], inputs["A"], inputs["B"], inputs["C"], 128, inputs["D"], inputs["dt_bias"], None, True,
+            discards_saved=True,
+        )  # fmt: skip
+        try:
+            output.float().sum().backward()
+        except RuntimeError as error:
+            assert "discards_saved=True" in str(error), str(error)
+        else:
+            raise AssertionError("a backward through a discarding pass ran")
 
 
 @gpu_test_main(exact_world_size=1, prefix="mamba2_scan")
@@ -593,6 +662,21 @@ def run(ctx):
                 test_compact_states_keep_the_exact_gradients, device, _LIGHTNING, 2, 1000, False, decays=decays
             ),
         )
+    fused_cases = (
+        ("lightning", _LIGHTNING, 1, 1000, False, torch.bfloat16),
+        ("lightning", _LIGHTNING, 3, 517, True, torch.bfloat16),
+        ("super_vl", _SUPER_VL, 2, 700, False, torch.bfloat16),
+        ("head_dim32-fp16", _HEAD_DIM_32, 2, 517, True, torch.float16),
+    )
+    for name, geometry, batch, length, initial, dtype in fused_cases:
+        record_check(
+            checks,
+            f"the_fused_backward_keeps_its_gradients[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(
+                test_the_fused_backward_keeps_its_gradients, device, geometry, batch, length, initial, dtype
+            ),
+        )
+    record_check(checks, "the_fused_backward_takes_any_grid", lambda: test_the_fused_backward_takes_any_grid(device))
     record_check(checks, "the_state_walk_reads_any_layout", lambda: test_the_state_walk_reads_any_layout(device))
     record_check(
         checks, "the_state_walk_keeps_each_row_to_itself", lambda: test_the_state_walk_keeps_each_row_to_itself(device)
