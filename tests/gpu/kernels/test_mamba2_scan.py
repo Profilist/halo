@@ -367,6 +367,25 @@ def test_the_fused_backward_keeps_its_gradients(
         assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
 
 
+def test_the_fused_backward_takes_any_grid(device) -> None:
+    """The fused backward's persistent programs give the same bits however many of them share the tiles: one program
+    walking every tile, a few wrapping each barrier's phase many times, or one per SM. A missed wait between its warp
+    roles, or a ring slot reused early, shows as a difference between grids."""
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        return
+    inputs = _inputs(2, 700, _LIGHTNING, 128, initial=True, device=device)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64)
+    runs = []
+    for programs in (1, 3, 7, torch.cuda.get_device_properties(device).multi_processor_count):
+        with patch.object(mamba2_chunk_group, "_multiprocessors", lambda _, programs=programs: programs):
+            runs.append(_run(_kernel, inputs, weights, final_weights, 128))
+    (_, _, first), *rest = runs
+    for _, _, grads in rest:
+        for name, grad in grads.items():
+            assert torch.equal(grad, first[name]), f"d{name} depends on the fused backward's grid"
+
+
 def test_the_group_forward_keeps_its_output(device, geometry, batch, length, initial: bool) -> None:
     """On SM100/SM103 the forward takes the Gluon output kernel, and its output equals the Triton output kernel's
     within 1e-4 rel L2: both round fp32 sums to bf16, accumulated in another order, so a few elements land one bf16
@@ -657,6 +676,7 @@ def run(ctx):
                 test_the_fused_backward_keeps_its_gradients, device, geometry, batch, length, initial, dtype
             ),
         )
+    record_check(checks, "the_fused_backward_takes_any_grid", lambda: test_the_fused_backward_takes_any_grid(device))
     record_check(checks, "the_state_walk_reads_any_layout", lambda: test_the_state_walk_reads_any_layout(device))
     record_check(
         checks, "the_state_walk_keeps_each_row_to_itself", lambda: test_the_state_walk_keeps_each_row_to_itself(device)
