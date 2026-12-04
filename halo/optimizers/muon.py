@@ -14,6 +14,7 @@ from gram_newton_schulz.muon.muon_utils.muon_matrix_split_utils import get_newto
 from gram_newton_schulz.muon.muon_utils.muon_opt_utils import adjust_lr_rms_norm
 
 from halo.config_validation import differs_from_default
+from halo.kernels.quack_if_rewrite import scope_quack_if_rewrite
 from halo.models.introspection.module_tree import embedding_module
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS
 from halo.optimizers.adamw_bf16 import AdamWBF16
@@ -47,6 +48,7 @@ def _muon_kernels_available() -> bool:
     try:
         from quack.gemm_interface import gemm_symmetric  # noqa: PLC0415 — optional dep probe
 
+        scope_quack_if_rewrite()
         # Mirrors the real call, fp16 with float alpha/beta, as int literals raise a non-ABI type error.
         probe = torch.eye(16, device="cuda", dtype=torch.float16)
         gemm_symmetric(probe, probe, C=probe, alpha=1.0, beta=1.0)

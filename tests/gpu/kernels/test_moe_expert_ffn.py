@@ -2,8 +2,9 @@
 """The quack routed-expert FFN against fp64, output and every gradient, no further off than the eager bf16 loop, at
 Lightning's widths and a small one with empty experts, on DeepEP's row-strided input; without its output the gradients
 are the same, frozen banks take none, a routing never seen builds no launch plan and a replayed plan matches one built
-at its shape bit for bit, and each weight gradient's B operand keeps the rows quack's varlen-K GEMM reads past it. The
-control drops the routing-weight gradient the down projection's epilogue reduces."""
+at its shape bit for bit, each weight gradient's B operand keeps the bytes quack's ragged TMA load reads from its base,
+at Lightning's width and a narrow one, and every kernel is compiled without programmatic dependent launch. The control
+drops the routing-weight gradient the down projection's epilogue reduces."""
 
 import functools
 import sys
@@ -187,22 +188,53 @@ def test_a_replayed_plan_matches_one_built_at_its_shape(device) -> None:
         assert torch.equal(a, b), f"{name} differs replayed: {fro_rel_err(a, b):.3e}"
 
 
-def test_weight_gradient_operands_keep_a_tail(device) -> None:
-    """quack's varlen-K GEMM reads its B operand past the end, furthest at one row per expert (the warm-up's): each B the
-    backward hands it has allocated rows after it, else one ending just before unmapped memory faults."""
+def test_weight_gradient_operands_keep_a_tail(device, width: int) -> None:
+    """quack's ragged TMA load of a varlen-K GEMM's B reads up to ~127.5 KiB from its base, past a short operand's end:
+    each B the backward hands it has that much allocated from its base, else one just before unmapped memory faults. One
+    row per expert, the warm-up's layout, is the shortest."""
     stock = moe_expert_ffn._gemm
-    tails = []
+    reaches = []
 
     def gemm(a, b, out, config, **kwargs):
         if kwargs.get("cu_seqlens_k") is not None:
-            allocated = b.untyped_storage().nbytes() // b.element_size() - b.storage_offset()
-            tails.append(allocated // b.stride(0) - b.shape[0])
+            reaches.append(b.untyped_storage().nbytes() - b.storage_offset() * b.element_size())
         return stock(a, b, out, config, **kwargs)
 
     with patch.object(moe_expert_ffn, "_gemm", gemm):
-        warm_expert_ffn(16, 2688, 1856, _TOP_K, "relu_sq", device)
-    assert len(tails) == 4, f"{len(tails)} weight-gradient GEMMs, not 4"
-    assert min(tails) >= moe_expert_ffn._VARLEN_K_B_TAIL_ROWS, f"rows after each B: {tails}"
+        warm_expert_ffn(16, 2688, width, _TOP_K, "relu_sq", device)
+    assert len(reaches) == 4, f"{len(reaches)} weight-gradient GEMMs, not 4"
+    assert min(reaches) >= moe_expert_ffn._RAGGED_TMA_REACH_BYTES, f"bytes from each B's base: {reaches}"
+
+
+def test_the_kernels_launch_without_pdl(device) -> None:
+    """quack's scheduler and A-index warps read cu_seqlens and A_idx before griddepcontrol_wait, and the FFN writes both
+    right before its GEMMs: every plan holds a kernel compiled without programmatic dependent launch, the plain GEMMs'
+    from the FFN's own compile and the epilogue GEMMs' from a plan quack keyed with the flag."""
+    compile_without_pdl = moe_expert_ffn._compile_gemm_without_pdl()
+    compiled = []
+
+    def recorded(*args, **kwargs):
+        compiled.append(compile_without_pdl(*args, **kwargs))
+        return compiled[-1]
+
+    with (
+        patch.dict(moe_expert_ffn._launch_plans, clear=True),
+        patch.object(moe_expert_ffn, "_compile_gemm_without_pdl", lambda: recorded),
+    ):
+        _small_step(device, 210)
+        plans = dict(moe_expert_ffn._launch_plans)
+    flagged = [
+        plan
+        for mod in moe_expert_ffn._epilogue_mods("relu_sq")
+        for key, plan in mod._plan_cache.items()
+        if moe_expert_ffn._WITHOUT_PDL in key
+    ]
+    assert {key[0] for key in plans} == {"gemm", "epilogue"}, f"plans {list(plans)}"
+    for key, plan in plans.items():
+        if key[0] == "gemm":
+            assert any(plan.compiled_fn is kernel for kernel in compiled), f"{key[:4]}: a kernel compiled with PDL"
+        else:
+            assert any(plan.gemm_plan is flagged_plan for flagged_plan in flagged), f"{key[:3]}: a plan keyed with PDL"
 
 
 def test_the_control_without_the_weight_gradient_fails(device, shape) -> None:
@@ -246,10 +278,14 @@ def run(ctx):
         "a_replayed_plan_matches_one_built_at_its_shape",
         functools.partial(test_a_replayed_plan_matches_one_built_at_its_shape, device),
     )
+    for width in (1856, 384):
+        record_check(
+            checks,
+            f"weight_gradient_operands_keep_a_tail[width={width}]",
+            functools.partial(test_weight_gradient_operands_keep_a_tail, device, width),
+        )
     record_check(
-        checks,
-        "weight_gradient_operands_keep_a_tail",
-        functools.partial(test_weight_gradient_operands_keep_a_tail, device),
+        checks, "the_kernels_launch_without_pdl", functools.partial(test_the_kernels_launch_without_pdl, device)
     )
     record_check(
         checks,
