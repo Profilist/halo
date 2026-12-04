@@ -1,7 +1,7 @@
 """Mamba-2's state recurrence on Blackwell as Gluon walks, one per sequence slice: forward, the state entering each
-chunk (bit-identical to the scan's chunk-state and state-passing kernels); backward, last chunk first, the gradient of
-the state each chunk adds. TMA brings two tiles a few chunks ahead, each chunk's contribution runs as a tcgen05 MMA a
-chunk ahead into tensor memory, and the running state stays in fp32 registers: one serial multiply-add per chunk."""
+chunk (the scan's chunk-state and state-passing kernels' bits, stored in fp32 or the inputs' dtype); backward, last
+chunk first, the gradient of the state each chunk adds. TMA brings two tiles a few chunks ahead, each chunk's
+contribution runs as a tcgen05 MMA a chunk ahead into tensor memory, and the running state stays in fp32 registers."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
 _ENABLED = env_flag("HALO_MAMBA2_STATE_WALK", True)
 _GRADIENT_ENABLED = env_flag("HALO_MAMBA2_STATE_GRADIENT_WALK", True)
+_COMPACT_STATES = env_flag("HALO_MAMBA2_COMPACT_STATES", True)
 # The MMA's M is the state (tensor memory's 128 lanes); a slice is 16 to 64 state rows.
 _STATE = 128
 _HEAD_DIMS = (32, 64)
@@ -135,7 +136,10 @@ def _state_walk_kernel(
         last_next = gl.load(lasts + gl.minimum(c + 1, chunks - 1) * CHUNK)
         if c + 1 < chunks:
             _issue_contribution(c + 1, scale_next, b_bufs, x_bufs, xs_bufs, ready, mma_bars, acc, x_layout, BUFFERS)
-        gl.store(states_ptr + ((batch * chunks + c) * heads + head) * HEAD_DIM * STATE + offsets, running)
+        gl.store(
+            states_ptr + ((batch * chunks + c) * heads + head) * HEAD_DIM * STATE + offsets,
+            running.to(states_ptr.dtype.element_ty),
+        )
         mbarrier.wait(mma_bars.index(c % 2), (c // 2) & 1)
         running = running * gl.exp(last) + acc.index(c % 2).load(state_layout)
         scale_next, last = scale_after, last_next
@@ -230,7 +234,9 @@ def _gradient_walk_kernel(
     cumsums = cumsum_ptr + sequence * padded + local
     lasts = cumsum_ptr + sequence * padded + CHUNK - 1
     last_chunk = chunks - 1
-    entering = gl.load(states_ptr + ((batch * chunks + last_chunk) * heads + head) * HEAD_DIM * STATE + offsets)
+    entering = gl.load(states_ptr + ((batch * chunks + last_chunk) * heads + head) * HEAD_DIM * STATE + offsets).to(
+        gl.float32
+    )
     _issue_contribution(
         0, gl.exp(gl.load(cumsums + last_chunk * CHUNK)), c_bufs, dy_bufs, dys_bufs, ready, mma_bars, acc, dy_layout,
         BUFFERS,
@@ -243,7 +249,9 @@ def _gradient_walk_kernel(
         scale_after = gl.exp(gl.load(cumsums + gl.maximum(c - 2, 0) * CHUNK))
         last_next = gl.load(lasts + gl.maximum(c - 1, 0) * CHUNK)
         state_offset = ((batch * chunks + c) * heads + head) * HEAD_DIM * STATE
-        entering_next = gl.load(states_ptr + state_offset - gl.minimum(c, 1) * heads * HEAD_DIM * STATE + offsets)
+        entering_next = gl.load(states_ptr + state_offset - gl.minimum(c, 1) * heads * HEAD_DIM * STATE + offsets).to(
+            gl.float32
+        )
         if i + 1 < chunks:
             _issue_contribution(
                 i + 1, scale_next, c_bufs, dy_bufs, dys_bufs, ready, mma_bars, acc, dy_layout, BUFFERS
@@ -342,6 +350,10 @@ def _descriptor(tensor: torch.Tensor, chunk: int, columns: int) -> TensorDescrip
     )  # fmt: skip
 
 
+def _states_dtype(dtype: torch.dtype) -> torch.dtype:
+    return dtype if _COMPACT_STATES else torch.float32
+
+
 def _launch(x, B, state_scale, cumsum, initial_states, chunk, parts):
     x, B = _tma_rows(x), _tma_rows(B)
     batch, length, heads, head_dim = x.shape
@@ -349,7 +361,8 @@ def _launch(x, B, state_scale, cumsum, initial_states, chunk, parts):
     chunks = triton.cdiv(length, chunk)
     slice_ = head_dim // parts
     fp32 = {"device": x.device, "dtype": torch.float32}
-    states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+    # Every forward reader rounds the entering states to x's dtype before its dot, so storing them rounded keeps its bits.
+    states = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=_states_dtype(x.dtype))
     final = torch.empty(batch, heads, head_dim, state, **fp32)
     _state_walk_kernel[(parts, heads, batch)](
         _descriptor(B, chunk, state), _descriptor(x, chunk, slice_), state_scale, cumsum, initial_states, states,
@@ -398,10 +411,11 @@ def walk_chunk_states(
     initial_states: torch.Tensor | None,
     chunk: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The state entering each chunk ``[batch, chunks, heads, head_dim, state]`` and the state past the last
-    ``[batch, heads, head_dim, state]``, fp32, from ``x [batch, length, heads, head_dim]``, ``B [batch, length, groups,
-    state]``, the time-step kernel's ``state_scale`` and ``cumsum [batch, heads, padded]`` and an optional fp32
-    entering state, where :func:`uses_state_walk` holds."""
+    """The state entering each chunk ``[batch, chunks, heads, head_dim, state]``, in x's dtype under
+    ``HALO_MAMBA2_COMPACT_STATES`` (the default) and fp32 otherwise, and the fp32 state past the last ``[batch, heads,
+    head_dim, state]``, from ``x [batch, length, heads, head_dim]``, ``B [batch, length, groups, state]``, the
+    time-step kernel's ``state_scale`` and ``cumsum [batch, heads, padded]`` and an optional fp32 entering state, where
+    :func:`uses_state_walk` holds."""
     batch, _, heads, head_dim = x.shape
     return _launch(x, B, state_scale, cumsum, initial_states, chunk, _parts(batch, heads, head_dim, x.device))
 
@@ -437,7 +451,9 @@ def warm_state_walk(
     B = torch.zeros(1, length, groups, state, device=device, dtype=dtype)
     vectors = torch.zeros(1, heads, 2 * chunk, device=device)
     entering = torch.zeros(1, heads, head_dim, state, device=device)
-    states = torch.zeros(1, 2, heads, head_dim, state, device=device)
+    # The entering states as the forward hands them to the gradient walk.
+    states_dtype = _states_dtype(dtype) if _ENABLED else torch.float32
+    states = torch.zeros(1, 2, heads, head_dim, state, device=device, dtype=states_dtype)
     for parts in _slice_counts(head_dim):
         for initial in (None, entering):
             if _ENABLED:

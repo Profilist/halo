@@ -176,12 +176,17 @@ def _walk_spy(walks):
 
 
 def _walk_and_base(device, run):
-    """``run()`` with the state walk on and off: both results, the walk taken exactly when on, on SM100/SM103."""
+    """``run()`` with the state walk on, storing fp32 states, and off: both results, the walk taken exactly when on,
+    on SM100/SM103."""
     blackwell = torch.cuda.get_device_capability(device)[0] == 10
     results = {}
     for enabled in (True, False):
         walks = []
-        with patch.object(mamba2_state_walk, "_ENABLED", enabled), _walk_spy(walks):
+        with (
+            patch.object(mamba2_state_walk, "_ENABLED", enabled),
+            patch.object(mamba2_state_walk, "_COMPACT_STATES", False),
+            _walk_spy(walks),
+        ):
             results[enabled] = run()
         assert bool(walks) == (enabled and blackwell), f"walk on={enabled}: taken {bool(walks)}"
     return results[True], results[False]
@@ -190,9 +195,9 @@ def _walk_and_base(device, run):
 def test_the_state_walk_keeps_every_bit(
     device, geometry, batch, length, chunk, initial: bool, dtype=torch.bfloat16
 ) -> None:
-    """On SM100/SM103 the forward takes the state walk, and its output, final state and every gradient equal those of
-    the Triton chunk-state and state-passing kernels (``HALO_MAMBA2_STATE_WALK=0``) bit for bit; elsewhere the walk is
-    never taken."""
+    """On SM100/SM103 the forward takes the state walk, and with fp32 states (``HALO_MAMBA2_COMPACT_STATES=0``) its
+    output, final state and every gradient equal those of the Triton chunk-state and state-passing kernels
+    (``HALO_MAMBA2_STATE_WALK=0``) bit for bit; elsewhere the walk is never taken."""
     inputs = _inputs(batch, length, geometry, chunk, initial=initial, device=device, dtype=dtype)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
@@ -201,6 +206,55 @@ def test_the_state_walk_keeps_every_bit(
     assert torch.equal(output, base_output) and torch.equal(final, base_final), "the walk moved the output"
     for name, grad in grads.items():
         assert torch.equal(grad, base_grads[name]), f"the walk moved d{name}"
+
+
+def test_compact_states_keep_the_exact_gradients(
+    device, geometry, batch, length, initial: bool, dtype=torch.bfloat16, decays=None
+) -> None:
+    """On SM100/SM103 the state walk stores the entering states in the inputs' dtype (``HALO_MAMBA2_COMPACT_STATES``,
+    the default): the output, final state and x's, B's, C's, D's and the entering state's gradients equal fp32 states'
+    bit for bit, as each of their readers rounds the states to that dtype first; the time step's, A's and dt_bias's,
+    whose decay sums read them unrounded, stay within the fp64 tolerance."""
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype, decays=decays)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    stock = mamba2_scan.walk_chunk_states
+    runs = {}
+    for compact in (True, False):
+        stored = []
+
+        def spy(*arguments):
+            states, final = stock(*arguments)
+            stored.append(states.dtype)
+            return states, final
+
+        with (
+            patch.object(mamba2_state_walk, "_COMPACT_STATES", compact),
+            patch.object(mamba2_scan, "walk_chunk_states", spy),
+        ):
+            runs[compact] = _run(_kernel, inputs, weights, final_weights, 128)
+        expected = [dtype if compact else torch.float32] if blackwell else []
+        assert stored == expected, f"compact={compact}: entering states stored as {stored}"
+    (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
+    assert torch.equal(output, base_output) and torch.equal(final, base_final), "compact states moved the output"
+    reference_grads = _run(mamba2_scan_reference, inputs, weights, final_weights, 128)[2]
+    moved = {}
+    for name, grad in grads.items():
+        if name in ("dt", "A", "dt_bias"):
+            moved[name] = (
+                fro_rel_err(grad, base_grads[name]),
+                fro_rel_err(base_grads[name], reference_grads[name]),
+                fro_rel_err(grad, reference_grads[name]),
+            )
+        else:
+            assert torch.equal(grad, base_grads[name]), f"compact states moved d{name}"
+    log(
+        "  compact states, (change, fp64 error before, after): "
+        + ", ".join(f"d{name} ({a:.2e}, {b:.2e}, {c:.2e})" for name, (a, b, c) in moved.items())
+    )
+    for name, (_, _, after) in moved.items():
+        assert after <= _GRAD_TOL, f"d{name}: rel-L2 {after:.3e} against fp64 > {_GRAD_TOL}"
 
 
 def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk, initial: bool) -> None:
@@ -517,6 +571,28 @@ def run(ctx):
         "the_state_walk_keeps_every_bit[lightning-fp16-3x517-initial=True]",
         functools.partial(test_the_state_walk_keeps_every_bit, device, _LIGHTNING, 3, 517, 128, True, torch.float16),
     )
+    compact_cases = (
+        ("lightning", _LIGHTNING, 2, 1000, False, torch.bfloat16),
+        ("lightning", _LIGHTNING, 3, 517, True, torch.bfloat16),
+        ("super_vl", _SUPER_VL, 2, 700, False, torch.bfloat16),
+        ("head_dim32-fp16", _HEAD_DIM_32, 2, 517, True, torch.float16),
+    )
+    for name, geometry, batch, length, initial, dtype in compact_cases:
+        record_check(
+            checks,
+            f"compact_states_keep_the_exact_gradients[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(
+                test_compact_states_keep_the_exact_gradients, device, geometry, batch, length, initial, dtype
+            ),
+        )
+    for decays in _DECAYS:
+        record_check(
+            checks,
+            f"compact_states_keep_the_exact_gradients[lightning-{decays}-2x1000]",
+            functools.partial(
+                test_compact_states_keep_the_exact_gradients, device, _LIGHTNING, 2, 1000, False, decays=decays
+            ),
+        )
     record_check(checks, "the_state_walk_reads_any_layout", lambda: test_the_state_walk_reads_any_layout(device))
     record_check(
         checks, "the_state_walk_keeps_each_row_to_itself", lambda: test_the_state_walk_keeps_each_row_to_itself(device)

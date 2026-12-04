@@ -93,7 +93,7 @@ class SavedChunkScan(NamedTuple):
     padded]``, across whole blocks ``[batch, heads, chunks, blocks,
     blocks]`` and within a block ``[batch, heads, padded, block]``; ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]``,
     ``None`` from a pass that discards its saved state, and the state entering each chunk ``[batch, chunks, heads,
-    head_dim, state]``."""
+    head_dim, state]``, in the inputs' dtype where the state walk stores it so (``HALO_MAMBA2_COMPACT_STATES``)."""
 
     dt: torch.Tensor
     cumsum: torch.Tensor
@@ -610,13 +610,13 @@ def _state_passing_bwd_kernel(
         running = tl.zeros((BLOCK,), dtype=tl.float32)
     offset = first + (chunks - 1).to(tl.int64) * stride
     own = tl.load(dstates_ptr + offset, mask=in_size, other=0.0)
-    entering = tl.load(states_ptr + offset, mask=in_size, other=0.0)
+    entering = tl.load(states_ptr + offset, mask=in_size, other=0.0).to(tl.float32)
     last = tl.load(lasts + (chunks - 1) * CHUNK)
     for step in range(0, chunks):
         chunk = chunks - 1 - step
         behind = tl.maximum(chunk - 1, 0).to(tl.int64)
         next_own = tl.load(dstates_ptr + first + behind * stride, mask=in_size, other=0.0)
-        next_entering = tl.load(states_ptr + first + behind * stride, mask=in_size, other=0.0)
+        next_entering = tl.load(states_ptr + first + behind * stride, mask=in_size, other=0.0).to(tl.float32)
         next_last = tl.load(lasts + behind * CHUNK)
         decay = tl.exp(last)
         tl.store(dstates_ptr + first + chunk.to(tl.int64) * stride, running, mask=in_size)
