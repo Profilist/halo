@@ -313,6 +313,21 @@ waits for the stream to drain at the start of every backward (10 ms at 1024 toke
 backward (`patch_liger_flce_backward`) with one that scales unconditionally with Liger's own kernel; the scale by one
 it would skip is exact.
 
+Halo also replaces Liger's forward (`_fused_loss_forward`, installed by the same patch) for a CUDA, bias-free,
+unweighted mean or sum loss without z-loss, token scaling or deferred gradients, the shape every causal-LM fused loss
+takes; Liger runs any other call. It runs the head GEMMs and the cross-entropy kernel over the labelled rows alone: an
+unlabelled row (a masked prompt) adds nothing to the loss and its gradient is zero, so its share of the work is skipped,
+as Apple's Cut Cross-Entropy skips it. The rows are gathered without a second host read (`nonzero_static` on the label
+count Liger's forward already reads) and their input gradient is written back into a zero gradient. The loss, token
+accuracy, predicted tokens and input gradient equal Liger's (bit for bit at Lightning's head on one B200; the loss's fp32
+sum only reorders where the chunking changes) and the bf16-accumulated head gradient is as close to the fp32-accumulated
+one as Liger's. With 21-27% of the rows unlabelled, as on the reference data, the loss's forward and backward take 63.9
+ms of kernels at 49,152 rows against 81.2, 44.5 against 54.7 at 32,768 and 9.8 against 13.3 at 8,192.
+`HALO_FUSED_LOSS_SKIP_UNLABELLED=0` runs every row. Liger's cross-entropy kernel takes the rank's label count as an int,
+which Triton specializes on divisibility by 16 (and on 1), so the first step whose count lands in another class would
+compile a second binary mid-run; the patch replaces the kernel Liger launches with a copy of it that never specializes
+on the count.
+
 In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labels is not None`, so a plain
 `model.eval()` forward with labels materializes full fp32 logits: at 75k eval tokens × 155k vocabulary
 (GLM-4.7-Flash) an allocation of about 43 GiB the training step never hits.

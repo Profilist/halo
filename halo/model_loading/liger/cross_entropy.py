@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 
+import liger_kernel.ops.cross_entropy as liger_ce_ops
 import liger_kernel.ops.fused_linear_cross_entropy as liger_flce_ops
 import torch
 import torch.nn as nn
@@ -18,6 +19,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -26,6 +28,16 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# Liger's own fused-loss forward, for the options :func:`_fused_loss_forward` leaves to it.
+_LIGER_FLCE_FORWARD = liger_flce_ops.fused_linear_cross_entropy_forward
+# Liger's cross-entropy kernel takes each rank's label count as an int, which Triton specializes on divisibility by 16:
+# the first step whose count turns divisible compiles a second binary mid-run. This copy never specializes on it.
+_CROSS_ENTROPY_KERNEL = triton.jit(do_not_specialize=["n_non_ignore", "sum_non_ignore_weight"])(
+    liger_ce_ops.liger_cross_entropy_kernel.fn
+)
+# The fused loss runs its head GEMMs and cross-entropy over the labelled rows only, its gradient zero elsewhere as the
+# kernel writes it; off, over every row as Liger does.
+SKIP_UNLABELLED_ROWS = env_flag("HALO_FUSED_LOSS_SKIP_UNLABELLED", True)
 # The fused loss's chunks of rows each hold at most this logits plane (elements; 2 GiB in bf16), which 80 GB GPUs keep
 # beside the largest batches. Each extra chunk re-reads and re-writes the whole head gradient and adds three GEMMs and
 # kernel launches.
@@ -123,9 +135,162 @@ def _scale_flce_gradients(
     return grad_input, grad_weight, grad_bias
 
 
+def _takes_labelled_rows(options: dict) -> bool:
+    """Whether :func:`_fused_loss_forward` runs the call itself: a CUDA, bias-free, unweighted mean or sum loss of
+    same-dtype operands with autocast off and none of Liger's z-loss, token scaling or deferred gradients."""
+    hidden, weight = options["_input"], options["weight"]
+    return (
+        SKIP_UNLABELLED_ROWS
+        and hidden.is_cuda
+        and hidden.dim() == 2
+        and hidden.dtype == weight.dtype
+        and hidden.dtype in (torch.float16, torch.bfloat16)
+        and not torch.is_autocast_enabled(hidden.device.type)
+        and options.get("reduction", "mean") in ("mean", "sum")
+        and options.get("bias") is None
+        and options.get("ce_weight") is None
+        and not options.get("return_z_loss", False)
+        and not options.get("use_token_scaling", False)
+        and options.get("ce_impl") is None
+        and options.get("token_grad_output") is None
+        and options.get("compute_gradients") is None
+        and options.get("weight_requires_grad") is None
+    )
+
+
+def _fused_loss_forward(**options):
+    """Liger's ``fused_linear_cross_entropy_forward`` over the labelled rows alone where :func:`_takes_labelled_rows`:
+    an unlabelled row adds nothing to the loss and its gradient is zero, so its share of the head GEMMs and the
+    cross-entropy kernel is skipped. One host read of the label count, as Liger's own; Liger runs every other call."""
+    if not _takes_labelled_rows(options):
+        return _LIGER_FLCE_FORWARD(**options)
+    return _labelled_rows_forward(
+        options["_input"],
+        options["weight"],
+        options["target"],
+        ignore_index=options.get("ignore_index", LABEL_IGNORE_INDEX),
+        lse_square_scale=options.get("lse_square_scale", 0.0),
+        label_smoothing=options.get("label_smoothing", 0.0),
+        reduction=options.get("reduction", "mean"),
+        softcap=options.get("softcap"),
+        accum_dtype=options.get("accum_dtype"),
+        return_token_accuracy=options.get("return_token_accuracy", False),
+        return_predicted_tokens=options.get("return_predicted_tokens", False),
+        chunk_mem_const=options.get("chunk_mem_const", 1),
+    )
+
+
+def _labelled_rows_forward(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    ignore_index: int,
+    lse_square_scale: float,
+    label_smoothing: float,
+    reduction: str,
+    softcap: float | None,
+    accum_dtype: torch.dtype | None,
+    return_token_accuracy: bool,
+    return_predicted_tokens: bool,
+    chunk_mem_const: int,
+):
+    """Liger's forward contract, ``(loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight,
+    grad_bias)``, over the rows of ``hidden`` whose ``target`` is not ``ignore_index``, chunked as Liger chunks that
+    many rows."""
+    device = hidden.device
+    rows, width = hidden.shape
+    vocab = weight.shape[0]
+    labelled = target != ignore_index
+    count = int(labelled.sum())
+    kept = None if count == rows else torch.nonzero_static(labelled, size=count).squeeze(1)
+    kept_hidden = hidden if kept is None else hidden.index_select(0, kept)
+    kept_target = target.contiguous() if kept is None else target.index_select(0, kept)
+    input_needs_grad, weight_needs_grad = hidden.requires_grad, weight.requires_grad
+
+    inc_factor = triton.cdiv(vocab, chunk_mem_const * width)
+    chunk_size = min(triton.next_power_of_2(triton.cdiv(max(count, 1), inc_factor)), max(count, 1))
+    grad_input = torch.zeros_like(hidden)
+    grad_weight = None
+    if input_needs_grad and weight_needs_grad:
+        grad_weight = torch.zeros_like(weight, dtype=accum_dtype or weight.dtype)
+    loss_1d = torch.zeros(count, dtype=torch.float32, device=device)
+    accuracy_1d = torch.zeros(count, dtype=torch.float32, device=device) if return_token_accuracy else None
+    predicted_1d = torch.full((count,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+    logits_storage = torch.empty((min(chunk_size, count), vocab), dtype=hidden.dtype, device=device)
+    grad_rows = torch.empty((min(chunk_size, count), width), dtype=hidden.dtype, device=device)
+    block_size = min(liger_flce_ops.MAX_FUSED_SIZE, triton.next_power_of_2(vocab))
+    for start in range(0, count, chunk_size):
+        end = min(start + chunk_size, count)
+        hidden_chunk = kept_hidden[start:end]
+        logits_chunk = logits_storage[: end - start]
+        torch.mm(hidden_chunk, weight.t(), out=logits_chunk)
+        loss_slice = loss_1d[start:end]
+        _CROSS_ENTROPY_KERNEL[(end - start,)](
+            X_ptr=logits_chunk,
+            X_stride=logits_chunk.stride(-2),
+            Y_ptr=kept_target[start:end],
+            Y_stride=1,
+            weight_ptr=None,
+            loss_ptr=loss_slice,
+            z_loss_ptr=None,
+            loss_stride=loss_slice.stride(-1),
+            token_accuracy_ptr=None if accuracy_1d is None else accuracy_1d[start:end],
+            token_accuracy_stride=1 if return_token_accuracy else 0,
+            predicted_tokens_ptr=None if predicted_1d is None else predicted_1d[start:end],
+            predicted_tokens_stride=1 if return_predicted_tokens else 0,
+            n_cols=vocab,
+            n_non_ignore=count,
+            sum_non_ignore_weight=count,
+            weight_sum=0.0,
+            ignore_index=ignore_index,
+            lse_square_scale=lse_square_scale,
+            label_smoothing=label_smoothing,
+            reduction=reduction,
+            softcap=softcap,
+            RETURN_Z_LOSS=False,
+            RETURN_TOKEN_ACCURACY=return_token_accuracy,
+            RETURN_PREDICTED_TOKENS=return_predicted_tokens,
+            HAS_WEIGHT=False,
+            HAS_SOFTCAPPING=softcap is not None,
+            HAS_GRADIENTS=input_needs_grad,
+            BLOCK_SIZE=block_size,
+            num_warps=16 if is_hip() else 32,
+        )
+        if not input_needs_grad:
+            continue
+        # The kernel wrote the logits' gradient over them.
+        if kept is None:
+            torch.mm(logits_chunk, weight, out=grad_input[start:end])
+        else:
+            torch.mm(logits_chunk, weight, out=grad_rows[: end - start])
+            grad_input.index_copy_(0, kept[start:end], grad_rows[: end - start])
+        if grad_weight is not None:
+            if grad_weight.dtype == torch.float32:
+                torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out_dtype=torch.float32, out=grad_weight)
+            else:
+                torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out=grad_weight)
+
+    loss = loss_1d.sum()
+    token_accuracy = accuracy_1d.sum() / count if return_token_accuracy else None
+    predicted_tokens = None
+    if return_predicted_tokens:
+        predicted_tokens = (
+            predicted_1d if kept is None else torch.full_like(target, -1).index_copy_(0, kept, predicted_1d)
+        )
+    if grad_weight is not None:
+        grad_weight = grad_weight.to(weight.dtype)
+    return loss, None, token_accuracy, predicted_tokens, grad_input, grad_weight, None
+
+
 def patch_liger_flce_backward() -> None:
-    """Replace Liger's fused linear cross-entropy backward with :func:`_scale_flce_gradients`. Idempotent."""
+    """Replace Liger's fused linear cross-entropy backward with :func:`_scale_flce_gradients`, its forward with
+    :func:`_fused_loss_forward`, and its cross-entropy kernel with one that never specializes on the label count.
+    Idempotent."""
     liger_flce_ops.fused_linear_cross_entropy_backward = _scale_flce_gradients
+    liger_flce_ops.fused_linear_cross_entropy_forward = _fused_loss_forward
+    liger_flce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
+    liger_ce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
 
 
 def fused_loss_chunk_budget(rows: int, weight: torch.Tensor, *, token_scaling: bool = False) -> int:
