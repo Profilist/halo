@@ -1040,6 +1040,9 @@ MANIFEST: dict[str, TestSpec] = {
         timeout=900,
         args_matrix=("--family nemotron_h", "--family nemotron_h --quack", "--family qwen3_moe"),
     ),
+    "parallelism/ep/test_ep_replicated_spine.py": TestSpec(
+        nproc=2, markers=("gpu", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
     "parallelism/ep/test_ep_recompute_skips_unused_output.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe", "gpt_oss"))),
