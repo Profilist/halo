@@ -274,7 +274,7 @@ def test_a_later_layer_reuses_the_first_layers_capacity(monkeypatch):
     _size_capacity(backend, num_tokens=8)
     assert len(calls) == 1, "the first layer of a forward sizes the capacity with one all-reduce"
     (entry,) = capacity_mod.capacity_scope._entries.values()
-    capacity = entry[3]
+    capacity = entry[3].capacity
     assert capacity >= 8
 
     _size_capacity(backend, num_tokens=capacity)
