@@ -14,7 +14,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
-from halo.kernels.mamba2_group_backward import group_dcb, uses_group_backward
+from halo.kernels.mamba2_group_backward import group_dc_db, group_dcb, uses_group_backward
 from halo.kernels.mamba2_state_walk import (
     uses_gradient_walk,
     uses_state_walk,
@@ -1247,18 +1247,21 @@ def chunk_scan_backward(
                 ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
                 GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
             )  # fmt: skip
-    dout_cumsum = torch.empty_like(ddt_x)
-    _dc_bwd_kernel[(groups, chunks * row_tiles, batch)](
-        C, B, dy, dcb, scan.states, scan.cumsum, dC, dout_cumsum, length, chunks, heads, groups, C.stride(1),
-        C.stride(2), B.stride(1), B.stride(2), dC.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk,
-        HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps,
-        num_stages=1,
-    )  # fmt: skip
-    _db_bwd_kernel[(groups, chunks * row_tiles, batch)](
-        x, C, dcb, dstates, scan.state_scale, dB, length, chunks, heads, groups, x.stride(1), x.stride(2),
-        C.stride(1), C.stride(2), dB.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim,
-        STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.db_warps, num_stages=1,
-    )  # fmt: skip
+    if uses_group_backward(x, chunk):
+        dout_cumsum = group_dc_db(x, B, C, dy, dcb, scan.states, dstates, scan.cumsum, scan.state_scale, dB, dC)
+    else:
+        dout_cumsum = torch.empty_like(ddt_x)
+        _dc_bwd_kernel[(groups, chunks * row_tiles, batch)](
+            C, B, dy, dcb, scan.states, scan.cumsum, dC, dout_cumsum, length, chunks, heads, groups, C.stride(1),
+            C.stride(2), B.stride(1), B.stride(2), dC.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk,
+            HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps,
+            num_stages=1,
+        )  # fmt: skip
+        _db_bwd_kernel[(groups, chunks * row_tiles, batch)](
+            x, C, dcb, dstates, scan.state_scale, dB, length, chunks, heads, groups, x.stride(1), x.stride(2),
+            C.stride(1), C.stride(2), dB.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim,
+            STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.db_warps, num_stages=1,
+        )  # fmt: skip
 
     da = torch.empty(batch, chunks, heads, **fp32)
     dbias = torch.empty_like(da)

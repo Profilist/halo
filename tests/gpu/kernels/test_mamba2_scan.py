@@ -236,14 +236,15 @@ def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk
 
 
 def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, initial: bool) -> None:
-    """On SM100/SM103 the backward takes the Gluon dCB kernel; x's, D's and the entering state's gradients, which dCB
-    does not reach, are bit-identical to the Triton dCB kernel's; B's, C's and the time step's, through dCB's MMA and
-    its rectangle sums in another order, within 1e-4, and A's and dt_bias's within 1e-5."""
+    """On SM100/SM103 the backward takes the Gluon dCB and dC/dB kernels; x's, D's and the entering state's
+    gradients, which neither reaches, are bit-identical to the Triton kernels'; B's, C's, the time step's, A's and
+    dt_bias's within 5e-3, as the dC/dB kernel scales each head's dy and x rows in bf16 before their MMAs so the head
+    sums accumulate in tensor memory, where the Triton kernels scale each head's fp32 product."""
     inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
     blackwell = torch.cuda.get_device_capability(device)[0] == 10
-    stock = mamba2_scan.group_dcb
+    stock = mamba2_scan.group_dc_db
     runs = {}
     for enabled in (True, False):
         calls = []
@@ -254,17 +255,17 @@ def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, init
 
         with (
             patch.object(mamba2_group_backward, "_ENABLED", enabled),
-            patch.object(mamba2_scan, "group_dcb", spy),
+            patch.object(mamba2_scan, "group_dc_db", spy),
         ):
             runs[enabled] = _run(_kernel, inputs, weights, final_weights, 128)
         assert bool(calls) == (enabled and blackwell), f"group backward on={enabled}: taken {bool(calls)}"
     (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
     assert torch.equal(output, base_output) and torch.equal(final, base_final)
-    bounds = {"B": 1e-4, "C": 1e-4, "dt": 1e-4, "A": 1e-5, "dt_bias": 1e-5}
+    bounds = {"B": 5e-3, "C": 5e-3, "dt": 5e-3, "A": 5e-3, "dt_bias": 5e-3}
     for name, grad in grads.items():
         if name in bounds:
             error = fro_rel_err(grad, base_grads[name])
-            log(f"  d{name} vs the Triton dCB kernel: {error:.2e}")
+            log(f"  d{name} vs the Triton kernels: {error:.2e}")
             assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
         else:
             assert torch.equal(grad, base_grads[name]), f"the group backward moved d{name}"
