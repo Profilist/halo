@@ -454,6 +454,29 @@ def test_the_persistent_forward_keeps_every_bit(device, geometry, batch, length,
             assert torch.equal(grad, base_grads[name]), f"the persistent forward moved d{name}"
 
 
+def test_the_persistent_dc_db_keeps_every_bit(device, geometry, batch, length, initial: bool, dtype=torch.bfloat16):
+    """On SM100/SM103 the backward's dC and dB take the persistent warp-specialized kernel, and every gradient equals
+    that of the per-tile dC/dB kernel bit for bit, at any number of persistent programs: one walking every tile, a few
+    wrapping each barrier's phase many times, or one per SM."""
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        return
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    runs = []
+    for enabled, programs in ((False, sms), (True, sms), (True, 1), (True, 3)):
+        with (
+            patch.object(mamba2_chunk_group, "_PERSISTENT_DC_DB_ENABLED", enabled),
+            patch.object(mamba2_chunk_group, "_multiprocessors", lambda _, programs=programs: programs),
+        ):
+            runs.append(_run(_kernel, inputs, weights, final_weights, 128))
+    (_, _, base), *rest = runs
+    for _, _, grads in rest:
+        for name, grad in grads.items():
+            assert torch.equal(grad, base[name]), f"the persistent dC/dB moved d{name}"
+
+
 def test_the_state_walk_reads_any_layout(device) -> None:
     """x with a gap between heads and B on an unaligned base, which TMA cannot read as they are, still take the walk
     (on copies), to the Triton kernels' bits."""
@@ -725,6 +748,14 @@ def run(ctx):
             f"the_persistent_forward_keeps_every_bit[{name}-{batch}x{length}-initial={initial}]",
             functools.partial(
                 test_the_persistent_forward_keeps_every_bit, device, geometry, batch, length, initial, dtype
+            ),
+        )
+    for name, geometry, batch, length, initial, dtype in persistent_cases:
+        record_check(
+            checks,
+            f"the_persistent_dc_db_keeps_every_bit[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(
+                test_the_persistent_dc_db_keeps_every_bit, device, geometry, batch, length, initial, dtype
             ),
         )
     record_check(checks, "the_state_walk_reads_any_layout", lambda: test_the_state_walk_reads_any_layout(device))

@@ -32,6 +32,7 @@ _FORWARD_ENABLED = env_flag("HALO_MAMBA2_GROUP_FORWARD", True)
 _BACKWARD_ENABLED = env_flag("HALO_MAMBA2_GROUP_BACKWARD", True)
 _FUSED_ENABLED = env_flag("HALO_MAMBA2_FUSED_BACKWARD", True)
 _PERSISTENT_FORWARD_ENABLED = env_flag("HALO_MAMBA2_PERSISTENT_FORWARD", True)
+_PERSISTENT_DC_DB_ENABLED = env_flag("HALO_MAMBA2_PERSISTENT_DC_DB", True)
 # One target row per thread over four warps: the 128-step chunk, whose 32-row blocks are the dCB kernel's row tiles.
 _CHUNK = 128
 _WARPS = 4
@@ -40,6 +41,9 @@ _DC_DB_WARPS = 8
 # Registers per thread of the fused backward's dx epilogue group; the mask group takes the rest.
 _FUSED_EPILOGUE_REGS = 192
 _FUSED_WORKER_REGS = 64
+# The persistent dC/dB kernel's output group and its TMA and MMA warps; the scale group takes the rest.
+_DC_DB_OUTPUT_REGS = 128
+_DC_DB_WORKER_REGS = 48
 _QUARTER = 32
 _HEAD_DIMS = (32, 64)
 _BUFFERS = 2
@@ -1391,6 +1395,256 @@ def _fused_out_kernel(
         mbarrier.invalidate(acc_free.index(i))
 
 
+@gluon.jit
+def _dc_db_load_partition(
+    c_desc, b_desc, dcb_desc, dy_desc, x_desc, ds_desc, h_desc, cumsum_desc, scale_desc, c_smem, b_smem, dcb_smem,
+    h_bufs, dy_bufs, x_bufs, ds_bufs, vec_bufs, tile_ready, tile_free, dcb_done, stage_ready, stage_free, h_ready,
+    h_free, tiles, groups, chunks, heads, pid, nprog,
+    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
+):  # fmt: skip
+    count = (tiles - pid + nprog - 1) // nprog
+    tile_bytes: gl.constexpr = c_desc.block_type.nbytes + b_desc.block_type.nbytes + dcb_desc.block_type.nbytes
+    stage_bytes: gl.constexpr = (
+        dy_desc.block_type.nbytes + x_desc.block_type.nbytes + ds_desc.block_type.nbytes
+        + 2 * cumsum_desc.block_type.nbytes
+    )  # fmt: skip
+    for i in range(count):
+        row, chunk, group = _fused_tile(pid + i * nprog, groups, chunks)
+        # The last tile's MMAs are done with C, B and the dCB buffer, which its entering states took.
+        if i > 0:
+            mbarrier.wait(tile_free, (i - 1) & 1)
+        mbarrier.expect(tile_ready, tile_bytes)
+        tma.async_copy_global_to_shared(c_desc, [row, chunk * CHUNK, group * STATE], tile_ready, c_smem)
+        tma.async_copy_global_to_shared(b_desc, [row, chunk * CHUNK, group * STATE], tile_ready, b_smem)
+        tma.async_copy_global_to_shared(
+            dcb_desc, [((row * chunks + chunk) * groups + group) * CHUNK, 0], tile_ready, dcb_smem
+        )
+        for member in range(HEADS_PER_GROUP):
+            k = i * HEADS_PER_GROUP + member
+            slot = k % 2
+            head = group * HEADS_PER_GROUP + member
+            if k >= 2:
+                mbarrier.wait(stage_free.index(slot), ((k // 2) - 1) & 1)
+            ready = stage_ready.index(slot)
+            mbarrier.expect(ready, stage_bytes)
+            tma.async_copy_global_to_shared(dy_desc, [row, chunk * CHUNK, head * HEAD_DIM], ready, dy_bufs.index(slot))
+            tma.async_copy_global_to_shared(x_desc, [row, chunk * CHUNK, head * HEAD_DIM], ready, x_bufs.index(slot))
+            state_row = ((row * chunks + chunk) * heads + head) * HEAD_DIM
+            tma.async_copy_global_to_shared(ds_desc, [state_row, 0], ready, ds_bufs.index(slot))
+            tma.async_copy_global_to_shared(
+                cumsum_desc, [row * heads + head, chunk * CHUNK], ready, vec_bufs.index(slot * 2)
+            )
+            tma.async_copy_global_to_shared(
+                scale_desc, [row * heads + head, chunk * CHUNK], ready, vec_bufs.index(slot * 2 + 1)
+            )
+            # The entering states share the dCB buffer, free once the tile's dCB MMAs are done.
+            if member == 0:
+                mbarrier.wait(dcb_done, i & 1)
+            if k >= 2:
+                mbarrier.wait(h_free.index(slot), ((k // 2) - 1) & 1)
+            mbarrier.expect(h_ready.index(slot), h_desc.block_type.nbytes)
+            tma.async_copy_global_to_shared(h_desc, [state_row, 0], h_ready.index(slot), h_bufs.index(slot))
+
+
+@gluon.jit
+def _dc_db_scale_partition(
+    dy_bufs, x_bufs, vec_bufs, stage_ready, scaled_ready, tiles, pid, nprog,
+    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr,
+):  # fmt: skip
+    """Each head's dy rows times exp(cs) and x rows times the state scale, in bf16 in place, so the heads' sums
+    accumulate in tensor memory."""
+    count = (tiles - pid + nprog - 1) // nprog
+    head_tl: gl.constexpr = TensorMemoryLayout([CHUNK, HEAD_DIM], col_stride=1)
+    row_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (CHUNK, HEAD_DIM), head_tl, gl.num_warps())
+    for k in range(count * HEADS_PER_GROUP):
+        slot = k % 2
+        mbarrier.wait(stage_ready.index(slot), (k // 2) & 1)
+        decay_in = gl.exp(vec_bufs.index(slot * 2).permute((1, 0)).load(row_layout))
+        scale = vec_bufs.index(slot * 2 + 1).permute((1, 0)).load(row_layout)
+        dy_tile = dy_bufs.index(slot).reshape([CHUNK, HEAD_DIM])
+        x_tile = x_bufs.index(slot).reshape([CHUNK, HEAD_DIM])
+        dy_tile.store((dy_tile.load(row_layout).to(gl.float32) * decay_in).to(dy_tile.dtype))
+        x_tile.store((x_tile.load(row_layout).to(gl.float32) * scale).to(x_tile.dtype))
+        fence_async_shared()
+        _cta_barrier()
+        mbarrier.arrive(scaled_ready.index(slot))
+
+
+@gluon.jit
+def _dc_db_mma_partition(
+    c_smem, b_smem, dcb_smem, h_bufs, dy_bufs, x_bufs, ds_bufs, dc_tmem, db_tmem, q_tmem, tile_ready, tile_free,
+    dcb_done, acc_ready, acc_free, scaled_ready, h_ready, h_free, head_done, q_free, tiles, pid, nprog,
+    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
+):  # fmt: skip
+    count = (tiles - pid + nprog - 1) // nprog
+    for i in range(count):
+        mbarrier.wait(tile_ready, i & 1)
+        if i > 0:
+            mbarrier.wait(acc_free, (i - 1) & 1)
+        c_tile = c_smem.reshape([CHUNK, STATE])
+        b_tile = b_smem.reshape([CHUNK, STATE])
+        tcgen05_mma(dcb_smem, b_tile, dc_tmem, use_acc=False)
+        tcgen05_mma(dcb_smem.permute((1, 0)), c_tile, db_tmem, use_acc=False, mbarriers=[dcb_done])
+        for member in range(HEADS_PER_GROUP):
+            k = i * HEADS_PER_GROUP + member
+            slot = k % 2
+            mbarrier.wait(scaled_ready.index(slot), (k // 2) & 1)
+            mbarrier.wait(h_ready.index(slot), (k // 2) & 1)
+            if k >= 2:
+                mbarrier.wait(q_free.index(slot), ((k // 2) - 1) & 1)
+            h = h_bufs.index(slot)
+            tcgen05_mma(dy_bufs.index(slot).reshape([CHUNK, HEAD_DIM]), h, dc_tmem, use_acc=True)
+            tcgen05_mma(x_bufs.index(slot).reshape([CHUNK, HEAD_DIM]), ds_bufs.index(slot), db_tmem, use_acc=True)
+            tcgen05_mma(
+                c_tile, h.permute((1, 0)), q_tmem.index(slot), use_acc=False,
+                mbarriers=[head_done.index(slot), h_free.index(slot)],
+            )  # fmt: skip
+        tcgen05_commit(acc_ready)
+        tcgen05_commit(tile_free)
+
+
+@gluon.jit
+def _dc_db_output_partition(
+    dy_bufs, dc_tmem, db_tmem, q_tmem, stage_free, head_done, q_free, acc_ready, acc_free, dc_ptr, db_ptr,
+    dout_cumsum_ptr, length, stride_dc_row, stride_db_row, tiles, groups, chunks, heads, pid, nprog,
+    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
+):  # fmt: skip
+    """Per head the gradient of ``cs_t`` through the entering state's output, Σ_p (exp(cs)∘dy)·(C·Hᵀ); per tile dC
+    and dB, by 32-wide pieces."""
+    count = (tiles - pid + nprog - 1) // nprog
+    head_tl: gl.constexpr = TensorMemoryLayout([CHUNK, HEAD_DIM], col_stride=1)
+    row_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (CHUNK, HEAD_DIM), head_tl, gl.num_warps())
+    PIECE: gl.constexpr = 32
+    piece_tl: gl.constexpr = TensorMemoryLayout([CHUNK, PIECE], col_stride=1)
+    acc_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (CHUNK, PIECE), piece_tl, gl.num_warps())
+    rows = gl.arange(0, CHUNK, gl.SliceLayout(1, row_layout))
+    acc_rows = gl.arange(0, CHUNK, gl.SliceLayout(1, acc_layout))
+    acc_columns = gl.arange(0, PIECE, gl.SliceLayout(0, acc_layout))
+    padded = chunks * CHUNK
+    for i in range(count):
+        row, chunk, group = _fused_tile(pid + i * nprog, groups, chunks)
+        batch = row.to(gl.int64)
+        for member in range(HEADS_PER_GROUP):
+            k = i * HEADS_PER_GROUP + member
+            slot = k % 2
+            head = group * HEADS_PER_GROUP + member
+            mbarrier.wait(head_done.index(slot), (k // 2) & 1)
+            dys = dy_bufs.index(slot).reshape([CHUNK, HEAD_DIM]).load(row_layout).to(gl.float32)
+            dout = gl.sum(dys * q_tmem.index(slot).load(row_layout), 1)
+            _cta_barrier()
+            mbarrier.arrive(q_free.index(slot))
+            mbarrier.arrive(stage_free.index(slot))
+            gl.store(dout_cumsum_ptr + (batch * heads + head) * padded + chunk * CHUNK + rows, dout)
+        mbarrier.wait(acc_ready, i & 1)
+        steps = chunk * CHUNK + acc_rows
+        in_sequence = (steps < length)[:, None]
+        token = (batch * length + steps)[:, None]
+        for piece in gl.static_range(STATE // PIECE):
+            columns = group * STATE + piece * PIECE + acc_columns[None, :]
+            gl.store(
+                dc_ptr + token * stride_dc_row + columns,
+                dc_tmem.slice(piece * PIECE, PIECE).load(acc_layout).to(dc_ptr.dtype.element_ty), mask=in_sequence,
+            )  # fmt: skip
+            gl.store(
+                db_ptr + token * stride_db_row + columns,
+                db_tmem.slice(piece * PIECE, PIECE).load(acc_layout).to(db_ptr.dtype.element_ty), mask=in_sequence,
+            )  # fmt: skip
+        _cta_barrier()
+        mbarrier.arrive(acc_free)
+
+
+@gluon.jit(do_not_specialize=["length", "chunks", "tiles"])
+def _persistent_dc_db_kernel(
+    c_desc, b_desc, dcb_desc, dy_desc, x_desc, ds_desc, h_desc, cumsum_desc, scale_desc, dc_ptr, db_ptr,
+    dout_cumsum_ptr, length, chunks, heads, groups, tiles, stride_dc_row, stride_db_row,
+    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
+    H_LAYOUT: gl.constexpr, OUTPUT_WARPS: gl.constexpr, OUTPUT_REGS: gl.constexpr, WORKER_REGS: gl.constexpr,
+    num_warps: gl.constexpr,
+):  # fmt: skip
+    """:func:`_dc_db_kernel`'s dC, dB and output gradient of ``cs``, to the same bits (the output group sums each
+    row across as many warps as that kernel does), persistent over (chunk, group)
+    tiles with warp roles: the scale group (default), the output group, the MMA warp and the TMA warp, which stages
+    each head's dy, x, state gradient, entering state and decay rows."""
+    pid = gl.program_id(0)
+    nprog = gl.num_programs(0)
+    c_smem = gl.allocate_shared_memory(c_desc.dtype, [1, CHUNK, STATE], c_desc.layout)
+    b_smem = gl.allocate_shared_memory(b_desc.dtype, [1, CHUNK, STATE], b_desc.layout)
+    dcb_smem = gl.allocate_shared_memory(dcb_desc.dtype, [CHUNK, CHUNK], dcb_desc.layout)
+    # Once a tile's dCB MMAs are done, its buffer holds two heads' entering states.
+    h_bufs = dcb_smem._reinterpret(h_desc.dtype, [2, HEAD_DIM, STATE], H_LAYOUT)
+    dy_bufs = gl.allocate_shared_memory(dy_desc.dtype, [2, 1, CHUNK, HEAD_DIM], dy_desc.layout)
+    x_bufs = gl.allocate_shared_memory(x_desc.dtype, [2, 1, CHUNK, HEAD_DIM], x_desc.layout)
+    ds_bufs = gl.allocate_shared_memory(ds_desc.dtype, [2, HEAD_DIM, STATE], ds_desc.layout)
+    vec_bufs = gl.allocate_shared_memory(gl.float32, [4, 1, CHUNK], cumsum_desc.layout)
+    bar_layout: gl.constexpr = mbarrier.MBarrierLayout()
+    # One barrier each, the order fixed: tile_ready, tile_free, dcb_done, acc_ready, acc_free.
+    singles = gl.allocate_shared_memory(gl.int64, [5, 1], bar_layout)
+    tile_ready = singles.index(0)
+    tile_free = singles.index(1)
+    dcb_done = singles.index(2)
+    acc_ready = singles.index(3)
+    acc_free = singles.index(4)
+    stage_ready = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
+    stage_free = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
+    scaled_ready = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
+    h_ready = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
+    h_free = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
+    head_done = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
+    q_free = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
+    for i in gl.static_range(5):
+        mbarrier.init(singles.index(i), count=1)
+    for i in gl.static_range(2):
+        mbarrier.init(stage_ready.index(i), count=1)
+        mbarrier.init(stage_free.index(i), count=1)
+        mbarrier.init(scaled_ready.index(i), count=1)
+        mbarrier.init(h_ready.index(i), count=1)
+        mbarrier.init(h_free.index(i), count=1)
+        mbarrier.init(head_done.index(i), count=1)
+        mbarrier.init(q_free.index(i), count=1)
+    acc_tl: gl.constexpr = TensorMemoryLayout([CHUNK, STATE], col_stride=1)
+    dc_tmem = allocate_tensor_memory(gl.float32, [CHUNK, STATE], acc_tl)
+    db_tmem = allocate_tensor_memory(gl.float32, [CHUNK, STATE], acc_tl)
+    head_tl: gl.constexpr = TensorMemoryLayout([CHUNK, HEAD_DIM], col_stride=1)
+    q_tmem = allocate_tensor_memory(gl.float32, [2, CHUNK, HEAD_DIM], head_tl)
+    gl.warp_specialize(
+        [
+            (_dc_db_scale_partition, (
+                dy_bufs, x_bufs, vec_bufs, stage_ready, scaled_ready, tiles, pid, nprog, HEADS_PER_GROUP, CHUNK,
+                HEAD_DIM,
+            )),
+            (_dc_db_output_partition, (
+                dy_bufs, dc_tmem, db_tmem, q_tmem, stage_free, head_done, q_free, acc_ready, acc_free, dc_ptr, db_ptr,
+                dout_cumsum_ptr, length, stride_dc_row, stride_db_row, tiles, groups, chunks, heads, pid, nprog,
+                HEADS_PER_GROUP, CHUNK, HEAD_DIM, STATE,
+            )),
+            (_dc_db_mma_partition, (
+                c_smem, b_smem, dcb_smem, h_bufs, dy_bufs, x_bufs, ds_bufs, dc_tmem, db_tmem, q_tmem, tile_ready,
+                tile_free, dcb_done, acc_ready, acc_free, scaled_ready, h_ready, h_free, head_done, q_free, tiles, pid,
+                nprog, HEADS_PER_GROUP, CHUNK, HEAD_DIM, STATE,
+            )),
+            (_dc_db_load_partition, (
+                c_desc, b_desc, dcb_desc, dy_desc, x_desc, ds_desc, h_desc, cumsum_desc, scale_desc, c_smem, b_smem,
+                dcb_smem, h_bufs, dy_bufs, x_bufs, ds_bufs, vec_bufs, tile_ready, tile_free, dcb_done, stage_ready,
+                stage_free, h_ready, h_free, tiles, groups, chunks, heads, pid, nprog, HEADS_PER_GROUP, CHUNK,
+                HEAD_DIM, STATE,
+            )),
+        ],
+        [OUTPUT_WARPS, 1, 1],
+        [OUTPUT_REGS, WORKER_REGS, WORKER_REGS],
+    )  # fmt: skip
+    _cta_barrier()
+    for i in gl.static_range(5):
+        mbarrier.invalidate(singles.index(i))
+    for i in gl.static_range(2):
+        mbarrier.invalidate(stage_ready.index(i))
+        mbarrier.invalidate(stage_free.index(i))
+        mbarrier.invalidate(scaled_ready.index(i))
+        mbarrier.invalidate(h_ready.index(i))
+        mbarrier.invalidate(h_free.index(i))
+        mbarrier.invalidate(head_done.index(i))
+        mbarrier.invalidate(q_free.index(i))
+
+
 @functools.cache
 def _is_blackwell(device: int | None) -> bool:
     return torch.cuda.get_device_properties(device).major == 10
@@ -1433,6 +1687,13 @@ def uses_persistent_forward(x: torch.Tensor, states: torch.Tensor) -> bool:
     ``HALO_MAMBA2_PERSISTENT_FORWARD`` on (the default) and entering states in x's dtype, contiguous, as the state walk
     stores them by default, so TMA reads them as MMA operands."""
     return _PERSISTENT_FORWARD_ENABLED and states.dtype == x.dtype and states.is_contiguous()
+
+
+def uses_persistent_dc_db(x: torch.Tensor, states: torch.Tensor) -> bool:
+    """Whether :func:`group_dc_db`'s dC and dB take the persistent warp-specialized kernel instead:
+    ``HALO_MAMBA2_PERSISTENT_DC_DB`` on (the default) and entering states in x's dtype, contiguous, as the state walk
+    stores them by default, so TMA reads them as MMA operands."""
+    return _PERSISTENT_DC_DB_ENABLED and states.dtype == x.dtype and states.is_contiguous()
 
 
 def fuses_backward(x: torch.Tensor, chunk: int) -> bool:
@@ -1647,6 +1908,28 @@ def group_dc_db(
     ds_desc = TensorDescriptor(
         dstates, [dstates.numel() // state, state], [state, 1], list(ds_block), _shared_layout(ds_block, dstates.dtype)
     )
+    if uses_persistent_dc_db(x, states):
+        padded = chunks * _CHUNK
+        vec_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=2)
+
+        def rows_desc(table: torch.Tensor) -> TensorDescriptor:
+            flat = table.view(batch * heads, padded)
+            return TensorDescriptor(flat, list(flat.shape), [padded, 1], [1, _CHUNK], vec_layout)
+
+        flat_states = states.view(-1, state)
+        h_desc = TensorDescriptor(
+            flat_states, list(flat_states.shape), [state, 1], list(ds_block), _shared_layout(ds_block, x.dtype)
+        )
+        tiles = batch * chunks * groups
+        _persistent_dc_db_kernel[(min(tiles, _multiprocessors(x.device.index)),)](
+            _descriptor(C, _CHUNK), _descriptor(B, _CHUNK), dcb_desc, _descriptor(dy, _CHUNK), _descriptor(x, _CHUNK),
+            ds_desc, h_desc, rows_desc(cumsum), rows_desc(state_scale), dC, dB, dout_cumsum, length, chunks, heads,
+            groups, tiles, dC.stride(1), dB.stride(1), HEADS_PER_GROUP=heads // groups, CHUNK=_CHUNK,
+            HEAD_DIM=head_dim, STATE=state, H_LAYOUT=_shared_layout(ds_block, x.dtype),
+            OUTPUT_WARPS=_DC_DB_WARPS, OUTPUT_REGS=_DC_DB_OUTPUT_REGS, WORKER_REGS=_DC_DB_WORKER_REGS,
+            num_warps=_WARPS,
+        )  # fmt: skip
+        return dout_cumsum
     _dc_db_kernel[(groups, chunks, batch)](
         _descriptor(C, _CHUNK), _descriptor(B, _CHUNK), dcb_desc, _descriptor(dy, _CHUNK), _descriptor(x, _CHUNK),
         ds_desc, states, cumsum, state_scale, dC, dB, dout_cumsum, length, chunks, heads, dC.stride(1), dB.stride(1),
