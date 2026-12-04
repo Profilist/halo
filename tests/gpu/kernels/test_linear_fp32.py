@@ -74,11 +74,21 @@ def test_replayed_columns_take_the_computed_gradients(tokens, hidden, experts, d
     grad = torch.randn(tokens, 6, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7))
     values = linear_fp32(x, weight).gather(1, columns)
     computed = _run(lambda a, b: linear_fp32(a, b).gather(1, columns).sigmoid(), x, weight, grad)
-    saved, fp32_matmul.SPARSE_COLUMN_GRAD = fp32_matmul.SPARSE_COLUMN_GRAD, sparse
+    gathers = []
+
+    def counted(*args):
+        gathers.append(args[0].shape)
+        return column_rows_grad(*args)
+
+    column_rows_grad = fp32_matmul._column_rows_grad
+    saved = fp32_matmul.SPARSE_COLUMN_GRAD
+    fp32_matmul.SPARSE_COLUMN_GRAD, fp32_matmul._column_rows_grad = sparse, counted
     try:
         replayed = _run(lambda a, b: replayed_linear_fp32_columns(a, b, columns, values).sigmoid(), x, weight, grad)
     finally:
-        fp32_matmul.SPARSE_COLUMN_GRAD = saved
+        fp32_matmul.SPARSE_COLUMN_GRAD, fp32_matmul._column_rows_grad = saved, column_rows_grad
+    # The sparse backward runs exactly where its knob and the tensor cores take it.
+    assert gathers == ([(tokens, 6)] if sparse and dtype == torch.bfloat16 else [])
     if dtype != torch.bfloat16:
         for got, want in zip(replayed, computed, strict=True):
             assert fro_rel_err(got, want) < FP32_ORDER_REL_TOL

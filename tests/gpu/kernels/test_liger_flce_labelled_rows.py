@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Halo's fused-loss forward over the labelled rows alone gives Liger's loss, token accuracy and predicted tokens, an
-input gradient zero on the unlabelled rows and Liger's on the rest, and a head gradient as close to fp64 as Liger's;
-with every row labelled it is Liger's bit for bit. It reads the device once, and its cross-entropy kernel compiles one
+input gradient zero on the unlabelled rows and Liger's bits on the rest, and a head gradient as close to fp64 as
+Liger's, in sum and mean, with an fp32 accumulator, a softcap, a frozen head or no input gradient; with every row
+labelled it is Liger's bit for bit. It reads the device once, and its cross-entropy kernel compiles one
 binary for every label count, where Liger's compiles one per divisibility class."""
 
 import warnings
@@ -12,7 +13,7 @@ import torch
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 
 from halo.model_loading.liger import cross_entropy
-from halo.model_loading.liger.cross_entropy import fused_loss_chunk_budget, patch_liger_flce_backward
+from halo.model_loading.liger.cross_entropy import fused_loss_chunk_budget, patch_liger_flce
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
@@ -36,62 +37,97 @@ def _case(labelled: str = "prompts"):
     return hidden, weight, target
 
 
-def _run(hidden, weight, target, *, halo_forward: bool, **options):
-    patch_liger_flce_backward()
+def _run(hidden, weight, target, *, halo_forward: bool, frozen_head=False, input_grad=True, **options):
+    """``(loss, token accuracy, predicted tokens, input grad, head grad)`` and whether Halo's forward ran; Liger's run
+    takes Liger's own forward and kernel."""
+    calls = []
+    labelled_rows_forward = cross_entropy._labelled_rows_forward
+
+    def counted(*args, **kwargs):
+        calls.append(args[0].shape)
+        return labelled_rows_forward(*args, **kwargs)
+
+    patch_liger_flce()
     if not halo_forward:
         liger_flce_ops.fused_linear_cross_entropy_forward = LIGER_FORWARD
+        liger_flce_ops.liger_cross_entropy_kernel = LIGER_KERNEL
+    cross_entropy._labelled_rows_forward = counted
     try:
-        hidden, weight = hidden.detach().clone().requires_grad_(True), weight.detach().clone().requires_grad_(True)
+        hidden = hidden.detach().clone().requires_grad_(input_grad)
+        weight = weight.detach().clone().requires_grad_(not frozen_head)
         result = liger_fused_linear_cross_entropy(
             hidden,
             weight,
             target,
-            reduction="sum",
             chunk_mem_const=fused_loss_chunk_budget(ROWS, weight),
             return_token_accuracy=True,
             return_predicted_tokens=True,
-            **options,
+            **{"reduction": "sum", **options},
         )
-        result.loss.backward()
+        if input_grad:
+            result.loss.backward()
     finally:
-        patch_liger_flce_backward()
-    return result.loss.detach(), result.token_accuracy, result.predicted_tokens, hidden.grad, weight.grad
+        cross_entropy._labelled_rows_forward = labelled_rows_forward
+        patch_liger_flce()
+    outputs = (result.loss.detach(), result.token_accuracy, result.predicted_tokens, hidden.grad, weight.grad)
+    return outputs, bool(calls)
 
 
-def test_labelled_rows_give_liger_loss_and_gradients() -> None:
+# (reduction, accum_dtype, softcap, frozen head, input needs grad): the causal-LM loss in sum and mean, and
+# fused_head_ce_sum's fp32 accumulator, softcap and frozen head.
+OPTIONS = (
+    ("sum", None, None, False, True),
+    ("mean", None, None, False, True),
+    ("sum", torch.float32, None, False, True),
+    ("sum", torch.float32, 30.0, True, True),
+    ("mean", None, None, False, False),
+)
+
+
+def test_labelled_rows_give_liger_loss_and_gradients(reduction, accum_dtype, softcap, frozen_head, input_grad) -> None:
     hidden, weight, target = _case()
-    liger = _run(hidden, weight, target, halo_forward=False)
-    halo = _run(hidden, weight, target, halo_forward=True)
+    options = {"reduction": reduction, "accum_dtype": accum_dtype, "softcap": softcap}
+    shape = {"frozen_head": frozen_head, "input_grad": input_grad}
+    liger, liger_ran_halo = _run(hidden, weight, target, halo_forward=False, **shape, **options)
+    halo, halo_ran_halo = _run(hidden, weight, target, halo_forward=True, **shape, **options)
+    assert halo_ran_halo and not liger_ran_halo, "the forward under test is not the one that ran"
     assert fro_rel_err(halo[0], liger[0]) < 1e-6, (halo[0], liger[0])
     assert torch.equal(halo[1], liger[1]) and torch.equal(halo[2], liger[2])
+    if not input_grad:
+        assert halo[3] is None and liger[3] is None
+        return
     unlabelled = target == -100
     assert torch.count_nonzero(halo[3][unlabelled]) == 0
-    assert fro_rel_err(halo[3][~unlabelled], liger[3][~unlabelled]) < 1e-2
+    assert torch.equal(halo[3][~unlabelled], liger[3][~unlabelled]), "a labelled row's input gradient moved"
+    if frozen_head:
+        assert halo[4] is None and liger[4] is None
+        return
     probs = torch.softmax(hidden.double() @ weight.double().t(), dim=-1)
     probs[~unlabelled, target[~unlabelled]] -= 1
     probs[unlabelled] = 0
-    exact_head = probs.t() @ hidden.double()
+    exact_head = (probs.t() @ hidden.double()) / ((~unlabelled).sum() if reduction == "mean" else 1)
     assert fro_rel_err(halo[4], exact_head) <= 1.01 * fro_rel_err(liger[4], exact_head)
 
 
 def test_every_row_labelled_is_liger_bit_for_bit() -> None:
     hidden, weight, target = _case("all")
-    for got, want in zip(
-        _run(hidden, weight, target, halo_forward=True), _run(hidden, weight, target, halo_forward=False), strict=True
-    ):
+    halo, ran = _run(hidden, weight, target, halo_forward=True)
+    assert ran
+    for got, want in zip(halo, _run(hidden, weight, target, halo_forward=False)[0], strict=True):
         assert torch.equal(got, want)
 
 
 def test_no_row_labelled_gives_zero() -> None:
     hidden, weight, target = _case("none")
-    loss, _, predicted, grad_input, grad_weight = _run(hidden, weight, target, halo_forward=True)
+    (loss, _, predicted, grad_input, grad_weight), ran = _run(hidden, weight, target, halo_forward=True)
+    assert ran
     assert loss.item() == 0.0 and (predicted == -1).all()
     assert torch.count_nonzero(grad_input) == 0 and torch.count_nonzero(grad_weight) == 0
 
 
 def test_reads_the_device_once() -> None:
     hidden, weight, target = _case()
-    patch_liger_flce_backward()
+    patch_liger_flce()
     hidden = hidden.detach().requires_grad_(True)
     torch.cuda.synchronize()
     with warnings.catch_warnings(record=True) as caught:
@@ -158,9 +194,14 @@ def test_no_label_count_compiles_a_second_binary() -> None:
 @gpu_test_main(exact_world_size=1, prefix="liger_flce_labelled_rows", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
-    record_check(
-        checks, "labelled_rows_give_liger_loss_and_gradients", test_labelled_rows_give_liger_loss_and_gradients
-    )
+    for reduction, accum_dtype, softcap, frozen_head, input_grad in OPTIONS:
+        record_check(
+            checks,
+            f"labelled_rows_give_liger_loss_and_gradients[{reduction},{accum_dtype},{softcap},{frozen_head},{input_grad}]",
+            lambda: test_labelled_rows_give_liger_loss_and_gradients(
+                reduction, accum_dtype, softcap, frozen_head, input_grad
+            ),
+        )
     record_check(checks, "every_row_labelled_is_liger_bit_for_bit", test_every_row_labelled_is_liger_bit_for_bit)
     record_check(checks, "no_row_labelled_gives_zero", test_no_row_labelled_gives_zero)
     record_check(checks, "reads_the_device_once", test_reads_the_device_once)

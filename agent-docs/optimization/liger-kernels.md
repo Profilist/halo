@@ -310,7 +310,7 @@ in its low bits (closer to fp64). On one B200 at Lightning's head the loss's for
 `use_token_scaling` (SFT's `dft`) keeps Liger's chunks, since Liger then copies each chunk's logits. Liger's backward
 compares `grad_output` with a one it builds from a host scalar to skip scaling the gradients, a pageable copy that
 waits for the stream to drain at the start of every backward (10 ms at 1024 tokens on 8× B200). Halo replaces that
-backward (`patch_liger_flce_backward`) with one that scales unconditionally with Liger's own kernel; the scale by one
+backward (`patch_liger_flce`) with one that scales unconditionally with Liger's own kernel; the scale by one
 it would skip is exact.
 
 Halo also replaces Liger's forward (`_fused_loss_forward`, installed by the same patch) for a CUDA, bias-free,

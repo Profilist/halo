@@ -40,6 +40,14 @@ def _torch_indices(scores: torch.Tensor, top_k: int, biases: tuple[torch.Tensor,
     return torch.topk(scores, top_k, dim=-1, sorted=False).indices
 
 
+def test_a_row_short_of_finite_scores_picks_distinct_experts() -> None:
+    """Fewer than k scores above -inf: torch fills the rest with the lowest-index -inf columns."""
+    scores = torch.full((3, 8), float("-inf"), device="cuda")
+    scores[0, 5] = 1.0
+    scores[1, 2:4] = 0.5
+    assert torch.equal(topk_select(scores, 3), _torch_indices(scores, 3, ()))
+
+
 def test_matches_torch_topk(experts: int, top_k: int) -> None:
     generator = torch.Generator(device="cuda").manual_seed(experts * 64 + top_k)
     for kind in ("random", "tied", "saturated"):
@@ -81,15 +89,22 @@ def test_a_layer_routes_as_through_torch() -> None:
         for bias in (None, torch.randn(layer.num_experts, generator=generator, device="cuda") * 0.1):
             if bias is not None:
                 layer.balancing_biases = bias
-            routes = []
+            routes, kernel_calls = [], []
+
+            def counted(*args, **kwargs):
+                kernel_calls.append(args[1])
+                return topk_select(*args, **kwargs)
+
             for fused in (True, False):
-                saved, shared_experts_layer.TOPK_SELECT_ENABLED = shared_experts_layer.TOPK_SELECT_ENABLED, fused
+                saved = moe_topk_select.TOPK_SELECT_ENABLED, shared_experts_layer.topk_select
+                moe_topk_select.TOPK_SELECT_ENABLED, shared_experts_layer.topk_select = fused, counted
                 try:
                     indices, weights = layer.route_tokens_to_experts(logits)
                 finally:
-                    shared_experts_layer.TOPK_SELECT_ENABLED = saved
+                    moe_topk_select.TOPK_SELECT_ENABLED, shared_experts_layer.topk_select = saved
                 (grad,) = torch.autograd.grad(weights.sum(), logits)
                 routes.append((indices, weights.detach(), grad))
+            assert kernel_calls == [layer.top_k], "the fused selection ran on the knob's off side or not at all"
             for got, want in zip(*routes, strict=True):
                 assert torch.equal(got, want), f"{cls.__name__}: the fused selection routed differently"
 
@@ -99,6 +114,11 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for experts, top_k in SHAPES:
         record_check(checks, f"matches_torch_topk[{experts},{top_k}]", lambda: test_matches_torch_topk(experts, top_k))
+    record_check(
+        checks,
+        "a_row_short_of_finite_scores_picks_distinct_experts",
+        test_a_row_short_of_finite_scores_picks_distinct_experts,
+    )
     record_check(checks, "reads_strided_rows_and_empty_inputs", test_reads_strided_rows_and_empty_inputs)
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(checks, "a_layer_routes_as_through_torch", test_a_layer_routes_as_through_torch)

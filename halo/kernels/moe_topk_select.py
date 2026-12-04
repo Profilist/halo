@@ -53,7 +53,9 @@ def _topk_select_kernel(
     kth = tl.max(work, axis=1)
     for _ in tl.static_range(TOP_K):
         kth = tl.max(work, axis=1)
-        first = tl.min(tl.where(work == kth[:, None], cols[None, :], E_PAD), axis=1)
+        # Unpicked live columns only, so a row with fewer than k finite scores still picks k distinct experts.
+        open_cols = (work == kth[:, None]) & ~picked & col_live[None, :]
+        first = tl.min(tl.where(open_cols, cols[None, :], E_PAD), axis=1)
         hit = cols[None, :] == first[:, None]
         picked = picked | hit
         work = tl.where(hit, float("-inf"), work)
@@ -74,10 +76,11 @@ def _topk_select_kernel(
 
 
 def supports_topk_select(scores: torch.Tensor, top_k: int) -> bool:
-    """Whether :func:`topk_select` runs ``scores`` in its kernel: a 2-D fp32 CUDA tensor of at most
+    """Whether :func:`topk_select` runs ``scores`` in its kernel: the knob on, a 2-D fp32 CUDA tensor of at most
     :data:`MAX_EXPERTS` columns and a ``top_k`` of at most :data:`MAX_TOP_K` within them."""
     return (
-        scores.is_cuda
+        TOPK_SELECT_ENABLED
+        and scores.is_cuda
         and scores.dim() == 2
         and scores.dtype == torch.float32
         and 1 <= top_k <= min(MAX_TOP_K, scores.shape[1])
@@ -87,8 +90,9 @@ def supports_topk_select(scores: torch.Tensor, top_k: int) -> bool:
 
 def topk_select(scores: torch.Tensor, top_k: int, biases: tuple[torch.Tensor | None, ...] = ()) -> torch.Tensor:
     """``torch.topk(scores + biases[0] + biases[1], top_k, dim=-1, sorted=False).indices`` as int64, the same indices in
-    the same order: ``scores`` ``[T, E]`` fp32, each bias ``[E]`` or None, added in order in fp32. A NaN score, which
-    torch ranks above every number, is not supported. :func:`supports_topk_select` says where it runs."""
+    the same order: ``scores`` ``[T, E]`` fp32, each bias ``[E]`` or None, added in order in fp32. Two orders torch keeps
+    apart are not: a NaN, which it ranks above every number, and ``-0.0``, which it ranks below ``+0.0``; neither
+    arises from bounded scores plus finite biases. :func:`supports_topk_select` says where it runs."""
     if len(biases) > 2:
         raise ValueError(f"topk_select takes at most two biases, got {len(biases)}")
     first, second = (*biases, None, None)[:2]
@@ -122,7 +126,7 @@ def warm_topk_select(num_experts: int, top_k: int, bias_counts: tuple[int, ...],
     """Compile :func:`topk_select` for ``num_experts`` and ``top_k`` with each of ``bias_counts`` fp32 biases, so no step
     compiles it; a no-op with the knob off."""
     scores = torch.zeros((1, num_experts), device=device, dtype=torch.float32)
-    if not (TOPK_SELECT_ENABLED and supports_topk_select(scores, top_k)):
+    if not supports_topk_select(scores, top_k):
         return
     bias = torch.zeros(num_experts, device=device, dtype=torch.float32)
     for count in bias_counts:

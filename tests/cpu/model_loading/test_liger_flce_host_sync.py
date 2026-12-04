@@ -16,7 +16,7 @@ from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import (
     FUSED_LOSS_CHUNK_LOGITS,
     fused_loss_chunk_budget,
-    patch_liger_flce_backward,
+    patch_liger_flce,
 )
 
 
@@ -29,7 +29,7 @@ def patched(monkeypatch):
         (liger_ce_ops, "liger_cross_entropy_kernel"),
     ):
         monkeypatch.setattr(owner, name, getattr(owner, name))
-    patch_liger_flce_backward()
+    patch_liger_flce()
 
 
 class _RecordingMul:

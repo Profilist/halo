@@ -693,6 +693,7 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
     )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
     verify_upstream_parameters(nemotron_modeling.NemotronHMoE.__init__, ("self", "config", "layer_idx"), patch)
     verify_upstream_parameters(
         nemotron_modeling.NemotronHBlock.forward,
