@@ -36,7 +36,7 @@ def test_policy_dtypes_follow_the_precision_flags(compute_dtype, fp32_reduce, re
 def test_the_wrap_reduces_in_the_dtype_it_is_handed(fp32_reduce, reduce_dtype):
     policies = []
 
-    def record(_model, _mesh, policy, *_):
+    def record(_model, _mesh, policy, *_, **_unit_sizing):
         policies.append(policy)
         return 1
 
