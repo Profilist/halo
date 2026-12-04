@@ -2,12 +2,15 @@
 """``linear_fp32`` on the tensor cores keeps fp32 accuracy: its logits and both gradients land within fp32 summation
 order of an fp64 reference, as the fp32 ``F.linear`` it replaces does, while one bf16 rounding of the gradient would
 land orders of magnitude further. Off its conditions it is that ``F.linear``. Its columns replayed from their values
-take both gradients as the computed product gathered at those columns does: bit for bit on the tensor cores, within
-fp32 rounding off them, where cuBLAS may order the weight gradient's operands another way."""
+take both gradients as the computed product gathered at those columns does: the weight gradient bit for bit on the
+tensor cores, the input gradient there summed from the selected weight rows in fp32, at least as close to fp64 (bit for
+bit with ``HALO_EP_ROUTER_SPARSE_GRAD`` off), and within fp32 rounding off the tensor cores, where cuBLAS may order the
+weight gradient's operands another way."""
 
 import torch
 import torch.nn.functional as F
 
+from halo.kernels import fp32_matmul
 from halo.kernels.fp32_matmul import linear_fp32, replayed_linear_fp32_columns
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
@@ -64,16 +67,31 @@ def test_off_its_conditions_it_is_the_fp32_linear() -> None:
         assert torch.equal(linear_fp32(x, weight), F.linear(x.float(), weight.float()))
 
 
-def test_replayed_columns_take_the_computed_gradients(tokens, hidden, experts, dtype) -> None:
+def test_replayed_columns_take_the_computed_gradients(tokens, hidden, experts, dtype, sparse) -> None:
     """A router's top-6 columns, through the sigmoid its gate weights read, replayed or gathered from the product."""
     x, weight, _ = _case(tokens, hidden, experts, dtype)
     columns = torch.rand(tokens, experts, device="cuda").topk(6, dim=-1).indices
     grad = torch.randn(tokens, 6, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7))
     values = linear_fp32(x, weight).gather(1, columns)
     computed = _run(lambda a, b: linear_fp32(a, b).gather(1, columns).sigmoid(), x, weight, grad)
-    replayed = _run(lambda a, b: replayed_linear_fp32_columns(a, b, columns, values).sigmoid(), x, weight, grad)
-    for got, want in zip(replayed, computed, strict=True):
-        assert torch.equal(got, want) if dtype == torch.bfloat16 else fro_rel_err(got, want) < FP32_ORDER_REL_TOL
+    saved, fp32_matmul.SPARSE_COLUMN_GRAD = fp32_matmul.SPARSE_COLUMN_GRAD, sparse
+    try:
+        replayed = _run(lambda a, b: replayed_linear_fp32_columns(a, b, columns, values).sigmoid(), x, weight, grad)
+    finally:
+        fp32_matmul.SPARSE_COLUMN_GRAD = saved
+    if dtype != torch.bfloat16:
+        for got, want in zip(replayed, computed, strict=True):
+            assert fro_rel_err(got, want) < FP32_ORDER_REL_TOL
+        return
+    assert torch.equal(replayed[0], computed[0]) and torch.equal(replayed[2], computed[2])
+    if not sparse:
+        assert torch.equal(replayed[1], computed[1])
+        return
+    sigmoid = values.sigmoid().double()
+    full = torch.zeros(tokens, experts, device="cuda", dtype=torch.float64)
+    full.scatter_(1, columns, grad.double() * sigmoid * (1 - sigmoid))
+    exact = full @ weight.double()
+    assert fro_rel_err(replayed[1], exact) <= fro_rel_err(computed[1], exact) * (1 + 1e-3)
 
 
 @gpu_test_main(exact_world_size=1, prefix="linear_fp32", partial_state=False)
@@ -88,11 +106,12 @@ def run(ctx) -> dict:
     record_check(checks, "off_its_conditions_it_is_the_fp32_linear", test_off_its_conditions_it_is_the_fp32_linear)
     for tokens, hidden, experts in SHAPES:
         for dtype in (torch.bfloat16, torch.float32):
-            record_check(
-                checks,
-                f"replayed_columns_take_the_computed_gradients[{tokens}x{hidden}x{experts},{dtype}]",
-                lambda: test_replayed_columns_take_the_computed_gradients(tokens, hidden, experts, dtype),
-            )
+            for sparse in (True, False):
+                record_check(
+                    checks,
+                    f"replayed_columns_take_the_computed_gradients[{tokens}x{hidden}x{experts},{dtype},{sparse=}]",
+                    lambda: test_replayed_columns_take_the_computed_gradients(tokens, hidden, experts, dtype, sparse),
+                )
     return {"checks": checks}
 
 

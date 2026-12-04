@@ -156,6 +156,12 @@ class EPRoutingMixin:
     def _selection_scores(self, scores: torch.Tensor) -> torch.Tensor:
         """``scores`` plus the declared native correction slot, then the transient balancing bias, as a
         served copy applies them; ``scores`` itself when neither applies. Gate weights stay unbiased."""
+        for bias in self._selection_biases(scores):
+            scores = scores + bias
+        return scores
+
+    def _selection_biases(self, scores: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """The biases :meth:`_selection_scores` adds to ``scores``, in its order."""
         target = self._native_balancing_target()
         if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
             raise AttributeError(
@@ -165,12 +171,9 @@ class EPRoutingMixin:
                 f"silently drop the pretrained correction bias. Fix the declaration, or override "
                 f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
             )
-        if target is not None:
-            scores = scores + getattr(*target)
-        bias = self._transient_balancing_bias(scores)
-        if bias is not None:
-            scores = scores + bias
-        return scores
+        biases = () if target is None else (getattr(*target),)
+        transient = self._transient_balancing_bias(scores)
+        return biases if transient is None else (*biases, transient)
 
     def _apply_routing_replay(self, topk_indices: torch.Tensor) -> torch.Tensor:
         """``topk_indices`` with the armed routing-replay mask's rows swapped in (-1 keeps a token's natural
