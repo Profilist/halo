@@ -30,12 +30,25 @@ SEED = 42
 BATCH, SEQ = 2, 128
 
 
+# About 20 ms of a B200's clock: far longer than a reduce, so work queued behind it on a side stream that nothing waits
+# for lands after the gradients are read.
+DELAY_CYCLES = 40_000_000
+
+
 def _step(
-    ctx, family: str, *, buckets: bool, deferred: bool, side_stream: bool = False, cap_bytes=None, control=False
+    ctx,
+    family: str,
+    *,
+    buckets: bool,
+    deferred: bool,
+    side_stream: bool = False,
+    cap_bytes=None,
+    control=False,
+    delay_side_stream=False,
 ):
     """The loss, every gradient, and the sizes of the all-reduces the backward's hooks ran, on the second of two steps
     (the first warms the kernels). ``side_stream`` forces the shared expert onto its stream; ``cap_bytes`` sizes the
-    buckets."""
+    buckets; ``delay_side_stream`` queues a long kernel on any stream but the default one before each hook's take."""
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES[family]).to(ctx.device, torch.bfloat16)
     apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
@@ -63,6 +76,15 @@ def _step(
             stack.enter_context(mock.patch.object(grad_reduce, "_last_window_numel", {}))
         if control:
             stack.enter_context(mock.patch.object(grad_reduce._HookBucket, "finish", lambda self: self.work.wait()))
+        if delay_side_stream:
+            take = grad_reduce._HookBucket.take
+
+            def delayed_take(bucket, grad):
+                if torch.cuda.current_stream() != torch.cuda.default_stream():
+                    torch.cuda._sleep(DELAY_CYCLES)
+                return take(bucket, grad)
+
+            stack.enter_context(mock.patch.object(grad_reduce._HookBucket, "take", delayed_take))
         for _ in range(2):
             model.zero_grad(set_to_none=True)
             reduces.clear()
@@ -120,6 +142,15 @@ def run(ctx):
     checks["side_stream_small_buckets_start_inside_the_backward"] = len(reduces) > 1
     checks["side_stream_small_buckets_loss_matches_bitwise"] = torch.equal(loss, side_loss)
     checks["side_stream_small_buckets_grads_match_bitwise"] = not differing
+    # The same with a long kernel ahead of each side-stream take: the reduce waits for it, and the add-back lands on the
+    # default stream, where the gradients are read.
+    loss, grads, _, _ = _step(
+        ctx, ARGS.family, buckets=True, deferred=True, side_stream=True, cap_bytes=cap, delay_side_stream=True
+    )
+    differing = _differing(grads, side_grads)
+    log(f"{ARGS.family} side stream delayed: {len(differing)} gradients differ")
+    checks["side_stream_delayed_loss_matches_bitwise"] = torch.equal(loss, side_loss)
+    checks["side_stream_delayed_grads_match_bitwise"] = not differing
     _, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, control=True)
     differing = _differing(grads, ref_grads)
     log(f"{ARGS.family} control: {len(differing)} gradients differ")

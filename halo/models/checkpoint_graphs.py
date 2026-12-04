@@ -80,11 +80,14 @@ def _stable_digest(value: object) -> int:
 
 def call_geometry_digest(hidden: torch.Tensor, keywords: dict) -> int:
     """A digest, the same on every rank for the same batch, of a call's geometry: the hidden state's shape, dtype and
-    grad, and each keyword's value, or its geometry for a tensor and its type for any other object."""
+    grad, and each keyword's value, or for a tensor its geometry and which earlier keyword it shares, and for any other
+    object its type: what a call's key compares beside its parameters."""
     parts = [tuple(hidden.shape), str(hidden.dtype), hidden.requires_grad]
+    seen: dict[int, int] = {}
     for name, value in keywords.items():
         if isinstance(value, torch.Tensor):
-            parts.append((name, tuple(value.shape), str(value.dtype)))
+            shared = seen.setdefault(id(value), len(seen))
+            parts.append((name, tuple(value.shape), str(value.dtype), shared))
         elif isinstance(value, _SCALAR_TYPES):
             parts.append((name, repr(value)))
         else:
