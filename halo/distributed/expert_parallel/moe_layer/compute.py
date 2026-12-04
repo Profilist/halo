@@ -11,6 +11,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.deepep.settings import EP_GATHER_AT_WIRE_WIDTH
 from halo.env import env_flag, env_optional_flag
@@ -36,6 +37,7 @@ from halo.kernels.moe_route_sort import (
     sort_routing_by_expert,
     warm_route_sort_kernels,
 )
+from halo.kernels.row_sum import warm_row_sum
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -229,6 +231,9 @@ class EPExpertComputeMixin:
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
+                    # The combine's output, a view of the padded transport buffer, meets the shared expert's in
+                    # output_sum.
+                    warm_row_sum(device, dtype, hidden, padded_wire_hidden(hidden))
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
