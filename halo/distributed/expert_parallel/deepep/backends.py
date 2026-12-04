@@ -243,6 +243,15 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def wire_width(self) -> int:
+        """The row width the transport carries."""
+        return self._d.hidden_dim
+
+    def wire_rows(self, t: torch.Tensor) -> torch.Tensor:
+        """``t`` as the transport takes it in: contiguous rows."""
+        return t.contiguous()
+
     @abstractmethod
     def ensure(
         self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest: Callable[[], int] | None = None
@@ -478,11 +487,30 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x)
 
+    @property
+    def wire_width(self) -> int:
+        return self._padded_hidden
+
+    def wire_rows(self, t: torch.Tensor) -> torch.Tensor:
+        # The pad pass reads rows at their own stride, so unit-strided rows need no contiguous copy first.
+        if self._needs_pad and t.dim() == 2 and t.stride(-1) == 1:
+            return t
+        return t.contiguous()
+
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two). Rows already laid out at the
+        wire width (the quack expert FFN writes its combine's rows so) are taken as they lie: the columns past the
+        hidden width ride the wire and are dropped after it."""
         if not self._needs_pad:
             return t
-        return pad_rows(t, self._padded_hidden)
+        padded = self._padded_hidden
+        if (
+            t.dim() == 2
+            and t.stride() == (padded, 1)
+            and (t.storage_offset() + t.shape[0] * padded) * t.element_size() <= t.untyped_storage().nbytes()
+        ):
+            return t.as_strided((t.shape[0], padded), (padded, 1))
+        return pad_rows(t, padded)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:
         """Drop the wire padding as a view: every consumer reads the padded row stride like a contiguous row."""

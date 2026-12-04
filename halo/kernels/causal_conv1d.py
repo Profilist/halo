@@ -27,14 +27,14 @@ _BWD_ROWS = 128
 _BWD_BLOCK_C = 256
 _BWD_WARPS = 4
 # The Gluon kernels on the GPUs they were measured on. A thread owns one 16-byte copy of a row, 8 channels of a
-# 2-byte dtype, and one warp a block; the forward's ring holds 24 rows and a loop step takes 2, the backward's 24 rows
-# of each input and 4. The forward walks strips of 128 rows, the backward the Triton backward's strips.
+# 2-byte dtype, and one warp a block; each ring holds 16 rows (a power of two, so a slot is a mask) and a loop step
+# takes 4. The forward walks strips of 128 rows, the backward the Triton backward's strips.
 _GLUON = env_flag("HALO_GLUON_CAUSAL_CONV", True)
 _GLUON_VEC = 8
-_GLUON_FWD_RING = 24
-_GLUON_FWD_STEP = 2
+_GLUON_FWD_RING = 16
+_GLUON_FWD_STEP = 4
 _GLUON_FWD_ROWS = 128
-_GLUON_BWD_RING = 24
+_GLUON_BWD_RING = 16
 _GLUON_BWD_STEP = 4
 
 

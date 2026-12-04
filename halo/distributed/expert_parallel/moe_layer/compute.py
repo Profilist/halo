@@ -11,6 +11,8 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.deepep.settings import EP_GATHER_AT_WIRE_WIDTH
 from halo.env import env_optional_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
@@ -47,6 +49,7 @@ class EPExpertComputeMixin:
     """Expert compute, mixed into :class:`EPMoELayerBase`, whose construction builds the state annotated here."""
 
     ep_config: EPConfig
+    dispatcher: DeepEPDispatcher
     ep_size: int
     experts_per_rank: int
     expert_start: int
@@ -211,6 +214,7 @@ class EPExpertComputeMixin:
                         top_k,
                         self._expert_ffn_activation,
                         device,
+                        self._combine_width(),
                     )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -439,7 +443,15 @@ class EPExpertComputeMixin:
             inv_map,
             self._expert_ffn_activation,
             output_unused=output_unused and self._supports_output_skip,
+            out_width=self._combine_width(),
         )
+
+    def _combine_width(self) -> int | None:
+        """The row width the combine's transport carries, at which the quack expert FFN lays its output and the
+        received rows' gradient; None at ``ep_size`` 1, where the output meets the residual instead."""
+        if self.ep_size <= 1 or not EP_GATHER_AT_WIRE_WIDTH:
+            return None
+        return self.dispatcher.wire_width
 
     def _grouped_expert_ffn(
         self,

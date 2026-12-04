@@ -109,3 +109,41 @@ def test_the_round_trip_holds_for_the_shapes_a_dispatch_produces(shape):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_rows_laid_at_the_wire_width_ride_it_as_they_lie():
+    """The quack expert FFN writes its combine's rows at the wire width: the wire takes that storage, no pad pass."""
+    backend = _backend(GPTOSS_HIDDEN)
+    storage = torch.zeros(5, 3072, dtype=torch.bfloat16)
+    rows = storage[:, :GPTOSS_HIDDEN]
+    rows.copy_(torch.randn(5, GPTOSS_HIDDEN))
+    wire = backend._pad(rows)
+    assert wire.data_ptr() == storage.data_ptr() and wire.shape == (5, 3072)
+    assert torch.equal(wire, storage)
+
+
+def test_rows_at_another_stride_are_padded():
+    backend = _backend(GPTOSS_HIDDEN)
+    rows = torch.randn(5, 4000)[:, :GPTOSS_HIDDEN]
+    wire = backend._pad(rows)
+    assert wire.shape == (5, 3072) and wire.data_ptr() != rows.data_ptr()
+    assert torch.equal(wire, torch.nn.functional.pad(rows, (0, 3072 - GPTOSS_HIDDEN)))
+
+
+def test_a_wire_strided_view_whose_storage_ends_early_is_padded():
+    """The last row's padding columns must lie in the storage before the wire takes it."""
+    backend = _backend(GPTOSS_HIDDEN)
+    short = torch.randn(5 * 3072 - 192)
+    rows = short.as_strided((5, GPTOSS_HIDDEN), (3072, 1))
+    wire = backend._pad(rows)
+    assert wire.data_ptr() != short.data_ptr()
+    assert torch.equal(wire[:, :GPTOSS_HIDDEN], rows) and not wire[:, GPTOSS_HIDDEN:].any()
+
+
+def test_wire_rows_skip_the_contiguous_copy_only_where_the_pad_reads_row_strides():
+    strided = torch.randn(5, 3072)[:, :GPTOSS_HIDDEN]
+    assert _backend(GPTOSS_HIDDEN).wire_rows(strided) is strided
+    conforming = torch.randn(5, 512)[:, :256]
+    assert _backend(256).wire_rows(conforming).is_contiguous()
+    columns = torch.randn(GPTOSS_HIDDEN, 5).t()
+    assert _backend(GPTOSS_HIDDEN).wire_rows(columns).is_contiguous()

@@ -242,13 +242,13 @@ class _ExpertFFN(torch.autograd.Function):
     backward rebuilds the weighted activation in the down projection's ``dact`` epilogue."""
 
     @staticmethod
-    def forward(ctx, x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused):
+    def forward(ctx, x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width):
         configs = _configs(torch.cuda.get_device_capability(x.device))
         preact, postact = _up_projection(
             x, up_w, a_idx, cu_seqlens, activation, configs, with_activation=not output_unused
         )
         ctx.save_for_backward(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, preact)
-        ctx.activation, ctx.configs = activation, configs
+        ctx.activation, ctx.configs, ctx.out_width = activation, configs, out_width
         if output_unused:
             return x.new_empty((inv_map.shape[0], down_w.shape[-1]))
         expert_out = _gemm(
@@ -258,7 +258,7 @@ class _ExpertFFN(torch.autograd.Function):
             configs["down"],
             cu_seqlens_m=cu_seqlens,
         )
-        return gather_reduce_rows(expert_out, inv_map, weights)
+        return gather_reduce_rows(expert_out, inv_map, weights, out_width=out_width)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -290,9 +290,9 @@ class _ExpertFFN(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             grad_rows = x.new_empty((grad_preact.shape[0], up_w.shape[-2]))
             _gemm(grad_preact, up_w.transpose(-2, -1), grad_rows, configs["dgrad"], cu_seqlens_m=cu_seqlens)
-            grad_x = gather_reduce_rows(grad_rows, inv_map)
+            grad_x = gather_reduce_rows(grad_rows, inv_map, out_width=ctx.out_width)
         grad_w = grad_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
-        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None
+        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None
 
 
 def expert_ffn(
@@ -306,21 +306,31 @@ def expert_ffn(
     activation: str,
     *,
     output_unused: bool = False,
+    out_width: int | None = None,
 ) -> torch.Tensor:
     """``out[t] = sum_j w[j] * act(x[t] @ up_w[e_j]) @ down_w[e_j]`` over the sorted slots ``j = inv_map[t, :]`` of
     received row ``t``. ``sorted_token_idx``/``weights`` are the slots' rows and routing weights sorted by expert,
     ``offs`` the int32 group ends, ``up_w``/``down_w`` ``[G, K, M]``/``[G, M, K]``. ``output_unused`` returns ``out``
-    uninitialized and computes only the up projection the backward reads, for a recompute whose combine is replayed."""
+    uninitialized and computes only the up projection the backward reads, for a recompute whose combine is replayed.
+    ``out_width`` lays ``out`` and ``x``'s gradient at that row width, zero past ``x``'s, as views of ``x``'s width (see
+    ``gather_reduce_rows``), for a transport that pads its rows."""
     a_idx = sorted_token_idx.to(torch.int32)
     cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
-    return _ExpertFFN.apply(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused)
+    return _ExpertFFN.apply(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width)
 
 
 def warm_expert_ffn(
-    num_groups: int, hidden: int, width: int, top_k: int, activation: str, device: torch.device
+    num_groups: int,
+    hidden: int,
+    width: int,
+    top_k: int,
+    activation: str,
+    device: torch.device,
+    out_width: int | None = None,
 ) -> None:
-    """Compile and load every kernel :func:`expert_ffn` launches, forward with and without its output and backward,
-    over one zero row per group, and build their launch plans; both serve every row count. Call with grad enabled."""
+    """Compile and load every kernel :func:`expert_ffn` launches at ``out_width``, forward with and without its output
+    and backward, over one zero row per group, and build their launch plans; both serve every row count. Call with
+    grad enabled."""
     rows = torch.zeros((num_groups, hidden + 128), device=device, dtype=torch.bfloat16)[:, :hidden]
     x = rows.requires_grad_()
     up_w = torch.zeros((num_groups, hidden, width), device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -332,6 +342,15 @@ def warm_expert_ffn(
     inv_map[:, 0] = sorted_token_idx
     for output_unused in (False, True):
         out = expert_ffn(
-            x, weights, up_w, down_w, sorted_token_idx, offs, inv_map, activation, output_unused=output_unused
+            x,
+            weights,
+            up_w,
+            down_w,
+            sorted_token_idx,
+            offs,
+            inv_map,
+            activation,
+            output_unused=output_unused,
+            out_width=out_width,
         )
         torch.autograd.grad(out, (x, weights, up_w, down_w), torch.zeros_like(out))

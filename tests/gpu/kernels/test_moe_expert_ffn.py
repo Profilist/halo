@@ -53,12 +53,21 @@ def _eager(x, weights, experts, up_w, down_w):
     return out
 
 
-def _kernel(x, weights, experts, up_w, down_w, counts, *, output_unused=False):
+def _kernel(x, weights, experts, up_w, down_w, counts, *, output_unused=False, out_width=None):
     sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
         experts, weights, up_w.shape[0], counts
     )
     return expert_ffn(
-        x, sorted_weights, up_w, down_w, sorted_token_idx, offs, inv_map, "relu_sq", output_unused=output_unused
+        x,
+        sorted_weights,
+        up_w,
+        down_w,
+        sorted_token_idx,
+        offs,
+        inv_map,
+        "relu_sq",
+        output_unused=output_unused,
+        out_width=out_width,
     )
 
 
@@ -127,6 +136,30 @@ def test_without_its_output_the_gradients_are_the_same(device, shape) -> None:
     )
     for name, a, b in zip(("dx", "dweights", "dup", "ddown"), computed[1:], unused[1:], strict=True):
         assert torch.equal(a, b), f"{name} differs without the output: {fro_rel_err(b, a):.3e}"
+
+
+def test_at_the_wire_width_the_rows_are_the_same(device, shape) -> None:
+    """Laid at the wire width, the output and the received rows' gradient hold the same bits under views of the hidden
+    width, the output's padding zero in its storage."""
+    wire, weights, experts, up_w, down_w, counts, dout = _operands(shape, device)
+    hidden = shape[2]
+    plain, laid = (
+        _run(
+            lambda x, w, u, d, o=o: _kernel(x, w, experts, u, d, counts, out_width=o),
+            wire,
+            weights,
+            up_w,
+            down_w,
+            dout,
+            torch.bfloat16,
+            hidden,
+        )
+        for o in (None, hidden + _WIRE_PAD)
+    )
+    assert laid[0].stride() == (hidden + _WIRE_PAD, 1)
+    assert not laid[0].as_strided((laid[0].shape[0], hidden + _WIRE_PAD), (hidden + _WIRE_PAD, 1))[:, hidden:].any()
+    for name, a, b in zip(("out", "dx", "dweights", "dup", "ddown"), plain, laid, strict=True):
+        assert torch.equal(a, b), f"{name} moved at the wire width: {fro_rel_err(b, a):.3e}"
 
 
 def test_frozen_banks_take_no_gradient(device, shape) -> None:
@@ -266,6 +299,11 @@ def run(ctx):
             checks,
             f"without_its_output_the_gradients_are_the_same[{tag}]",
             functools.partial(test_without_its_output_the_gradients_are_the_same, device, shape),
+        )
+        record_check(
+            checks,
+            f"at_the_wire_width_the_rows_are_the_same[{tag}]",
+            functools.partial(test_at_the_wire_width_the_rows_are_the_same, device, shape),
         )
         record_check(
             checks,
