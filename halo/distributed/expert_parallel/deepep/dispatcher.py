@@ -66,8 +66,9 @@ def _release_uninitialized_memory_fill() -> None:
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``, with the expert weight gradients
     the layer's backward deferred computed while it transfers."""
-    grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle, under=take_deferred_weight_grads()
+    backend = ctx.dispatcher.backend
+    grad_x, grad_topk_weights = backend.dispatch_backward(
+        backend.wire_rows(grad_recv_x), grad_recv_topk_weights, ctx.handle, under=take_deferred_weight_grads()
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -113,7 +114,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
+        x = dispatcher.backend.wire_rows(x)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
@@ -200,6 +201,12 @@ class DeepEPDispatcher:
     @property
     def supports_sync_free(self) -> bool:
         return self.backend is not None and self.backend.SUPPORTS_SYNC_FREE
+
+    @property
+    def wire_width(self) -> int:
+        """The row width the combine and the dispatch's backward carry: the hidden width, padded where the backend
+        pads it."""
+        return self.hidden_dim if self.backend is None else self.backend.wire_width
 
     def dispatch(
         self,
