@@ -5,6 +5,8 @@ Kernels walk sentinel-padded ``inv_map`` instead of materializing ``[recv_N, top
 slots, token-less rows and empty dispatch.
 """
 
+from unittest.mock import patch
+
 import torch
 
 from halo.kernels import moe_permute
@@ -18,6 +20,8 @@ DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 BF16_FLOOR_RATIO_MAX = 1.1
 # (tokens, top_k, hidden, fraction of the top_k slots that hold a row)
 ROUTINGS = ((517, 8, 2816, 0.5), (64, 4, 100, 1.0), (33, 8, 1025, 0.1))
+# (tokens, top_k, hidden, fraction): one, two and three column blocks of the row gather, and its widest row.
+ROW_GATHER_ROUTINGS = ((700, 6, 2688, 0.22), (129, 8, 1100, 0.5), (65, 4, 300, 1.0), (40, 6, 3072, 0.3))
 
 
 def _routing(n_tokens: int, top_k: int, n_sorted: int, generator: torch.Generator):
@@ -111,6 +115,79 @@ def test_gather_reduce_takes_a_strided_weight():
     assert max_abs_rel_err(gather_reduce_rows(src, inv_map, weight), expected) < 1e-5
 
 
+def _both_gathers(src, inv_map, weight=None, out_width=None):
+    """The row gather's result and the column-block gather's, each forced."""
+    results = []
+    for row in (True, False):
+        with patch.object(moe_permute, "_uses_row_gather", lambda device, width, row=row: row):
+            results.append(gather_reduce_rows(src, inv_map, weight, out_width=out_width))
+    return results
+
+
+def test_row_gather_matches_column_gather(src_dtype, weight_dtype, n_tokens, top_k, hidden, fill):
+    """Both kernels sum a row's slots in slot order in fp32, so their results agree bit for bit, weighted or not,
+    including a row whose live slots are not packed at the front."""
+    generator = torch.Generator(device="cuda").manual_seed(n_tokens + hidden)
+    n_sorted = max(1, int(n_tokens * top_k * fill))
+    token_idx, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
+    if top_k >= 4:
+        inv_map[0] = torch.tensor([n_sorted, 1, n_sorted, 3] + [n_sorted] * (top_k - 4), device="cuda")
+    src = torch.randn(n_sorted, hidden, generator=generator, device="cuda").to(src_dtype)
+    weight = (
+        None if weight_dtype is None else torch.rand(n_sorted, generator=generator, device="cuda").to(weight_dtype)
+    )
+    row, column = _both_gathers(src, inv_map, weight)
+    assert torch.equal(row, column)
+    expected = torch.zeros(n_tokens, hidden, dtype=torch.float64, device="cuda")
+    scale = 1.0 if weight is None else weight.double().unsqueeze(-1)
+    nonzero = inv_map[inv_map < n_sorted]
+    rows = torch.arange(n_tokens, device="cuda").unsqueeze(1).expand_as(inv_map)[inv_map < n_sorted]
+    expected = expected.index_add(0, rows, (src.double() * scale)[nonzero])
+    assert max_abs_rel_err(row, expected) < (1e-5 if src_dtype == torch.float32 else 1e-2)
+
+
+def test_out_width_lays_rows_at_the_wire_width(device):
+    """With ``out_width`` the rows sit at that stride, zero past the source width, under a view of the source width
+    equal to the unpadded result; on CUDA both kernels write them."""
+    generator = torch.Generator(device=device).manual_seed(3)
+    n_tokens, top_k, hidden, wire = 97, 6, 2688, 2816
+    token_idx = torch.arange(n_tokens, device=device).repeat_interleave(top_k)[::3]
+    inv_map = build_inv_map(token_idx, n_tokens, top_k)
+    src = torch.randn(token_idx.numel(), hidden, generator=generator, device=device).to(torch.bfloat16)
+    weight = torch.rand(token_idx.numel(), generator=generator, device=device)
+    plain = gather_reduce_rows(src, inv_map, weight)
+    results = (
+        _both_gathers(src, inv_map, weight, wire)
+        if device == "cuda"
+        else [gather_reduce_rows(src, inv_map, weight, out_width=wire)]
+    )
+    for out in results:
+        assert out.shape == (n_tokens, hidden) and out.stride() == (wire, 1)
+        assert torch.equal(out, plain)
+        laid = out.as_strided((n_tokens, wire), (wire, 1))
+        assert not laid[:, hidden:].any()
+
+
+def test_row_gather_compiles_once_for_every_row_count_and_direction():
+    """The receive changes every step and the backward gathers unweighted: neither may select a new binary."""
+    kernel = moe_permute._gather_row_reduce_kernel
+    generator = torch.Generator(device="cuda").manual_seed(4)
+
+    def run(n_tokens: int, weighted: bool) -> None:
+        token_idx, inv_map = _routing(n_tokens, 6, n_tokens * 2, generator)
+        src = torch.randn(n_tokens * 2, 2688, device="cuda", dtype=torch.bfloat16)
+        weight = torch.rand(n_tokens * 2, device="cuda", dtype=torch.bfloat16) if weighted else None
+        with patch.object(moe_permute, "_uses_row_gather", lambda device, width: True):
+            gather_reduce_rows(src, inv_map, weight, out_width=2816)
+
+    kernel.device_caches.clear()
+    run(8, True)
+    warm = len(kernel.device_caches[torch.cuda.current_device()][0])
+    for n_tokens, weighted in ((1, False), (3, True), (17, False), (513, True), (2048, False)):
+        run(n_tokens, weighted)
+    assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a receive compiled a new binary"
+
+
 def test_empty_dispatch():
     inv_map = torch.zeros(0, 8, dtype=torch.long, device="cuda")
     out = MoEWeightedUnpermute.apply(
@@ -153,8 +230,9 @@ def test_weights_needing_no_grad_keep_no_expert_outputs(dtype):
 
 def test_one_compile_serves_every_row_count():
     """The sorted-row count changes every step; its class (1, a multiple of 16, neither) must not select a new
-    binary."""
-    kernel = moe_permute._gather_reduce_kernel
+    binary of the gather this GPU takes."""
+    takes_row = moe_permute._uses_row_gather(torch.device("cuda"), 256)
+    kernel = moe_permute._gather_row_reduce_kernel if takes_row else moe_permute._gather_reduce_kernel
     generator = torch.Generator(device="cuda").manual_seed(0)
 
     def run(n_tokens: int) -> None:
@@ -190,6 +268,26 @@ def run(ctx) -> dict:
         )
     record_check(checks, "gather_reduce_sums_only_real_rows", test_gather_reduce_sums_only_real_rows)
     record_check(checks, "gather_reduce_takes_a_strided_weight", test_gather_reduce_takes_a_strided_weight)
+    for src_dtype in (torch.float32, torch.bfloat16):
+        for weight_dtype in (None, torch.float32, torch.bfloat16):
+            for n_tokens, top_k, hidden, fill in ROW_GATHER_ROUTINGS:
+                record_check(
+                    checks,
+                    f"row_gather_matches_column_gather[{src_dtype}-{weight_dtype}-{n_tokens}x{top_k}x{hidden}]",
+                    lambda: test_row_gather_matches_column_gather(
+                        src_dtype, weight_dtype, n_tokens, top_k, hidden, fill
+                    ),
+                )
+    for device in ("cuda", "cpu"):
+        record_check(
+            checks, f"out_width_lays_rows_at_the_wire_width[{device}]",
+            lambda: test_out_width_lays_rows_at_the_wire_width(device),
+        )  # fmt: skip
+    record_check(
+        checks,
+        "row_gather_compiles_once_for_every_row_count_and_direction",
+        test_row_gather_compiles_once_for_every_row_count_and_direction,
+    )
     record_check(checks, "empty_dispatch", test_empty_dispatch)
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(

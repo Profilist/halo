@@ -3,13 +3,21 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
+# The gather-reduce of one output row per program over its live slots, on the GPUs and widths it was measured on
+# (SM100/SM103, rows of at most three column blocks); elsewhere, or with the knob off, one program per row and column
+# block.
+_ROW_GATHER = env_flag("HALO_MOE_ROW_GATHER", True)
+_ROW_GATHER_BLOCKS = 3
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
@@ -23,6 +31,7 @@ def _gather_reduce_kernel(
     out_ptr,
     n_src,
     hidden,
+    out_width,
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -38,7 +47,58 @@ def _gather_reduce_kernel(
         if HAS_WEIGHT:
             vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    tl.store(out_ptr + row * out_width + cols, acc, mask=col_mask)
+
+
+# ``weighted`` is a runtime branch, so one binary per dtype serves both directions of the combine.
+@triton.jit(do_not_specialize=["n_src", "weighted"])
+def _gather_row_reduce_kernel(
+    src_ptr,
+    weight_ptr,
+    inv_map_ptr,
+    out_ptr,
+    n_src,
+    hidden,
+    out_width,
+    weighted,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCKS: tl.constexpr,
+):
+    # One output row: its slots through the last live one, each live slot's whole row as BLOCKS chunks loaded together,
+    # summed in fp32 in slot order; the columns from hidden to out_width are written zero. Unweighted, the weight's load
+    # is predicated off and reads 1: without that load in the slot's dependency chain ptxas reuses the first chunk's
+    # registers for the next and serializes the chunks.
+    row = tl.program_id(0).to(tl.int64)
+    k = tl.arange(0, K_PAD)
+    slots = tl.load(inv_map_ptr + row * TOP_K + k, mask=k < TOP_K, other=n_src)
+    live = tl.max(tl.where(slots < n_src, k + 1, 0), axis=0)
+    cols = tl.arange(0, BLOCK_H)
+    acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in range(live):
+        src_row = tl.load(inv_map_ptr + row * TOP_K + slot)
+        valid = src_row < n_src
+        base = src_ptr + src_row * hidden
+        vals0 = tl.load(base + cols, mask=valid & (cols < hidden), other=0.0)
+        if BLOCKS > 1:
+            vals1 = tl.load(base + BLOCK_H + cols, mask=valid & (BLOCK_H + cols < hidden), other=0.0)
+        if BLOCKS > 2:
+            vals2 = tl.load(base + 2 * BLOCK_H + cols, mask=valid & (2 * BLOCK_H + cols < hidden), other=0.0)
+        weight = tl.load(weight_ptr + src_row, mask=valid & (weighted != 0), other=1.0).to(tl.float32)
+        acc0 += vals0.to(tl.float32) * weight
+        if BLOCKS > 1:
+            acc1 += vals1.to(tl.float32) * weight
+        if BLOCKS > 2:
+            acc2 += vals2.to(tl.float32) * weight
+    out = out_ptr + row * out_width
+    tl.store(out + cols, acc0, mask=cols < out_width)
+    if BLOCKS > 1:
+        tl.store(out + BLOCK_H + cols, acc1, mask=BLOCK_H + cols < out_width)
+    if BLOCKS > 2:
+        tl.store(out + 2 * BLOCK_H + cols, acc2, mask=2 * BLOCK_H + cols < out_width)
 
 
 @triton.jit
@@ -109,26 +169,58 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
     return inv_map
 
 
-def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
-    """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
+@functools.cache
+def _is_row_gather_gpu(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device)[0] == 10
+
+
+def _uses_row_gather(device: torch.device, width: int) -> bool:
+    return _ROW_GATHER and width <= _ROW_GATHER_BLOCKS * _BLOCK_H and _is_row_gather_gpu(device)
+
+
+def _gather_reduce(
+    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None, out_width: int
+) -> torch.Tensor:
+    """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight. Rows are
+    ``out_width`` wide, zero past ``src``'s width."""
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
-    out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
+    out = torch.empty((n_out, out_width), device=src.device, dtype=src.dtype)
     if n_out == 0:
         return out
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
-    _gather_reduce_kernel[grid](
+    weight = weight.contiguous() if weight is not None else None
+    inv_map = inv_map.contiguous()
+    if _uses_row_gather(src.device, out_width):
+        _gather_row_reduce_kernel[(n_out,)](
+            src,
+            src if weight is None else weight,
+            inv_map,
+            out,
+            src.shape[0],
+            hidden,
+            out_width,
+            int(weight is not None),
+            TOP_K=top_k,
+            K_PAD=triton.next_power_of_2(top_k),
+            BLOCK_H=_BLOCK_H,
+            BLOCKS=triton.cdiv(out_width, _BLOCK_H),
+        )
+        return out
+    _gather_reduce_kernel[(n_out, triton.cdiv(hidden, _BLOCK_H))](
         src,
-        weight.contiguous() if weight is not None else src,
-        inv_map.contiguous(),
+        src if weight is None else weight,
+        inv_map,
         out,
         src.shape[0],
         hidden,
+        out_width,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
         BLOCK_H=_BLOCK_H,
     )
+    if out_width > hidden:
+        out[:, hidden:].zero_()
     return out
 
 
@@ -140,11 +232,23 @@ def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
     return torch.cat([src, pad], 0)[inv_map].sum(dim=1)
 
 
-def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
-    """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
+def gather_reduce_rows(
+    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None, *, out_width: int | None = None
+) -> torch.Tensor:
+    """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``. With ``out_width`` (at
+    least ``src``'s width) the rows are laid out at that width with zeros past ``src``'s, and the result is a view of
+    ``src``'s width over them, its row stride ``out_width``: a transport that pads its rows takes the storage as is."""
+    hidden = src.shape[-1]
+    width = hidden if out_width is None else out_width
+    if width < hidden:
+        raise ValueError(f"gather_reduce_rows: out_width {width} is narrower than the source rows' {hidden}.")
     if src.is_cuda:
-        return _gather_reduce(src, inv_map, weight)
-    return padded_gather_reduce(src, inv_map, weight)
+        out = _gather_reduce(src, inv_map, weight, width)
+    else:
+        out = padded_gather_reduce(src, inv_map, weight)
+        if width > hidden:
+            out = torch.nn.functional.pad(out, (0, width - hidden))
+    return out if width == hidden else out[:, :hidden]
 
 
 class MoEGatherPermute(torch.autograd.Function):
