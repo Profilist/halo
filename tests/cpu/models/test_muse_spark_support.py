@@ -557,7 +557,7 @@ class _RankZeroOfTwo(DeepEPBackend):
         super().__init__(dispatcher)
         self._log, self._receives, self._local = log, receives, experts_per_rank
 
-    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         pass
 
     def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):

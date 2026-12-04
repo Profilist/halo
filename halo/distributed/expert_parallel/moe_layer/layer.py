@@ -29,10 +29,12 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_optional_flag
 from halo.hardware import current_device
+from halo.log import warn_once
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR, has_expert_load_token_weights
 from halo.models.moe.family_specs import MoEFamilySpec
+from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,8 @@ logger = logging.getLogger(__name__)
 # dispatch of at least HALO_EP_OVERLAP_MIN_TOKENS tokens. One stream per device.
 _SHARED_OVERLAP = env_optional_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+# Layer classes whose blocks were kept off their graphs by calls differing across ranks, logged once each.
+_graph_divergence_logged: set[str] = set()
 
 
 class EPMoELayerBase(
@@ -416,7 +420,7 @@ class EPMoELayerBase(
         if not (EP_CHECKPOINT_GRAPHS and EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device()):
             return None
         return CollectiveGraphHooks(
-            group=self.dispatcher.dispatch_group,
+            agree=self._agree_on_capture,
             prepare=self._agree_graph_call,
             state=self._graph_mutated_state,
             scope=RecomputeScope,
@@ -437,16 +441,32 @@ class EPMoELayerBase(
             return "expert load weighted per token"
         return None
 
-    def _agree_graph_call(self, tokens: int) -> tuple[tuple, bool]:
-        """COLLECTIVE once per forward (the dispatch's agreement): what a capture bakes in (the transport buffer, the
-        receive bound, the expert-load counter), and whether the call can replay, the same on every rank: a sync-free
-        forward that every rank runs at the same length."""
+    def _agree_on_capture(self, ok: bool) -> bool:
+        """COLLECTIVE over the dispatch group: whether ``ok`` holds on every rank."""
+        return rank_consensus(ok, group=self.dispatcher.dispatch_group).all_ok
+
+    def _agree_graph_call(self, tokens: int, digest: Callable[[], int]) -> tuple[tuple, bool]:
+        """COLLECTIVE once per forward (the dispatch's agreement, carrying the first call's ``digest()``): what a
+        capture holds, a change of which drops the graphs (the transport buffer, the expert-load counter), and whether
+        the call can replay, the same on every rank: a sync-free forward every rank runs at the same length and
+        geometry. The receive bound needs no key, as equal hidden shapes at an equal length on every rank fix it."""
         if getattr(self, BALANCING_BIASES_ATTR, None) is not None and self.expert_load_counter is None:
             # Made before any capture, so the graphs and the balancing callback count into the same tensor.
             self.expert_load_counter = torch.zeros(self.num_experts, device=self._resident_device())
-        agreed = self.dispatcher.agree_dispatch(tokens, self.top_k)
-        key = (agreed.buffer, agreed.capacity, getattr(self, "expert_load_counter", None))
-        return key, agreed.tokens_uniform and agreed.capacity <= EP_SYNC_FREE_TOKENS
+        agreed = self.dispatcher.agree_dispatch(tokens, self.top_k, call_digest=digest)
+        short = agreed.tokens_uniform and agreed.capacity <= EP_SYNC_FREE_TOKENS
+        if short and agreed.call_digest is None and is_global_main_process():
+            warn_once(
+                logger,
+                _graph_divergence_logged,
+                type(self).__name__,
+                f"{type(self).__name__} blocks run their eager checkpoint on a forward whose calls differ across ranks "
+                "(the same tokens in another shape, a refusal on one rank); logged once.",
+            )
+        # A later layer's digest leaves the forward's first only where its own state does (an MTP head's keywords, a
+        # refusal of its own), which every rank shares.
+        replayable = short and agreed.call_digest is not None and agreed.call_digest == digest()
+        return (agreed.buffer, getattr(self, "expert_load_counter", None)), replayable
 
     def _graph_mutated_state(self) -> list[torch.Tensor]:
         counter = getattr(self, "expert_load_counter", None)

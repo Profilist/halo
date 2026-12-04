@@ -13,6 +13,7 @@ from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
     ARENA_HEADROOM,
     EP_CAPACITY_ALIGN,
+    ForwardAgreement,
     aligned_dispatch_ceiling,
     arena_capacity,
     capacity_scope,
@@ -108,7 +109,8 @@ def _replay(backend, needs) -> None:
     """One forward per entry: the first layer's all-reduce result, then the arena."""
     for needed in needs:
         capacity_scope.bump()
-        capacity_scope.store(backend._d.dispatch_group, id(backend._d.dispatch_group), TOP_K, needed, True)
+        agreement = ForwardAgreement(needed, True, None)
+        capacity_scope.store(backend._d.dispatch_group, id(backend._d.dispatch_group), TOP_K, agreement)
         backend.ensure(needed, TOP_K, deterministic=False)
 
 

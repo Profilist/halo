@@ -16,7 +16,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.distributed.grad_reduce import GRAD_BUCKET_MB
+from halo.distributed.grad_reduce import GRAD_BUCKET_MB, GRAD_HOOK_BUCKETS
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
@@ -41,6 +41,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
         # In the operator's unit, so a divergence message names a value they can grep for.
         "HALO_GRAD_BUCKET_MB": GRAD_BUCKET_MB,
+        "HALO_GRAD_HOOK_BUCKETS": GRAD_HOOK_BUCKETS,
         "HALO_CHECKPOINT_WRITE_THREADS": resolve_checkpoint_write_threads(),
         "HALO_CHECKPOINT_WRITERS_PER_NODE": resolve_checkpoint_writers_per_node(),
         "DIST_NCCL_TIMEOUT_MINUTES": nccl_timeout() // timedelta(minutes=1),
@@ -69,6 +70,7 @@ def agree_rank_uniform_env() -> None:
         "Every rank of the job must agree on these — the check is world-wide, because "
         "HALO_EP_CAPACITY_DEDUP changes how many collectives a rank runs, HALO_GRAD_BUCKET_MB sets "
         "the chunk boundaries of the bucketed gradient reductions (EP, TP and QLoRA sweeps alike), "
+        "HALO_GRAD_HOOK_BUCKETS how many collectives the EP router hooks run, "
         "HALO_CHECKPOINT_WRITE_THREADS whether a rank refuses a save its peers have entered, "
         "HALO_CHECKPOINT_WRITERS_PER_NODE which ranks retain which chunks of a gathered save, "
         "DIST_NCCL_TIMEOUT_MINUTES / DIST_STORE_TIMEOUT_HOURS decide which rank gives up on a join "

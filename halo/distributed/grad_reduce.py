@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import defaultdict
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
 
-from halo.env import env_positive_int
+from halo.env import env_flag, env_positive_int
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.runtime.collectives import collective_device
 
@@ -18,9 +20,24 @@ BUCKET_MAX_BYTES = GRAD_BUCKET_MB * 1024 * 1024
 # Buckets in flight: after backward the only latency to hide is the sweep's own framing (cat, fp32
 # upcast, scatter-back). Peak transient is this many flat buffers, 3x under ``fp32`` (bf16 flat + upcast).
 BUCKET_MAX_INFLIGHT = 2
+# In-backward hook reduces pack into flat buckets of HALO_GRAD_BUCKET_MB, one all-reduce each, instead of one per
+# gradient with its own copy, zero, divide and add.
+GRAD_HOOK_BUCKETS = env_flag("HALO_GRAD_HOOK_BUCKETS", True)
+# Hook buckets reducing while the next one fills: the hooks hold at most two buckets' worth beyond the gradients.
+HOOK_BUCKETS_IN_FLIGHT = 1
 
 # The all-reduces started inside the running backward and finished as it ends, oldest first.
 _pending_grads: list[_PendingGrad] = []
+# Hook buckets still filling, by what their reduce takes (group, op, divisor, dtype, device), and those whose reduce
+# is in flight, oldest first.
+_filling_buckets: dict[tuple, _HookBucket] = {}
+_reducing_buckets: list[_HookBucket] = []
+# Elements the hooks took per key since the last finish, and in the window before it, which sizes the next window's
+# buckets: a window's hooked gradients are the same from step to step.
+_window_numel: dict[tuple, int] = defaultdict(int)
+_last_window_numel: dict[tuple, int] = {}
+# Open deferred_grad_reductions() contexts: inside one, a backward's end leaves its hook reduces in flight.
+_deferring = 0
 
 
 class _PendingGrad(NamedTuple):
@@ -41,6 +58,59 @@ class _PendingChunk(NamedTuple):
     buf: torch.Tensor
     work: dist.Work
     scatter: bool
+
+
+class _HookBucket:
+    """Gradients hooks took out of their parameters, packed into one flat buffer whose all-reduce starts once it is
+    full or its backward ends; each slice is added back, divided, when the reduce is done. Hooks fire on the stream
+    that produced their gradient (a shared expert's side stream among them), so the reduce waits for every stream
+    that wrote into the buffer, and each records its use with the allocator."""
+
+    def __init__(self, key: tuple, numel: int):
+        self.key = key
+        _group, _op, _divisor, dtype, device = key
+        self.flat = torch.empty(numel, dtype=dtype, device=device)
+        self.home = torch.cuda.current_stream(device) if self.flat.is_cuda else None
+        self.writers: set = set()
+        self.used = 0
+        self.grads: list[tuple[torch.Tensor, int]] = []
+        self.work: dist.Work | None = None
+
+    def take(self, grad: torch.Tensor) -> None:
+        self.flat[self.used : self.used + grad.numel()].view(grad.shape).copy_(grad)
+        grad.zero_()
+        self.grads.append((grad, self.used))
+        self.used += grad.numel()
+        self._use_here()
+
+    def start(self) -> None:
+        group, op, _divisor, _dtype, _device = self.key
+        current = self._use_here()
+        for stream in self.writers:
+            if stream != current:
+                current.wait_stream(stream)
+        self.work = dist.all_reduce(self.flat[: self.used], op=op, group=group, async_op=True)
+
+    def finish(self) -> None:
+        _group, _op, divisor, _dtype, _device = self.key
+        self.work.wait()
+        self._use_here()
+        reduced = self.flat[: self.used]
+        if divisor is not None:
+            reduced.div_(divisor)
+        for grad, offset in self.grads:
+            grad.add_(reduced[offset : offset + grad.numel()].view(grad.shape))
+
+    def _use_here(self):
+        """The current stream, recorded on the buffer where it is not the one that allocated it."""
+        if self.home is None:
+            return None
+        current = torch.cuda.current_stream(self.flat.device)
+        if current not in self.writers:
+            self.writers.add(current)
+            if current != self.home:
+                self.flat.record_stream(current)
+        return current
 
 
 def _scale_and_write_back(buf: torch.Tensor, target: torch.Tensor, divisor: float | None) -> None:
@@ -80,6 +150,69 @@ def _finish_pending_grads() -> None:
         _finish_pending_grad(_pending_grads.pop(0))
 
 
+def _start_bucket(bucket: _HookBucket) -> None:
+    del _filling_buckets[bucket.key]
+    bucket.start()
+    _reducing_buckets.append(bucket)
+    if len(_reducing_buckets) > HOOK_BUCKETS_IN_FLIGHT:
+        _reducing_buckets.pop(0).finish()
+
+
+def _finish_hook_buckets() -> None:
+    for bucket in list(_filling_buckets.values()):
+        _start_bucket(bucket)
+    while _reducing_buckets:
+        _reducing_buckets.pop(0).finish()
+    _last_window_numel.update(_window_numel)
+    _window_numel.clear()
+
+
+def _drop_hook_buckets() -> None:
+    """Forget every hook bucket and window without waiting: a step that raised may leave a peer's reduces unstarted."""
+    _filling_buckets.clear()
+    _reducing_buckets.clear()
+    _window_numel.clear()
+
+
+def _take_into_bucket(grad: torch.Tensor, op, divisor: float | None, group, fp32: bool) -> None:
+    dtype = torch.float32 if fp32 else grad.dtype
+    key = (group, op, divisor, dtype, grad.device)
+    bucket = _filling_buckets.get(key)
+    if bucket is not None and bucket.used + grad.numel() > bucket.flat.numel():
+        _start_bucket(bucket)
+        bucket = None
+    if bucket is None:
+        # Sized for what the last window's hooks took beyond this one's so far, up to the cap, which also stands in
+        # before any window ended and once this one outgrows the last; a gradient above it takes a bucket of its own.
+        cap = BUCKET_MAX_BYTES // torch.empty(0, dtype=dtype).element_size()
+        rest = _last_window_numel.get(key, cap) - _window_numel[key]
+        bucket = _filling_buckets[key] = _HookBucket(key, max(min(cap, rest if rest > 0 else cap), grad.numel()))
+    bucket.take(grad)
+    _window_numel[key] += grad.numel()
+    if bucket.used == bucket.flat.numel():
+        _start_bucket(bucket)
+
+
+@contextlib.contextmanager
+def deferred_grad_reductions() -> Iterator[None]:
+    """COLLECTIVE as it exits, where hooks took gradients inside it. The hook reduces :func:`reduce_grad_after_backward`
+    buckets finish as it exits rather than as each backward ends, so a reentrant checkpoint's nested backward leaves its
+    layer's reduces in flight beside the layers after it. Wrap a step's forward and backward; read no hooked gradient,
+    and replay no graphed layer's backward twice, before it exits, as each reduce adds back into the gradient tensor it
+    took from."""
+    global _deferring
+    _deferring += 1
+    try:
+        yield
+    except BaseException:
+        _drop_hook_buckets()
+        raise
+    finally:
+        _deferring -= 1
+    if not _deferring:
+        _finish_hook_buckets()
+
+
 def reduce_grad_after_backward(
     grad: torch.Tensor,
     *,
@@ -93,9 +226,19 @@ def reduce_grad_after_backward(
     collective overlaps the rest of that backward. What later accumulates into ``grad`` reduces on its own, which the
     sum makes the same. A reentrant checkpoint's backward is a backward of its own. In-flight copies stay within
     ``HALO_GRAD_BUCKET_MB`` (a copy above it alone), the oldest finishing first. Outside a backward, :func:`reduce_grad`
-    itself."""
+    itself.
+
+    Under ``HALO_GRAD_HOOK_BUCKETS`` the copies pack into flat buffers of that size, each reduced in one collective
+    once full or as the backward ends (inside :func:`deferred_grad_reductions`, as it exits), with
+    :data:`HOOK_BUCKETS_IN_FLIGHT` in flight: the same divides per element, and on two ranks the same sums. Every rank
+    must hook the same gradients in the same order, as a bucket's boundaries follow them."""
     if not in_backward_pass():
         reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
+        return
+    if GRAD_HOOK_BUCKETS:
+        if not _deferring:
+            torch.autograd.Variable._execution_engine.queue_callback(_finish_hook_buckets)
+        _take_into_bucket(grad, op, divisor, group, fp32)
         return
     # First, so a refusal leaves the gradient and the queue as they were.
     torch.autograd.Variable._execution_engine.queue_callback(_finish_pending_grads)

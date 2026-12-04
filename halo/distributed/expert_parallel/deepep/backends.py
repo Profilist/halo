@@ -18,6 +18,7 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
+    ForwardAgreement,
     arena_capacity,
     capacity_scope,
     ep_dispatch_capacity,
@@ -243,8 +244,11 @@ class DeepEPBackend(ABC):
         return self._arena.buffer if self._arena is not None else None
 
     @abstractmethod
-    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
-        """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
+    def ensure(
+        self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest: Callable[[], int] | None = None
+    ) -> None:
+        """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank; the forward's first
+        call agrees ``call_digest()`` too (:attr:`call_digest`), where the backend takes one."""
 
     @abstractmethod
     def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free: bool = False):
@@ -267,6 +271,11 @@ class DeepEPBackend(ABC):
     def tokens_uniform(self) -> bool:
         """Whether the last :meth:`ensure` found every rank of the group dispatching the same tokens."""
         return False
+
+    @property
+    def call_digest(self) -> int | None:
+        """The call digest every rank of the group sent this forward, None where they differ."""
+        return None
 
     @abstractmethod
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under: Callable[[], None] | None = None):
@@ -300,16 +309,19 @@ class _ElasticBackend(DeepEPBackend):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
-        # This forward's agreed capacity, which bounds a sync-free receive tighter than the arena's headroom does, and
-        # whether every rank of the group dispatches the same tokens.
+        # This forward's agreement: the capacity, which bounds a sync-free receive tighter than the arena's headroom
+        # does, whether every rank of the group dispatches the same tokens, and the call digest they all sent.
         self._capacity_needed = 0
         self._tokens_uniform = False
+        self._call_digest: int | None = None
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
-    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+    def ensure(
+        self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest: Callable[[], int] | None = None
+    ) -> None:
         d = self._d
-        needed, self._tokens_uniform = self._resolve_capacity(num_tokens, num_topk)
+        needed, self._tokens_uniform, self._call_digest = self._resolve_capacity(num_tokens, num_topk, call_digest)
         reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
         self._capacity_needed = needed
 
@@ -343,16 +355,18 @@ class _ElasticBackend(DeepEPBackend):
                 dtypes = (torch.bfloat16, torch.float16)
                 warm_row_pad_kernel(d.hidden_dim, self._padded_hidden, current_device(), dtypes)
 
-    def _resolve_capacity(self, num_tokens: int, num_topk: int) -> tuple[int, bool]:
-        """The arena capacity this forward needs and whether every rank of the group dispatches ``num_tokens``: the
-        first MoE layer all-reduces both, the rest reuse them."""
+    def _resolve_capacity(
+        self, num_tokens: int, num_topk: int, call_digest: Callable[[], int] | None = None
+    ) -> ForwardAgreement:
+        """The arena capacity this forward needs, whether every rank of the group dispatches ``num_tokens``, and the
+        ``call_digest()`` every rank sent: the first MoE layer all-reduces them, the rest reuse them."""
         d = self._d
         gid = id(d.dispatch_group)
         cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
             # Judged against the group capacity, as per-layer counts are data-dependent per rank: the rank
             # that outgrows it raises while its peers wait in the dispatch for HALO_DEEPEP_GPU_TIMEOUT_SECONDS.
-            if num_tokens > cached[0]:
+            if num_tokens > cached.capacity:
                 raise RuntimeError(
                     f"EP capacity dedup: a MoE layer dispatched {num_tokens} tokens/rank, over the "
                     f"capacity {cached} cached at forward generation {capacity_scope.generation}. Either this "
@@ -361,14 +375,17 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        # The largest and the negated smallest count in one all-reduce.
-        cap = torch.tensor([num_tokens, -num_tokens], device="cuda", dtype=torch.int64)
+        # The largest and the negated smallest count and digest in one all-reduce.
+        digest = call_digest() if call_digest is not None else 0
+        cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        most, fewest = cap.tolist()
-        needed, uniform = ep_dispatch_capacity(most), most == -fewest
+        most, fewest, digest_most, digest_fewest = cap.tolist()
+        agreement = ForwardAgreement(
+            ep_dispatch_capacity(most), most == -fewest, digest_most if digest_most == -digest_fewest else None
+        )
         if EP_CAPACITY_DEDUP:
-            capacity_scope.store(d.dispatch_group, gid, num_topk, needed, uniform)
-        return needed, uniform
+            capacity_scope.store(d.dispatch_group, gid, num_topk, agreement)
+        return agreement
 
     def _resolve_num_sms(self, num_topk: int) -> int:
         if DEEPEP_NUM_SMS:
@@ -420,6 +437,10 @@ class _ElasticBackend(DeepEPBackend):
     def tokens_uniform(self) -> bool:
         return self._tokens_uniform
 
+    @property
+    def call_digest(self) -> int | None:
+        return self._call_digest
+
     def valid_receive_rows(self, handle) -> torch.Tensor:
         # Inclusive prefix sum over the source ranks: its last element is every row received.
         return handle.psum_num_recv_tokens_per_scaleup_rank[-1:]
@@ -437,8 +458,11 @@ class _ElasticBackend(DeepEPBackend):
             async_with_compute_stream=under is not None,
         )
         if under is not None:
-            under()
-            event.current_stream_wait()
+            try:
+                under()
+            finally:
+                # Even past a raise, the current stream must not reuse what the combine still reads or writes.
+                event.current_stream_wait()
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
@@ -497,7 +521,9 @@ class _LegacyBackend(DeepEPBackend):
                 "applies to the default 'elastic' backend only.",
             )
 
-    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+    def ensure(
+        self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest: Callable[[], int] | None = None
+    ) -> None:
         # V1 places received tokens at offsets prefix-summed over source rank and channel, so the
         # receive order is fixed whatever ``deterministic`` asks.
         if self.buffer is not None:

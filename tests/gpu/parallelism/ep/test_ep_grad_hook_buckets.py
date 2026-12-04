@@ -1,0 +1,111 @@
+#!/usr/bin/env python
+"""The EP router and shared-expert gradient hooks packed into flat buckets (``HALO_GRAD_HOOK_BUCKETS``): under a
+reentrant checkpoint, whose nested backwards each fire one layer's hooks, every gradient and the loss match one reduce
+per gradient bit for bit, with one all-reduce per layer, and inside ``deferred_grad_reductions`` (the trainer's step)
+with one per bucket across the layers, finished as the context exits.
+
+The negative control never adds a bucket's average back, which the gradient check must catch.
+"""
+
+import argparse
+import contextlib
+from unittest import mock
+
+import torch
+from transformers.trainer_utils import enable_full_determinism
+
+from halo.distributed import grad_reduce
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from tests.common.ep_reference import random_token_batch
+from tests.common.harness import gpu_test_main
+from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+SEED = 42
+BATCH, SEQ = 2, 128
+
+
+def _step(ctx, family: str, *, buckets: bool, deferred: bool, control: bool = False):
+    """The loss, every gradient, and the sizes of the all-reduces the backward's hooks ran, on the second of two steps
+    (the first warms the kernels)."""
+    torch.manual_seed(SEED)
+    model = tiny_family_model(TINY_MOE_FAMILIES[family]).to(ctx.device, torch.bfloat16)
+    apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.train()
+    ids, labels = random_token_batch(model.get_input_embeddings().num_embeddings, BATCH, SEQ, ctx.device, SEED)
+    reduces: list[int] = []
+    real_dist = grad_reduce.dist
+
+    class _CountingDist:
+        """``torch.distributed`` as the gradient reduces see it, with their all-reduces counted."""
+
+        def __getattr__(self, name):
+            return getattr(real_dist, name)
+
+        def all_reduce(self, tensor, *args, **kwargs):
+            reduces.append(tensor.numel())
+            return real_dist.all_reduce(tensor, *args, **kwargs)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_BUCKETS", buckets))
+        if control:
+            stack.enter_context(mock.patch.object(grad_reduce._HookBucket, "finish", lambda self: self.work.wait()))
+        for _ in range(2):
+            model.zero_grad(set_to_none=True)
+            reduces.clear()
+            with contextlib.ExitStack() as step:
+                step.enter_context(mock.patch.object(grad_reduce, "dist", _CountingDist()))
+                if deferred:
+                    step.enter_context(grad_reduce.deferred_grad_reductions())
+                loss = model(input_ids=ids, labels=labels).loss
+                loss.backward()
+    grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    return loss.detach(), grads, list(reduces), len(named_ep_layers(model))
+
+
+def _differing(grads: dict, reference: dict) -> list[str]:
+    if grads.keys() != reference.keys():
+        return sorted(grads.keys() ^ reference.keys())
+    return [name for name, ref in reference.items() if not torch.equal(grads[name], ref)]
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--family", choices=sorted(TINY_MOE_FAMILIES), default="nemotron_h")
+ARGS = parser.parse_args()
+
+
+@gpu_test_main(exact_world_size=2, prefix="ep_grad_hook_buckets")
+def run(ctx):
+    enable_full_determinism(SEED)
+    checks, metrics = {}, {}
+    ref_loss, ref_grads, per_gradient, layers = _step(ctx, ARGS.family, buckets=False, deferred=False)
+    checks["has_ep_layers"] = layers > 0
+    checks["hooks_reduce_per_gradient"] = len(per_gradient) > layers
+    for label, deferred in (("per_layer", False), ("deferred", True)):
+        loss, grads, reduces, _ = _step(ctx, ARGS.family, buckets=True, deferred=deferred)
+        differing = _differing(grads, ref_grads)
+        log(
+            f"{ARGS.family} {label}: {len(reduces)} all-reduces of {sum(reduces)} elements against {len(per_gradient)} "
+            f"of {sum(per_gradient)}, loss {loss.item():.6f} vs {ref_loss.item():.6f}, {len(differing)} gradients "
+            f"differ {differing[:4]}"
+        )
+        checks[f"{label}_reduces_the_same_elements"] = sum(reduces) == sum(per_gradient)
+        checks[f"{label}_loss_matches_bitwise"] = torch.equal(loss, ref_loss)
+        checks[f"{label}_grads_match_bitwise"] = not differing
+        metrics[f"{label}_all_reduces"] = len(reduces)
+    metrics["per_gradient_all_reduces"] = len(per_gradient)
+    checks["per_layer_one_all_reduce_per_layer"] = metrics["per_layer_all_reduces"] == layers
+    checks["deferred_one_all_reduce_per_bucket"] = metrics["deferred_all_reduces"] < layers
+    _, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, control=True)
+    differing = _differing(grads, ref_grads)
+    log(f"{ARGS.family} control: {len(differing)} gradients differ")
+    checks["control_without_the_add_back_fails_the_gradient_check"] = bool(differing)
+    return {"checks": checks, "metrics": metrics}
+
+
+if __name__ == "__main__":
+    run()

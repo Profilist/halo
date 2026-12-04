@@ -30,7 +30,7 @@ class _CountingBackend(LoopbackBackend):
         super().__init__(dispatcher, log)
         self.ensures = 0
 
-    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
+    def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         self.ensures += 1
 
 
@@ -63,9 +63,12 @@ def test_a_forward_asks_the_buffer_once(dispatcher):
     assert dispatcher.backend.ensures == 2, "the next forward answered from the last one's agreement"
     dispatcher.agree_dispatch(24, TOP_K)
     assert dispatcher.backend.ensures == 3, "another dispatch size answered from the first's agreement"
+    dispatcher.backend._arena = SimpleNamespace(buffer=object())
+    dispatcher.agree_dispatch(24, TOP_K)
+    assert dispatcher.backend.ensures == 4, "a rebuilt buffer answered from the old one's agreement"
     dispatcher.destroy(free_buffer=False)
     dispatcher.agree_dispatch(24, TOP_K)
-    assert dispatcher.backend.ensures == 4, "a destroyed dispatcher answered from its old agreement"
+    assert dispatcher.backend.ensures == 5, "a destroyed dispatcher answered from its old agreement"
 
 
 @pytest.mark.cpu
@@ -87,16 +90,16 @@ class _CollectiveLayer(nn.Module):
     def forward(self, hidden):
         return self.proj(hidden)
 
-    def prepare(self, tokens: int):
+    def prepare(self, tokens: int, digest):
         self.prepared += 1
-        return (tokens,), self.replayable
+        return (), self.replayable
 
 
 @pytest.mark.cpu
 def test_a_call_no_rank_replays_builds_nothing_for_a_graph(monkeypatch):
     layer = _CollectiveLayer()
     hooks = CollectiveGraphHooks(
-        group=None, prepare=layer.prepare, state=list, scope=RecomputeScope, pinned=frozenset()
+        agree=bool, prepare=layer.prepare, state=list, scope=RecomputeScope, pinned=frozenset()
     )
     registration = (lambda _layer: True, lambda _layer, _kwargs: None, lambda _layer: hooks)
     monkeypatch.setitem(checkpoint_graphs._graph_safe_layers, _CollectiveLayer, registration)

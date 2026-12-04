@@ -4,7 +4,8 @@ receive counts on the device: over steps of fresh routings with an optimizer ste
 and expert-load count equals the eager checkpoint's on the same sync-free dispatch bit for bit, and the host-synced
 dispatch's loss and gradients to a tolerance a padding row leaking into them would break; the MoE blocks replay from
 the second step. Steps whose rows differ in length across ranks run eagerly on every rank, so no rank replays a call
-another runs eagerly, and still match the eager run.
+another runs eagerly, and still match the eager run; so do steps whose rows hold the same tokens in another shape on
+one rank, and a no-grad forward at another capacity leaves the graphs in place.
 
 ``--expert-path`` picks torch's grouped GEMMs or the quack expert FFN, which then runs over the padded receive too.
 
@@ -59,10 +60,12 @@ def _moe_nodes(outputs) -> list[str]:
     return [type(output.grad_fn).__name__ for output in outputs]
 
 
-def _train(ctx, mode: str, *, seq_by_step=None, control: bool = False):
+def _train(ctx, mode: str, *, shape_by_step=None, no_grad_before=None, control: bool = False):
     """``mode``: ``graphs`` (sync-free dispatch, MoE blocks graphed), ``sync_free`` (sync-free dispatch, eager) or
-    ``synced`` (host-synced dispatch, eager). Per step: the loss, the gradients, the expert-load counts and the MoE
-    blocks' backward nodes."""
+    ``synced`` (host-synced dispatch, eager). ``shape_by_step(step)`` gives the step's ``(batch, seq)``;
+    ``no_grad_before`` maps a step to the ``(batch, seq)`` of a no-grad forward run before it. Per step: the loss, the
+    gradients, the expert-load counts, the MoE blocks' backward nodes and whether a graph still holds the replayed
+    parameters."""
     records = []
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", mode == "graphs"))
@@ -82,8 +85,11 @@ def _train(ctx, mode: str, *, seq_by_step=None, control: bool = False):
         moe_blocks = [block for block in model.model.layers if isinstance(block.mixer, ep_layer.EPMoELayerBase)]
         vocab = model.get_input_embeddings().num_embeddings
         for step in range(STEPS):
-            seq = seq_by_step(step) if seq_by_step is not None else SEQ
-            ids, labels = random_token_batch(vocab, BATCH, seq, ctx.device, SEED + step)
+            if no_grad_before and step in no_grad_before:
+                with torch.no_grad():
+                    model(input_ids=random_token_batch(vocab, *no_grad_before[step], ctx.device, SEED - step)[0])
+            batch, seq = shape_by_step(step) if shape_by_step is not None else (BATCH, SEQ)
+            ids, labels = random_token_batch(vocab, batch, seq, ctx.device, SEED + step)
             outputs = []
             hooks = [
                 block.register_forward_hook(lambda _m, _a, out, sink=outputs: sink.append(out)) for block in moe_blocks
@@ -108,6 +114,10 @@ def _train(ctx, mode: str, *, seq_by_step=None, control: bool = False):
             )
             records[-1]["quack_rows"] = set(quack_rows)
             quack_rows.clear()
+            graphs = [getattr(block, "_checkpoint_graphs", None) for block in moe_blocks]
+            records[-1]["holds_live_parameters"] = any(
+                g is not None and g.captured is not None and g.captured.live_parameters for g in graphs
+            )
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             for _, layer in named_ep_layers(model):
@@ -175,11 +185,11 @@ def run(ctx):
 
     # Rank 1 runs shorter rows at steps 2 and 5: every rank runs those eagerly, the graphs capture at step 3, and the
     # steps match the eager run's on the same rows.
-    def shorter(step: int) -> int:
-        return SEQ // 2 if step in (1, 4) and ctx.rank == 1 else SEQ
+    def shorter(step: int) -> tuple[int, int]:
+        return BATCH, SEQ // 2 if step in (1, 4) and ctx.rank == 1 else SEQ
 
-    differ = _train(ctx, "graphs", seq_by_step=shorter)
-    differ_eager = _train(ctx, "sync_free", seq_by_step=shorter)
+    differ = _train(ctx, "graphs", shape_by_step=shorter)
+    differ_eager = _train(ctx, "sync_free", shape_by_step=shorter)
     replays = ["_GraphedCheckpointBackward" in record["nodes"] for record in differ]
     log(f"uneven rows: MoE blocks replay at steps {[step + 1 for step, r in enumerate(replays) if r]}")
     checks["uneven_rows_run_eagerly_on_every_rank"] = replays == [False, False, True, True, False, True] and all(
@@ -188,6 +198,27 @@ def run(ctx):
     checks["uneven_rows_match_eager"] = all(
         torch.equal(g["loss"], e["loss"]) and not _differing(g["grads"], e["grads"])
         for g, e in zip(differ, differ_eager, strict=True)
+    )
+
+    # Rank 0 splits step 4's tokens into twice the rows: the same count on every rank, another hidden shape on one, so
+    # every rank runs it eagerly. A no-grad forward at half the capacity before step 5 drops nothing.
+    def reshaped(step: int) -> tuple[int, int]:
+        return (2 * BATCH, SEQ) if step == 3 and ctx.rank == 0 else (BATCH, 2 * SEQ)
+
+    no_grad_before = {4: (1, SEQ)}
+    reshape = _train(ctx, "graphs", shape_by_step=reshaped, no_grad_before=no_grad_before)
+    reshape_eager = _train(ctx, "sync_free", shape_by_step=reshaped, no_grad_before=no_grad_before)
+    replays = ["_GraphedCheckpointBackward" in record["nodes"] for record in reshape]
+    log(f"reshaped rows: MoE blocks replay at steps {[step + 1 for step, r in enumerate(replays) if r]}")
+    checks["reshaped_rows_run_eagerly_on_every_rank"] = replays == [False, True, True, False, True, True] and all(
+        len(set(record["nodes"])) == 1 for record in reshape
+    )
+    checks["reshaped_rows_match_eager"] = all(
+        torch.equal(g["loss"], e["loss"]) and not _differing(g["grads"], e["grads"])
+        for g, e in zip(reshape, reshape_eager, strict=True)
+    )
+    checks["no_graph_holds_parameters_past_its_backward"] = not any(
+        record["holds_live_parameters"] for record in graphs + differ + reshape
     )
     control = _train(ctx, "graphs", control=True)
     checks["control_stale_inputs_fail_the_loss_check"] = not torch.equal(control[-1]["loss"], eager[-1]["loss"])

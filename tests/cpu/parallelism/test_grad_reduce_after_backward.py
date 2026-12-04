@@ -2,8 +2,13 @@
 """``reduce_grad_after_backward`` leaves every gradient its group average once the backward returns, as the blocking
 ``reduce_grad`` does: in a plain backward, across the nested backwards of reentrant checkpoints that each accumulate into
 the same parameter, and when the in-flight cap finishes earlier reduces inside the backward. Inside the backward a
-hooked gradient holds only what accumulated after its last reduce started."""
+hooked gradient holds only what accumulated after its last reduce started.
 
+Packed into buckets (``HALO_GRAD_HOOK_BUCKETS``) the gradients come out bit for bit as one reduce per gradient leaves
+them, in fewer collectives: one per bucket and backward, or, inside ``deferred_grad_reductions``, one per bucket across
+every nested backward, finished as the context exits."""
+
+import contextlib
 from unittest import mock
 
 import pytest
@@ -12,7 +17,7 @@ import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
 from halo.distributed import grad_reduce
-from halo.distributed.grad_reduce import reduce_grad_after_backward
+from halo.distributed.grad_reduce import deferred_grad_reductions, reduce_grad_after_backward
 from tests.common.gloo import run_gloo_ranks
 
 WORLD_SIZE = 2
@@ -45,7 +50,10 @@ def _worker(rank: int, segments: int, reentrant: bool, params: int, cap_bytes: i
     def segment(a):
         return a + sum((w * x).sum() for w, x in zip(weights, inputs, strict=True))
 
-    with mock.patch.object(grad_reduce, "BUCKET_MAX_BYTES", cap_bytes):
+    with (
+        mock.patch.object(grad_reduce, "GRAD_HOOK_BUCKETS", False),
+        mock.patch.object(grad_reduce, "BUCKET_MAX_BYTES", cap_bytes),
+    ):
         losses = [
             checkpoint(segment, anchor, use_reentrant=True) if reentrant else segment(anchor) for _ in range(segments)
         ]
@@ -69,6 +77,85 @@ def _outside_backward_worker(rank: int) -> None:
     reduce_grad_after_backward(grad, divisor=WORLD_SIZE, fp32=True)
     assert not grad_reduce._pending_grads, "a reduce outside a backward has no backward to wait for"
     torch.testing.assert_close(grad, reference / WORLD_SIZE, rtol=1e-5, atol=1e-5)
+
+
+def _hooked_grads(rank: int, *, buckets: bool, deferred: bool, cap_bytes: int, shared: bool = False):
+    """The weights' gradients after a backward of three reentrant checkpoints whose hooks reduce, the sizes of the
+    all-reduces it ran, and whether every hooked gradient was empty when the backward returned. Each checkpoint takes
+    three weights of its own, as each EP layer accumulates its router and shared expert once a backward, or with
+    ``shared`` the same three, as a looped layer does."""
+    reduces = []
+    real_all_reduce = dist.all_reduce
+
+    def counted(*args, **kwargs):
+        reduces.append(args[0].numel())
+        return real_all_reduce(*args, **kwargs)
+
+    # Each case sizes its buckets afresh, not from the last case's backward.
+    grad_reduce._last_window_numel.clear()
+    torch.manual_seed(0)
+    weights = [torch.nn.Parameter(torch.randn(WIDTH, WIDTH)) for _ in range(3 if shared else 9)]
+    for weight in weights:
+        weight.register_post_accumulate_grad_hook(
+            lambda p: reduce_grad_after_backward(p.grad, divisor=WORLD_SIZE, fp32=True)
+        )
+    inputs = [_rank_input(rank, index) for index in range(9)]
+    anchor = torch.zeros((), requires_grad=True)
+
+    def segment(a, index):
+        taken = weights if shared else weights[3 * index : 3 * index + 3]
+        return a + sum((w * x).sum() for w, x in zip(taken, inputs[3 * index : 3 * index + 3], strict=True))
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_BUCKETS", buckets))
+        stack.enter_context(mock.patch.object(grad_reduce, "BUCKET_MAX_BYTES", cap_bytes))
+        stack.enter_context(mock.patch.object(grad_reduce.dist, "all_reduce", counted))
+        if deferred:
+            stack.enter_context(deferred_grad_reductions())
+        sum(checkpoint(segment, anchor, index, use_reentrant=True) for index in range(3)).backward()
+        emptied = all(not weight.grad.any() for weight in weights)
+    assert not grad_reduce._filling_buckets and not grad_reduce._reducing_buckets, "a bucket outlived its reduces"
+    return [weight.grad.clone() for weight in weights], reduces, emptied
+
+
+def _bucket_worker(rank: int) -> None:
+    big = 64 * ONE_COPY_BYTES
+    one = WIDTH * WIDTH
+    reference, per_gradient, _ = _hooked_grads(rank, buckets=False, deferred=False, cap_bytes=big)
+    assert per_gradient == [one] * 9, per_gradient
+    for deferred, cap_copies, expected, emptied_expected in (
+        # One bucket per nested backward, each holding its layer's three gradients.
+        (False, 64, [3 * one] * 3, False),
+        # One bucket across the nested backwards, reduced as the context exits.
+        (True, 64, [9 * one], True),
+        # Two copies a bucket: each full one starts at once, and the one in flight is added back as the next starts.
+        (True, 2, [2 * one] * 4 + [one], False),
+    ):
+        cap_bytes = cap_copies * ONE_COPY_BYTES
+        grads, reduces, emptied = _hooked_grads(rank, buckets=True, deferred=deferred, cap_bytes=cap_bytes)
+        assert reduces == expected, (deferred, cap_copies, reduces)
+        assert all(map(torch.equal, grads, reference)), (deferred, cap_copies, "differ from one reduce per gradient")
+        assert emptied == emptied_expected, (deferred, cap_copies, "a reduce finished early or late")
+    # A weight every checkpoint accumulates: a reduce per nested backward re-reduces the average the last one added
+    # back, which the deferred buckets never do, so the two round apart.
+    looped, _, _ = _hooked_grads(rank, buckets=False, deferred=False, cap_bytes=big, shared=True)
+    deferred_looped, reduces, _ = _hooked_grads(rank, buckets=True, deferred=True, cap_bytes=big, shared=True)
+    assert reduces == [9 * one], reduces
+    for got, want in zip(deferred_looped, looped, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_a_step_that_raises_leaves_no_bucket_behind(monkeypatch):
+    """A peer of a rank that raised may never start a reduce: nothing waits on it, and no later step meets it."""
+    monkeypatch.setattr(grad_reduce, "_filling_buckets", {"key": object()})
+    monkeypatch.setattr(grad_reduce, "_reducing_buckets", [object()])
+    with pytest.raises(RuntimeError, match="step"), deferred_grad_reductions():
+        raise RuntimeError("step")
+    assert not grad_reduce._filling_buckets and not grad_reduce._reducing_buckets
+
+
+def test_buckets_reduce_bit_for_bit_in_fewer_collectives():
+    run_gloo_ranks(_bucket_worker, WORLD_SIZE)
 
 
 def test_outside_a_backward_the_reduce_finishes_in_place():

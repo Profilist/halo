@@ -1028,6 +1028,12 @@ MANIFEST: dict[str, TestSpec] = {
         timeout=1200,
         args_matrix=("--expert-path torch", "--expert-path quack"),
     ),
+    "parallelism/ep/test_ep_grad_hook_buckets.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe"))),
+        timeout=900,
+        args_matrix=("--family nemotron_h", "--family qwen3_moe"),
+    ),
     "parallelism/ep/test_ep_overlap_schedule.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe"))),
