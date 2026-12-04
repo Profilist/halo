@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
 
@@ -20,6 +21,12 @@ _BLOCK_SLOTS = 1024
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
 # Elements of one scan tile, blocks x padded local experts.
 _SCAN_TILE = 2048
+# 0 places the slots by sorting each block (_place_sorted_kernel) instead of counting each slot's place among its
+# expert's; both write the same integers.
+_COUNTED_PLACE = env_flag("HALO_MOE_ROUTE_SORT_COUNTED_PLACE", True)
+# The counted placement's per-block count is a [_BLOCK_SLOTS, padded local experts] scan: past 16 local experts it
+# outgrows shared memory, so a rank holding more places by sorting.
+_COUNTED_PLACE_MAX_EXPERTS = 16
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
 # At ep_size 1 no dispatch pads, so an id outside the local range came from the routing itself.
 NONLOCAL_EXPERT_ID_MESSAGE = (
@@ -120,6 +127,50 @@ def _place_kernel(
     experts_ptr,
     valid_rows_ptr,
     weights_ptr,
+    hist_ptr,
+    shift_ptr,
+    dest_ptr,
+    sorted_token_ptr,
+    sorted_weight_ptr,
+    sorted_expert_ptr,
+    inv_map_ptr,
+    n_rows,
+    n_local,
+    n_valid,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    ROWS: tl.constexpr,
+    E_PAD: tl.constexpr,
+    DEVICE_ROWS: tl.constexpr,
+):
+    lane, slot, exists, expert, local = _block_slots(
+        experts_ptr, valid_rows_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS, DEVICE_ROWS
+    )
+    pid = tl.program_id(0).to(tl.int64)
+    # A local slot's place among the block's slots of its expert, counted in slot order (the expert's group keeps the
+    # slots' order), lands it at the block's start in that group: shift places the block's first slot of each expert
+    # at its position in the block's slots sorted by expert, the local slots of lower experts before it.
+    e = tl.arange(0, E_PAD)
+    of_expert = (expert[:, None] == e[None, :]) & local[:, None]
+    rank = tl.sum(tl.where(of_expert, tl.cumsum(of_expert.to(tl.int32), axis=0), 0), axis=1) - 1
+    hist = tl.load(hist_ptr + pid * E_PAD + e)
+    start = tl.load(shift_ptr + pid * E_PAD + e) + tl.cumsum(hist, axis=0) - hist
+    dest = tl.where(local, tl.sum(tl.where(of_expert, start[None, :], 0), axis=1).to(tl.int64) + rank, n_valid)
+    row = pid * ROWS + lane // K_PAD
+    tl.store(sorted_token_ptr + dest, row, mask=local)
+    tl.store(sorted_weight_ptr + dest, tl.load(weights_ptr + slot, mask=local), mask=local)
+    tl.store(sorted_expert_ptr + dest, expert, mask=local)
+    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
+    # Each row's sorted positions ascending, its non-local slots last as the sentinel n_valid.
+    row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
+    tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+
+
+@triton.jit(do_not_specialize=["n_rows", "n_valid"])
+def _place_sorted_kernel(
+    experts_ptr,
+    valid_rows_ptr,
+    weights_ptr,
     shift_ptr,
     dest_ptr,
     sorted_token_ptr,
@@ -213,22 +264,14 @@ class _CountingSort(torch.autograd.Function):
         # device row count sizes them for every slot, which no total can overrun.
         if valid_rows is None:
             torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
-            experts,
-            rows_ptr,
-            weights,
-            shift,
-            dest,
-            sorted_token_idx,
-            sorted_weights,
-            sorted_expert_ids,
-            inv_map,
-            n_rows,
-            num_local_experts,
-            n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
-        )
+        outputs = (dest, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)
+        scalars = (n_rows, num_local_experts, n_valid)
+        if _COUNTED_PLACE and e_pad <= _COUNTED_PLACE_MAX_EXPERTS:
+            _place_kernel[(n_blocks,)](experts, rows_ptr, weights, hist, shift, *outputs, *scalars, **block)
+        else:
+            _place_sorted_kernel[(n_blocks,)](
+                experts, rows_ptr, weights, shift, *outputs, *scalars, LANE_BITS=_LANE_BITS, **block
+            )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map, dest)
