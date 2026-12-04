@@ -15,6 +15,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
 from halo.kernels.mamba2_chunk_group import (
+    fuses_backward,
     group_chunk_out,
     group_dc_db,
     group_dcb,
@@ -1150,9 +1151,12 @@ def chunk_scan_forward(
         LOG_A=log_a, CHUNK=chunk, GROUP=_DECAY_GROUP, BLOCK_H=block_h, num_warps=4,
     )  # fmt: skip
     group_forward = output is None and uses_group_forward(x, chunk)
+    # The Triton output kernel and the separate dx and dCB kernels read C·Bᵀ; the group forward and the fused backward
+    # compute their own.
+    output_reads_cb = output is None and not group_forward
+    backward_reads_cb = not (discards_saved or (uses_gradient_walk(x, C) and fuses_backward(x, chunk)))
     cb = None
-    # The Triton output kernel and the backward read C·Bᵀ; the group forward computes its own.
-    if not (discards_saved and (output is not None or group_forward)):
+    if output_reads_cb or backward_reads_cb:
         cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
         _cb_fwd_kernel[(groups, chunks, batch)](
             C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
@@ -1209,11 +1213,6 @@ def chunk_scan_backward(
     """The scan's backward kernels on :func:`chunk_scan_forward`'s inputs and saved state. ``gradients`` takes ``dx``,
     ``ddt``, ``dB`` and ``dC`` in views laid out as the forward's inputs, in place of new tensors. Returns the gradients
     of ``x, dt, A`` (``A_log`` where ``log_a``) ``, B, C, D, dt_bias, initial_states``."""
-    if scan.cb is None:
-        raise RuntimeError(
-            "The Mamba-2 scan's backward reached a forward that ran with discards_saved=True, which leaves out C·Bᵀ: "
-            "pass discards_saved=True only where no backward runs through that pass's graph."
-        )
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
@@ -1264,6 +1263,13 @@ def chunk_scan_backward(
             x, B, C, dy, dstates, scan.dt, scan.to_end, *decays, D, dx
         )
     else:
+        if scan.cb is None:
+            raise RuntimeError(
+                "The Mamba-2 scan's backward needs the forward's C·Bᵀ, which a forward that ran with "
+                "discards_saved=True, or one expecting the fused backward, leaves out: pass discards_saved=True only "
+                "where no backward runs through that pass's graph, and keep HALO_MAMBA2_FUSED_BACKWARD and "
+                "HALO_MAMBA2_STATE_GRADIENT_WALK the same on every rank and pass."
+            )
         ddt_x = torch.empty(batch, heads, padded, **fp32)
         dstate_cumsum = torch.empty_like(ddt_x)
         dd = torch.empty(batch, chunks, row_tiles, heads, **fp32) if D is not None else None

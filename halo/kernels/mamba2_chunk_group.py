@@ -1147,17 +1147,17 @@ def uses_group_backward(x: torch.Tensor, chunk: int) -> bool:
     return _BACKWARD_ENABLED and x.numel() > 0 and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3])
 
 
+def fuses_backward(x: torch.Tensor, chunk: int) -> bool:
+    """Whether the backward's dx and dCB take the fused persistent kernel, given state gradients in x's dtype:
+    ``HALO_MAMBA2_FUSED_BACKWARD`` on (the default) and a layer :func:`supports_chunk_group` takes. That kernel
+    computes C·Bᵀ itself."""
+    return _FUSED_ENABLED and x.numel() > 0 and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3])
+
+
 def uses_fused_backward(x: torch.Tensor, chunk: int, dstates: torch.Tensor) -> bool:
-    """Whether the backward's dx and dCB take the fused persistent kernel: ``HALO_MAMBA2_FUSED_BACKWARD`` on (the
-    default), a layer :func:`supports_chunk_group` takes and state gradients in x's dtype, as the gradient walk stores
-    them."""
-    return (
-        _FUSED_ENABLED
-        and x.numel() > 0
-        and dstates.dtype == x.dtype
-        and dstates.is_contiguous()
-        and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3])
-    )
+    """:func:`fuses_backward` with the state gradients in hand: in x's dtype and contiguous, as the gradient walk
+    stores them."""
+    return fuses_backward(x, chunk) and dstates.dtype == x.dtype and dstates.is_contiguous()
 
 
 @functools.cache
