@@ -154,10 +154,17 @@ def test_the_recompute_replays_the_forwards_receive_counts(name, mode, monkeypat
     seen = defaultdict(list)
     compute = EPMoELayerBase._compute_experts
 
-    def spy(self, tokens, experts, weights, output_dtype, *, recv_counts, output_unused=False):
+    def spy(self, tokens, experts, weights, output_dtype, *, recv_counts, valid_rows=None, output_unused=False):
         seen[id(self)].append(recv_counts)
         return compute(
-            self, tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+            self,
+            tokens,
+            experts,
+            weights,
+            output_dtype,
+            recv_counts=recv_counts,
+            valid_rows=valid_rows,
+            output_unused=output_unused,
         )
 
     monkeypatch.setattr(EPMoELayerBase, "_compute_experts", spy)

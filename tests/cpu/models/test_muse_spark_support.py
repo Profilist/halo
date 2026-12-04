@@ -560,7 +560,7 @@ class _RankZeroOfTwo(DeepEPBackend):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         pass
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
         self._sent = (x.shape[0], topk_weights.shape[1])
         if not self._receives:
             return x[:0].clone(), topk_idx[:0].clone(), topk_weights[:0].clone(), "handle", (0,) * self._local
@@ -568,8 +568,10 @@ class _RankZeroOfTwo(DeepEPBackend):
         counts = tuple(torch.bincount(local[local >= 0], minlength=self._local).tolist())
         return x.clone(), local, topk_weights.clone(), "handle", counts
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under=None):
         self._log.append("dispatch_backward")
+        if under is not None:
+            under()
         if self._receives:
             return grad_recv_x.clone(), None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()
         rows, top_k = self._sent

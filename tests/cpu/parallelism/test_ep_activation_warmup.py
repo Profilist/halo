@@ -39,7 +39,7 @@ class _RecordingDispatcher:
     def __init__(self, events: list):
         self.events = events
 
-    def dispatch(self, flat, experts, weights, *, owner):
+    def dispatch(self, flat, experts, weights, *, owner, sync_free=False):
         self.events.append(("dispatch",))
         return flat, experts, weights, None, None
 
@@ -86,7 +86,9 @@ class _RecordingLayer(StubEPLayerBase):
     def _glu_combine(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return gate * up
 
-    def _compute_experts(self, tokens, experts, weights, output_dtype, *, recv_counts, output_unused=False):
+    def _compute_experts(
+        self, tokens, experts, weights, output_dtype, *, recv_counts, valid_rows=None, output_unused=False
+    ):
         self.events.append(("compute",))
         return tokens.to(output_dtype)
 
@@ -483,7 +485,7 @@ def test_the_native_fp8_backward_warms_each_trainable_banks_long_group_wgrad(mon
 class _ScopeCachingDispatcher(_RecordingDispatcher):
     """Takes its owner's replay slot, the way ``DeepEPDispatcher.dispatch`` does in a recompute scope."""
 
-    def dispatch(self, flat, experts, weights, *, owner):
+    def dispatch(self, flat, experts, weights, *, owner, sync_free=False):
         active_recompute_scope().slot(owner, "dispatch").setdefault("flat", flat.detach())
         return super().dispatch(flat, experts, weights, owner=owner)
 
@@ -493,7 +495,9 @@ class _ScopeCachingLayer(_RecordingLayer):
         super().__init__()
         self.dispatcher = _ScopeCachingDispatcher(self.events)
 
-    def _compute_experts(self, tokens, experts, weights, output_dtype, *, recv_counts, output_unused=False):
+    def _compute_experts(
+        self, tokens, experts, weights, output_dtype, *, recv_counts, valid_rows=None, output_unused=False
+    ):
         # Without a saved tensor the non-reentrant checkpoint never recomputes and the replay path is never entered.
         return super()._compute_experts(tokens, experts, weights, output_dtype, recv_counts=recv_counts).sigmoid()
 

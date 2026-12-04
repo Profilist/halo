@@ -290,14 +290,15 @@ def sort_routing_by_expert(
 
 
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
-    """Sort one synthetic receive forward and backward with grad enabled, under host counts and under a device row
-    count; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed: int64 (DeepEP's
+    """Sort one synthetic receive forward and backward with grad enabled, under host counts and, on CUDA, under a
+    device row count; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed: int64 (DeepEP's
     ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts to it)."""
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
     sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
-    valid_rows = torch.ones(1, dtype=torch.int32, device=device)
-    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)[1]
-    torch.autograd.grad(sorted_weights.sum(), weights)
+    if device.type == "cuda":
+        valid_rows = torch.ones(1, dtype=torch.int32, device=device)
+        sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)[1]
+        torch.autograd.grad(sorted_weights.sum(), weights)

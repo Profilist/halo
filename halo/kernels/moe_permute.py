@@ -160,7 +160,7 @@ class MoEGatherPermute(torch.autograd.Function):
         rows: torch.Tensor | None = None,
     ):
         ctx.save_for_backward(inv_map)
-        if rows is None:
+        if rows is None or not tokens.is_cuda:
             return tokens.index_select(0, sorted_token_idx)
         n_sorted, hidden = sorted_token_idx.shape[0], tokens.shape[-1]
         if tokens.stride(-1) != 1:
@@ -261,14 +261,15 @@ class MoEExpertBiasGather(torch.autograd.Function):
 def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype) -> None:
     """Call with grad enabled. The operands are zeros, drawn from no generator, so a call inside a recompute region
     leaves the RNG where the recompute expects it; the kernels compile on shape and dtype alone, with a device row count
-    and without."""
+    (on CUDA) and without."""
     sorted_token_idx = torch.arange(num_tokens, device=device).repeat_interleave(top_k)
     inv_map = build_inv_map(sorted_token_idx, num_tokens, top_k)
     n_sorted = sorted_token_idx.numel()
     tokens = torch.zeros((num_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
     expert_out = torch.zeros((n_sorted, hidden), device=device, dtype=dtype, requires_grad=True)
     weights = torch.zeros((n_sorted,), device=device, dtype=dtype, requires_grad=True)
-    for rows in (None, torch.full((1,), n_sorted, dtype=torch.int32, device=device)):
+    counted = [torch.full((1,), n_sorted, dtype=torch.int32, device=device)] if device.type == "cuda" else []
+    for rows in (None, *counted):
         permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, rows)
         unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map, False, rows)
         # Unweighted with the output unused, as a recompute that replays its combine runs it.

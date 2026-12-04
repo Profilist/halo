@@ -151,12 +151,13 @@ class _CapacityBackend(LoopbackBackend):
     """A loopback whose ``ensure`` sizes through the real elastic resolver, over a group every layer shares."""
 
     group = object()
-    sized: list[tuple[int, int]]
+    # (the layer's backend, tokens, capacity) per sizing; a layer may size again before its dispatch, from the cache.
+    sized: list[tuple[int, int, int]]
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         resolver = SimpleNamespace(_d=SimpleNamespace(dispatch_group=self.group))
         needed, _ = ep_backends._ElasticBackend._resolve_capacity(resolver, num_tokens, num_topk)
-        type(self).sized.append((num_tokens, needed))
+        type(self).sized.append((id(self), num_tokens, needed))
 
 
 @pytest.mark.parametrize("name", _ROUTED)
@@ -176,8 +177,10 @@ def test_the_head_dispatches_within_the_capacity_the_first_layer_all_reduced(
     model = _live(name, tmp_path, log, backend_cls=_CapacityBackend)
     model(**padded_rows()).loss.backward()
     layers = len(named_ep_layers(model))
-    assert layers > 1 and len(_CapacityBackend.sized) == layers, "not every MoE layer sized a dispatch"
-    assert len(set(_CapacityBackend.sized)) == 1, f"the layers sized apart: {_CapacityBackend.sized}"
+    sizing_layers = {backend for backend, _, _ in _CapacityBackend.sized}
+    assert layers > 1 and len(sizing_layers) == layers, "not every MoE layer sized a dispatch"
+    sizes = {(tokens, needed) for _, tokens, needed in _CapacityBackend.sized}
+    assert len(sizes) == 1, f"the layers sized apart: {_CapacityBackend.sized}"
     assert len(all_reduces) == 1, f"{len(all_reduces)} capacity all-reduces in one forward"
 
 

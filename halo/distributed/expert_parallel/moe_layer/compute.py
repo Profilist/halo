@@ -230,8 +230,11 @@ class EPExpertComputeMixin:
         try:
             trainable = [param for _, param in self.expert_named_params() if param.requires_grad]
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-                # The last pass in the replayed recompute's form over a padded sort, as a sync-free receive runs it.
-                for rows_per_expert, padded in ((1, False), (GROUPED_MM_SMALL_TILE_DIM + 1, False), (1, True)):
+                # On CUDA a last pass in the replayed recompute's form over a padded sort, as a sync-free receive.
+                passes = [(1, False), (GROUPED_MM_SMALL_TILE_DIM + 1, False)] + (
+                    [(1, True)] if device.type == "cuda" else []
+                )
+                for rows_per_expert, padded in passes:
                     rows = experts * rows_per_expert
                     tokens = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
                     offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32) * rows_per_expert
