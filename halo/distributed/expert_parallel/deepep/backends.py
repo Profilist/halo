@@ -8,6 +8,7 @@ import itertools
 import logging
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from functools import lru_cache
 from types import ModuleType
 from typing import TYPE_CHECKING, Self, get_args
@@ -230,6 +231,9 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 class DeepEPBackend(ABC):
     """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
 
+    # Whether the dispatch can keep its receive counts on the device (``dispatch_forward(sync_free=True)``).
+    SUPPORTS_SYNC_FREE: bool = False
+
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
@@ -243,13 +247,32 @@ class DeepEPBackend(ABC):
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
 
     @abstractmethod
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free: bool = False):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
-        host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1."""
+        host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1. With
+        ``sync_free`` the host waits for nothing: the receive is sized for the most every rank can send at this
+        forward's agreed capacity, the rows past :meth:`valid_receive_rows` hold garbage, and ``recv_counts`` is
+        None."""
+
+    def valid_receive_rows(self, handle) -> torch.Tensor:
+        """The received row count of a sync-free dispatch, as a one-element int32 CUDA tensor."""
+        raise NotImplementedError(f"{type(self).__name__} has no sync-free dispatch")
+
+    @property
+    def capacity_needed(self) -> int:
+        """The tokens per rank the last :meth:`ensure` agreed on, which bounds a sync-free receive."""
+        return 0
+
+    @property
+    def tokens_uniform(self) -> bool:
+        """Whether the last :meth:`ensure` found every rank of the group dispatching the same tokens."""
+        return False
 
     @abstractmethod
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under: Callable[[], None] | None = None):
+        """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``. ``under`` is compute that reads neither,
+        launched on the current stream while the combine transfers where the backend runs it asynchronously, else
+        after it."""
 
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
@@ -269,19 +292,26 @@ class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
     256 on the wire and sliced back before results re-enter autograd."""
 
+    SUPPORTS_SYNC_FREE = True
+
     _arena: _ElasticArena | None
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
+        # This forward's agreed capacity, which bounds a sync-free receive tighter than the arena's headroom does, and
+        # whether every rank of the group dispatches the same tokens.
+        self._capacity_needed = 0
+        self._tokens_uniform = False
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
-        needed = self._resolve_capacity(num_tokens, num_topk)
+        needed, self._tokens_uniform = self._resolve_capacity(num_tokens, num_topk)
         reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
+        self._capacity_needed = needed
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
@@ -313,15 +343,16 @@ class _ElasticBackend(DeepEPBackend):
                 dtypes = (torch.bfloat16, torch.float16)
                 warm_row_pad_kernel(d.hidden_dim, self._padded_hidden, current_device(), dtypes)
 
-    def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
-        """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
+    def _resolve_capacity(self, num_tokens: int, num_topk: int) -> tuple[int, bool]:
+        """The arena capacity this forward needs and whether every rank of the group dispatches ``num_tokens``: the
+        first MoE layer all-reduces both, the rest reuse them."""
         d = self._d
         gid = id(d.dispatch_group)
         cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
             # Judged against the group capacity, as per-layer counts are data-dependent per rank: the rank
             # that outgrows it raises while its peers wait in the dispatch for HALO_DEEPEP_GPU_TIMEOUT_SECONDS.
-            if num_tokens > cached:
+            if num_tokens > cached[0]:
                 raise RuntimeError(
                     f"EP capacity dedup: a MoE layer dispatched {num_tokens} tokens/rank, over the "
                     f"capacity {cached} cached at forward generation {capacity_scope.generation}. Either this "
@@ -330,12 +361,14 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+        # The largest and the negated smallest count in one all-reduce.
+        cap = torch.tensor([num_tokens, -num_tokens], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+        most, fewest = cap.tolist()
+        needed, uniform = ep_dispatch_capacity(most), most == -fewest
         if EP_CAPACITY_DEDUP:
-            capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
-        return needed
+            capacity_scope.store(d.dispatch_group, gid, num_topk, needed, uniform)
+        return needed, uniform
 
     def _resolve_num_sms(self, num_topk: int) -> int:
         if DEEPEP_NUM_SMS:
@@ -364,26 +397,48 @@ class _ElasticBackend(DeepEPBackend):
             f"{det_info}"
         )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
             self._pad(x),
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
-            num_max_tokens_per_rank=self._arena.capacity,
+            # Every rank of the group passes the same value: the agreed capacity, or the arena's.
+            num_max_tokens_per_rank=self._capacity_needed if sync_free else self._arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
+            do_cpu_sync=not sync_free,
         )
-        recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
+        recv_counts = None if sync_free else tuple(handle.num_recv_tokens_per_expert_list)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    @property
+    def capacity_needed(self) -> int:
+        return self._capacity_needed
+
+    @property
+    def tokens_uniform(self) -> bool:
+        return self._tokens_uniform
+
+    def valid_receive_rows(self, handle) -> torch.Tensor:
+        # Inclusive prefix sum over the source ranks: its last element is every row received.
+        return handle.psum_num_recv_tokens_per_scaleup_rank[-1:]
 
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(
-            self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under=None):
+        # The combine kernels go first on DeepEP's high-priority stream, so `under` fills the SMs they leave.
+        grad_x, grad_w, event = self.buffer.combine(
+            self._pad(grad_recv_x),
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=under is not None,
         )
+        if under is not None:
+            under()
+            event.current_stream_wait()
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
@@ -472,7 +527,9 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
+        if sync_free:
+            raise NotImplementedError("The legacy V1 buffer has no sync-free dispatch")
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
@@ -487,8 +544,10 @@ class _LegacyBackend(DeepEPBackend):
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
-    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
+    def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under=None):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        if under is not None:
+            under()
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):

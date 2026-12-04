@@ -27,6 +27,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # ``NemotronHBlock`` adds the MoE's output to its residual and returns the sum.
     _OUTPUT_IS_RESIDUAL_TERM = True
 
+    # The Nemotron-H patches register ``NemotronHBlock`` graph-safe.
+    _CHECKPOINT_GRAPHS = True
+
     # ``NemotronHTopkRouter`` computes its logits in fp32 from the bf16 weight; ``linear_fp32`` keeps that on the
     # tensor cores.
     _LINEAR_FP32_ROUTER = True
@@ -60,22 +63,30 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
-    def _gate_scaled_activation(self, tokens: torch.Tensor, gate_weights: torch.Tensor) -> torch.Tensor:
+    def _gate_scaled_activation(
+        self, tokens: torch.Tensor, gate_weights: torch.Tensor, rows: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """The activation with each row scaled by its routing weight, in one kernel where the activation is relu2."""
         if self._relu_squared:
-            return gate_scaled(tokens, gate_weights, relu_squared=True)
-        return gate_scaled(self._expert_activation(tokens), gate_weights)
+            return gate_scaled(tokens, gate_weights, relu_squared=True, rows=rows)
+        return gate_scaled(self._expert_activation(tokens), gate_weights, rows=rows)
 
     def _glu_ffn(
         self,
         x: torch.Tensor,
         proj: Callable[[torch.Tensor, str], torch.Tensor],
         gate_weights: torch.Tensor | None = None,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden = proj(x, "up_proj")
+        if gate_weights is None and rows is not None and self._relu_squared and not torch.is_grad_enabled():
+            # A no-grad first pass over a padded sort: relu2 by the kernel that skips the padding, the same bits.
+            return proj(
+                gate_scaled(hidden, hidden.new_ones(hidden.shape[0]), relu_squared=True, rows=rows), "down_proj"
+            )
         if gate_weights is None:
             return proj(self._expert_activation(hidden), "down_proj")
-        return proj(self._gate_scaled_activation(hidden, gate_weights), "down_proj")
+        return proj(self._gate_scaled_activation(hidden, gate_weights, rows), "down_proj")
 
     def _glu_combine_name(self) -> str:
         return "none (gateless)"

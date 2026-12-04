@@ -51,7 +51,7 @@ class _RecordingTransport:
     def __init__(self, name: str, received: int, log: list):
         self.name, self.received, self.log = name, received, log
 
-    def dispatch(self, x, topk_idx, topk_weights, *, owner):
+    def dispatch(self, x, topk_idx, topk_weights, *, owner, sync_free=False):
         self.rows = x.shape[0]
         recv_x, recv_idx, recv_weights = _Dispatch.apply(x, topk_idx, topk_weights, self)
         counts = tuple(torch.bincount(recv_idx[recv_idx >= 0], minlength=LOCAL_EXPERTS).tolist())

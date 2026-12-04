@@ -18,3 +18,17 @@ DEEPEP_NUM_SMS = env_non_negative_int("HALO_DEEPEP_NUM_SMS", 0)
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
 # SM count when get_theoretical_num_sms divides by zero on an inter-node Blackwell topology.
 DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
+# Tokens per rank from which a MoE layer runs compute beside DeepEP by default (the shared expert beside the dispatch,
+# the expert weight gradients beside the dispatch's backward); shorter forwards are bound by the host, not the wire.
+EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 8192)
+# The expert weight-gradient GEMMs computed while the dispatch's backward combine transfers, not before it.
+EP_WGRAD_OVERLAP = env_flag("HALO_EP_WGRAD_OVERLAP", True)
+# A forward whose agreed capacity is at most HALO_EP_SYNC_FREE_TOKENS tokens per rank dispatches with its receive counts
+# kept on the device, the receive sized for the most every rank can send: no host wait per layer, and the block can
+# replay as CUDA graphs. Its expert kernels run over that worst case, ep_size times the tokens a rank holds, so it pays
+# where the host bounds a step.
+EP_SYNC_FREE_DISPATCH = env_flag("HALO_EP_SYNC_FREE_DISPATCH", True)
+EP_SYNC_FREE_TOKENS = env_non_negative_int("HALO_EP_SYNC_FREE_TOKENS", 2048)
+# The block of an EP layer that dispatches sync-free replays its reentrant checkpoint as CUDA graphs, as the Mamba and
+# attention blocks do.
+EP_CHECKPOINT_GRAPHS = env_flag("HALO_EP_CHECKPOINT_GRAPHS", True)

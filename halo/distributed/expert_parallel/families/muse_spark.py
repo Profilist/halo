@@ -60,13 +60,14 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         x: torch.Tensor,
         proj: Callable[[torch.Tensor, str], torch.Tensor],
         gate_weights: torch.Tensor | None = None,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if gate_weights is not None:
             raise ValueError(
                 f"{type(self).__name__} normalizes each expert output past its down projection, so a routing weight "
                 f"cannot move ahead of it; _FFN_ENDS_IN_DOWN_PROJECTION keeps the output skip off."
             )
-        return self.experts.post_expert_norm(super()._glu_ffn(x, proj))
+        return self.experts.post_expert_norm(super()._glu_ffn(x, proj, rows=rows))
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
@@ -82,6 +83,7 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        valid_rows: torch.Tensor | None = None,
         output_unused: bool = False,
     ) -> torch.Tensor:
         """The expert outputs plus a zero reading a trainable ``post_expert_norm``: a rank whose experts received no
@@ -89,7 +91,13 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         dispatch's, as a rank that received tokens does. A term past the combine would run first in that rank's
         backward, so its all-reduce would wait on peers still inside DeepEP's combine."""
         output = super()._compute_experts(
-            tokens, experts, weights, output_dtype, recv_counts=recv_counts, output_unused=output_unused
+            tokens,
+            experts,
+            weights,
+            output_dtype,
+            recv_counts=recv_counts,
+            valid_rows=valid_rows,
+            output_unused=output_unused,
         )
         weight = self.experts.post_expert_norm.weight
         if not (weight.requires_grad and torch.is_grad_enabled()):

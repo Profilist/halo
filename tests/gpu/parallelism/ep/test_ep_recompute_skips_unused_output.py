@@ -3,7 +3,9 @@
 backward without computing it: no down-projection GEMM runs, and the loss and every gradient match the same step
 without checkpointing. A non-reentrant recompute refills the original graph, so it computes the output as before.
 GEMMs are counted on torch's grouped path and on the quack expert FFN, which Nemotron-H takes here on B200/B300, forced
-on at any receive size.
+on at any receive size. ``--dispatch sync_free`` runs Nemotron-H's short-forward dispatch, its receive counts on the
+device and its receive padded to the worst case, which the quack expert FFN runs over to the device row count. The
+blocks run their eager checkpoints, as CUDA graph captures would add their warm-up's GEMMs to the count.
 
 The negative control drops the routing weight's gradient from the recompute's activation scaling (the quack FFN's
 routing weights), which the gradient check must catch.
@@ -20,6 +22,7 @@ from transformers.trainer_utils import enable_full_determinism
 from halo.distributed.expert_parallel.families import gpt_oss as gpt_oss_layer
 from halo.distributed.expert_parallel.families import nemotron_h as nemotron_h_layer
 from halo.distributed.expert_parallel.moe_layer import compute
+from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -74,6 +77,14 @@ def _expert_ffn_without_weight_gradient(x, weights, *args, **kwargs):
 def _step(ctx, family: str, checkpointing: bool | None, *, control: bool = False):
     """``checkpointing``: None runs without, else it is ``use_reentrant``. The first step warms the expert kernels; the
     second is the one counted and returned."""
+    with (
+        mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", False),
+        mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", ARGS.dispatch == "sync_free"),
+    ):
+        return _counted_step(ctx, family, checkpointing, control=control)
+
+
+def _counted_step(ctx, family: str, checkpointing: bool | None, *, control: bool):
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES[family]).to(ctx.device, torch.bfloat16)
     apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
@@ -114,6 +125,7 @@ def _worst_grad_err(grads: dict, reference: dict) -> tuple[float, str]:
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--family", choices=sorted(TINY_MOE_FAMILIES), required=True)
+parser.add_argument("--dispatch", choices=("synced", "sync_free"), default="synced")
 ARGS = parser.parse_args()
 
 

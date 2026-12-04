@@ -249,9 +249,37 @@ real tokens instead of a capacity-padded buffer. Within one NVLink domain and on
 9–13% of the EP phases (8× B300, forward and recompute), and at `ep8` the combine's larger share is mostly the wait for
 the busiest rank ([measured split](../optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)).
 
-`HALO_EP_SHARED_OVERLAP=1` hides part of the dispatch behind the shared-expert MLP. It gained 2.1–2.5% on
-Qwen3.5-35B-A3B and Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients, and cost 4.6% on
-Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split.
+Compute can run beside the transfers instead ([Overlap with compute](#overlap-with-compute)).
+
+## Overlap with compute
+
+Each dispatch and combine runs two kernels on DeepEP's own high-priority stream: the transfer on its share of the SMs
+(`ElasticBuffer.get_theoretical_num_sms`, 26 at Lightning's `ep8` shape) and an epilogue over all of them. Compute
+launched on another stream fills the SMs the transfer leaves, whether it was launched before the DeepEP call (and the
+call waits only for its own inputs) or after an asynchronous one (`async_with_compute_stream`). The image's
+`CUDA_DEVICE_MAX_CONNECTIONS=1` does not serialize the two streams on B200. Under an overlap the compute runs on the SMs
+DeepEP leaves, so the most it saves is the shorter of the two minus that slowdown. Two overlaps run by default on a
+layer that dispatches at least `HALO_EP_OVERLAP_MIN_TOKENS` tokens per rank (8,192), below which a step is bound by
+the host:
+
+- The shared expert on a side stream (`HALO_EP_SHARED_OVERLAP`), launched before the forward dispatch, whose host
+  wait for the receive counts lets nothing launched after it overlap. Its backward runs on that stream too. In a
+  reentrant recompute the shared expert is built after the routed output, so backward reaches it first and queues its
+  gradient GEMMs beside the combine's backward, the dispatch of the output gradient; the input's gradient then sums
+  in the plain path's order, and the gradients match the path without the overlap bit for bit. Without a checkpoint,
+  or where a branch applies a live dropout (whose draws the recompute must repeat in order), the shared expert is built
+  first and its backward follows the routed one. The default is decided on the capacity the dispatch group agreed on
+  (elastic backend), the same on every rank, as the build order sets the order the gradient hooks reduce in. `HALO_EP_SHARED_OVERLAP=1` cost 4.6% on
+  Qwen3.5-122B-A10B `ep8` with activation offload at 64k; set `0` there.
+- The routed experts' weight gradients beside the dispatch's backward, the combine of the input gradient
+  (`HALO_EP_WGRAD_OVERLAP`). The combine's backward opens a window (`halo/kernels/deferred_weight_grads.py`) in which
+  the expert GEMMs' backward (torch's grouped GEMM, the quack expert FFN) computes the input gradient and queues the
+  weight gradients; the dispatch's backward starts its combine asynchronously, computes the queued gradients on the
+  compute stream and waits for the combine. A queued gradient accumulates into its weight as autograd would, so the
+  gradients do not change. Only a hook-free leaf weight that the running backward accumulates into is queued (never
+  under `torch.autograd.grad`), and what a window still holds when its backward ends is computed then.
+
+`HALO_DEEPEP_NUM_SMS` moves the split between the transfer and the compute beside it.
 
 ## Dispatch token ceiling
 

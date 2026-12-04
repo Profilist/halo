@@ -35,6 +35,11 @@ def test_the_counting_sort_matches_the_torch_construction(tiling):
     assert probe_findings(probe, _MARKER) == []
 
 
+def test_a_device_row_count_sorts_the_valid_rows_alone():
+    probe = _PROBE.format(setup="", check="device_rows_mismatches", marker=_MARKER, args='"cpu"')
+    assert probe_findings(probe, _MARKER) == []
+
+
 def test_the_comparison_and_the_count_check_hold_their_controls():
     probe = _PROBE.format(setup="", check="control_findings", marker=_MARKER, args="")
     assert probe_findings(probe, _MARKER) == []
@@ -102,9 +107,11 @@ def test_mis_sized_counts_raise():
 
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda target: f"sm_{target.arch}")
 @pytest.mark.parametrize(("top_k", "local_experts"), _SHAPES)
-def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
+@pytest.mark.parametrize("device_rows", [False, True], ids=["host_counts", "device_rows"])
+def test_the_kernels_compile_for_every_target(target, top_k, local_experts, device_rows):
     k_pad, e_pad = triton.next_power_of_2(top_k), triton.next_power_of_2(local_experts)
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": moe_route_sort._BLOCK_SLOTS // k_pad, "E_PAD": e_pad}
+    block["DEVICE_ROWS"] = device_rows
     kernels = (
         (moe_route_sort._histogram_kernel, block),
         (moe_route_sort._scan_kernel, {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad)}),

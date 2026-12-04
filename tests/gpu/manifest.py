@@ -1022,11 +1022,28 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_replay_cache.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss"), timeout=1200
     ),
+    "parallelism/ep/test_ep_checkpoint_graphs.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))),
+        timeout=1200,
+        args_matrix=("--expert-path torch", "--expert-path quack"),
+    ),
+    "parallelism/ep/test_ep_overlap_schedule.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe"))),
+        timeout=900,
+        args_matrix=("--family nemotron_h", "--family nemotron_h --quack", "--family qwen3_moe"),
+    ),
     "parallelism/ep/test_ep_recompute_skips_unused_output.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe", "gpt_oss"))),
         timeout=900,
-        args_matrix=("--family nemotron_h", "--family qwen3_moe", "--family gpt_oss"),
+        args_matrix=(
+            "--family nemotron_h",
+            "--family nemotron_h --dispatch sync_free",
+            "--family qwen3_moe",
+            "--family gpt_oss",
+        ),
     ),
     "parallelism/ep/test_ep_save_reload_roundtrip.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe"), timeout=1500

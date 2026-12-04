@@ -5,6 +5,8 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.kernels.deferred_weight_grads import defer_weight_grad
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
@@ -43,9 +45,10 @@ class _GroupedMMFunction(Function):
     @staticmethod
     def backward(ctx, grad_output):
         mat_a, mat_b, offs = ctx.saved_tensors
-        grad_mat_a, grad_mat_b = grouped_mm_grads(
-            mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        needs_b = ctx.needs_input_grad[1] and not defer_weight_grad(
+            ctx, 1, lambda: grouped_mm_grads(mat_a, mat_b, grad_output, offs, False, True)[1]
         )
+        grad_mat_a, grad_mat_b = grouped_mm_grads(mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], needs_b)
         return grad_mat_a, grad_mat_b, None, None
 
 

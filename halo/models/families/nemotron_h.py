@@ -27,7 +27,7 @@ from halo.kernels.mamba2_mixer import (
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.kernels.residual_rms_norm import residual_rms_norm, supports_residual_rms_norm, warm_residual_rms_norm
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.checkpoint_graphs import register_graph_safe_layer
+from halo.models.checkpoint_graphs import CollectiveGraphHooks, register_graph_safe_layer
 from halo.models.gradient_checkpointing import (
     active_recompute_scope,
     install_output_projection,
@@ -506,9 +506,18 @@ def _patch_output_projections() -> None:
     _install_output_projection_at_init(nemotron_modeling.NemotronHMoE, "fc2_latent_proj")
 
 
+def _collective_graph_hooks(block: nn.Module) -> CollectiveGraphHooks | None:
+    """An MoE block's EP layer's hooks, None where its dispatch reads receive counts on the host or there is none."""
+    hooks = getattr(block.mixer, "collective_graph_hooks", None)
+    return hooks() if hooks is not None else None
+
+
 def _graph_admits(block: nn.Module) -> bool:
-    """The Mamba and attention blocks; an MoE block's dispatch sizes DeepEP's buffers from counts read on the host."""
-    return isinstance(block.mixer, (nemotron_modeling.NemotronHMamba2Mixer, nemotron_modeling.NemotronHAttention))
+    """The Mamba and attention blocks, and an MoE block whose EP layer dispatches with its receive counts on the
+    device."""
+    return isinstance(block.mixer, (nemotron_modeling.NemotronHMamba2Mixer, nemotron_modeling.NemotronHAttention)) or (
+        _collective_graph_hooks(block) is not None
+    )
 
 
 def _graph_refusal(block: nn.Module, kwargs: dict) -> str | None:
@@ -520,7 +529,8 @@ def _graph_refusal(block: nn.Module, kwargs: dict) -> str | None:
         return "a row of several documents"
     if getattr(block.mixer, "attention_dropout", 0.0):
         return "attention dropout"
-    return None
+    refusal = getattr(block.mixer, "checkpoint_graph_refusal", None)
+    return refusal() if refusal is not None else None
 
 
 def _require_peft_mamba_target_check():
@@ -633,7 +643,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_gated_norm()
     _patch_output_projections()
     _patch_block()
-    register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal)
+    register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels)

@@ -147,6 +147,44 @@ def counting_sort_mismatches(device) -> list[str]:
     return findings
 
 
+def device_rows_mismatches(device, padding_rows: int = 37) -> list[str]:
+    """Every dispatched :data:`CASES` receive sorted under a device row count, behind ``padding_rows`` rows of local ids
+    it must ignore, against the host-count sort of the receive alone: the local slots first and alike, zeros after,
+    the same group ends, the padding rows' slots and the non-local ones mapped to the sentinel past every slot, and the
+    same gate-weight gradient with zeros on the padding."""
+    findings = []
+    for index, case in enumerate(CASES):
+        if case.ep_size == 1:
+            continue
+        inputs = receive(case, device, seed=index)
+        (want_token, want_weight, want_expert, want_offs, want_inv), want_grad = sort_with_grad(
+            _counting_sort, case, inputs
+        )
+        rows, top_k = inputs.experts.shape
+        padding = torch.randint(0, case.local_experts, (padding_rows, top_k), device=device)
+        experts = torch.cat([inputs.experts, padding])
+        leaf = torch.cat([inputs.weights, torch.rand(padding_rows, top_k, device=device)]).requires_grad_(True)
+        valid = torch.tensor([rows], dtype=torch.int32, device=device)
+        outputs = _counting_sort(experts, leaf, case.local_experts, None, valid)
+        upstream = torch.cat(
+            [inputs.upstream, torch.rand(outputs[1].numel() - inputs.upstream.numel(), device=device)]
+        )
+        (grad,) = torch.autograd.grad(outputs[1], leaf, upstream)
+        token, weight, expert, offs, inv = (output.detach() for output in outputs)
+        n, sentinel = want_token.numel(), experts.numel()
+        checks = {
+            "sorted rows": torch.equal(token[:n], want_token) and not token[n:].any(),
+            "sorted weights": torch.equal(weight[:n], want_weight) and not weight[n:].any(),
+            "sorted experts": torch.equal(expert[:n], want_expert) and not expert[n:].any(),
+            "group ends": torch.equal(offs, want_offs),
+            "inverse map": torch.equal(inv[:rows], torch.where(want_inv == n, sentinel, want_inv))
+            and bool((inv[rows:] == sentinel).all()),
+            "gate-weight gradient": torch.equal(grad[:rows], want_grad) and not grad[rows:].any(),
+        }
+        findings += [f"{case.name}: {name}" for name, ok in checks.items() if not ok]
+    return findings
+
+
 def control_findings() -> list[str]:
     """The CPU controls, each named when it fails: counts a slot off raise, a count moved between two experts passes
     (the sort reads only the sum). At ``ep_size`` 1 a stray id raises in both constructions; a swapped entry and a
@@ -232,12 +270,17 @@ def launch_key_findings(shapes: tuple[tuple[int, int], ...] = LAUNCH_SHAPES) -> 
         for top_k, local_experts in shapes:
             launches.clear()
             warm_route_sort_kernels(top_k, local_experts, torch.device("cpu"))
-            warm = {name: key for name, _, key in launches}
+            # Per kernel, the specialization of each of its warm-up launches: host counts, then a device row count.
+            warm: dict[str, list] = {}
+            for name, _, key in launches:
+                warm.setdefault(name, []).append(key)
             for rows, n_valid, inputs in swept_receives(top_k, local_experts):
                 launches.clear()
                 _counting_sort(inputs.experts, inputs.weights, local_experts, inputs.counts)
+                device_rows = torch.tensor([max(rows - 1, 0)], dtype=torch.int32)
+                _counting_sort(inputs.experts, inputs.weights, local_experts, None, device_rows)
                 for name, names, key in launches:
-                    moved = moved_arguments(names, key, warm[name])
+                    moved = min((moved_arguments(names, key, warmed) for warmed in warm[name]), key=len)
                     if moved:
                         findings.append(
                             f"{name} at top_k {top_k}, {local_experts} local experts, {rows} rows, {n_valid} local "
