@@ -107,10 +107,6 @@ def test_the_round_trip_holds_for_the_shapes_a_dispatch_produces(shape):
     assert torch.equal(back, tokens)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_rows_laid_at_the_wire_width_ride_it_as_they_lie():
     """The quack expert FFN writes its combine's rows at the wire width: the wire takes that storage, no pad pass."""
     backend = _backend(GPTOSS_HIDDEN)
@@ -147,3 +143,7 @@ def test_wire_rows_skip_the_contiguous_copy_only_where_the_pad_reads_row_strides
     assert _backend(256).wire_rows(conforming).is_contiguous()
     columns = torch.randn(GPTOSS_HIDDEN, 5).t()
     assert _backend(GPTOSS_HIDDEN).wire_rows(columns).is_contiguous()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
