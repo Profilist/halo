@@ -119,9 +119,11 @@ class _ResidualRMSNorm(torch.autograd.Function):
         out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
         block = triton.next_power_of_2(hidden)
-        _rms_norm_fwd_kernel[(rows,)](
-            x_rows, weight, out, rstd, rows, x_rows.stride(0), eps, HIDDEN=hidden, BLOCK=block, num_warps=_warps(block)
-        )
+        if rows:
+            _rms_norm_fwd_kernel[(rows,)](
+                x_rows, weight, out, rstd, rows, x_rows.stride(0), eps, HIDDEN=hidden, BLOCK=block,
+                num_warps=_warps(block),
+            )  # fmt: skip
         ctx.save_for_backward(x_rows, weight, rstd)
         ctx.x_shape = x.shape
         ctx.set_materialize_grads(False)
@@ -136,6 +138,8 @@ class _ResidualRMSNorm(torch.autograd.Function):
         dout = None if dout is None else _rows_of(dout, hidden)
         dresidual = None if dresidual is None else _rows_of(dresidual, hidden)
         dx = torch.empty(ctx.x_shape, device=x_rows.device, dtype=x_rows.dtype)
+        if rows == 0:
+            return dx, torch.zeros_like(weight) if dout is not None and ctx.needs_input_grad[1] else None, None
         steps = triton.cdiv(rows, _BWD_PROGRAMS_PER_SM * _multiprocessors(x_rows.device))
         programs = triton.cdiv(rows, steps)
         partials = torch.empty(programs, hidden, device=x_rows.device, dtype=torch.float32)

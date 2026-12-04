@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The block norm with its residual against an fp64 reference, output and the input's and weight's gradients, with
 both incoming gradients and with each alone, no further off than torch's fused rms_norm with autograd's residual sum;
-repeat calls bit-identical; the warm-up compiling every variant a step takes; and Nemotron-H's patched block taking it on
-a long forward, to the gradients upstream's block gives under a scoped reentrant checkpoint."""
+repeat calls bit-identical; an empty input passing through; the warm-up compiling every variant a step takes; and
+Nemotron-H's patched block taking it on a long forward, to the gradients upstream's block gives under a scoped reentrant
+checkpoint."""
 
 import functools
 from unittest.mock import patch
@@ -85,6 +86,15 @@ def test_repeat_calls_are_identical(device) -> None:
             assert torch.equal(ours, theirs), f"{name} changed between identical calls"
 
 
+def test_an_empty_input_passes_through(device) -> None:
+    """No rows: empty outputs and gradients, and a zero weight gradient, with no launch sized by the row count."""
+    x = torch.empty(0, 2688, device=device, dtype=torch.bfloat16)
+    weight = torch.ones(2688, device=device, dtype=torch.bfloat16)
+    out, dx, dweight = _run(functools.partial(residual_rms_norm, eps=_EPS), x, weight, torch.empty_like(x), None)
+    assert out.shape == dx.shape == x.shape
+    assert dweight.shape == weight.shape and not dweight.any()
+
+
 def _compiled_kernels() -> int:
     return sum(
         len(cache[0])
@@ -165,6 +175,7 @@ def run(ctx):
                     functools.partial(test_the_kernel_matches_fp64, device, batch, length, hidden, dtype, gradients),
                 )
     record_check(checks, "repeat_calls_are_identical", lambda: test_repeat_calls_are_identical(device))
+    record_check(checks, "an_empty_input_passes_through", lambda: test_an_empty_input_passes_through(device))
     record_check(checks, "the_warm_up_covers_every_variant", lambda: test_the_warm_up_covers_every_variant(device))
     record_check(checks, "the_patched_block_takes_the_kernel", lambda: test_the_patched_block_takes_the_kernel(device))
     return {"checks": checks}
