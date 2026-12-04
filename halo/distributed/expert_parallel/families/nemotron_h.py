@@ -30,6 +30,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The Nemotron-H patches register ``NemotronHBlock`` graph-safe.
     _CHECKPOINT_GRAPHS = True
 
+    # The reentrant recompute skips the unused expert output: Lightning's loss checks hold on 8 GPUs with the routing
+    # weight rounded into the activation.
+    _RECOMPUTE_SKIPS_UNUSED_OUTPUT = True
+
     # ``NemotronHTopkRouter`` computes its logits in fp32 from the bf16 weight; ``linear_fp32`` keeps that on the
     # tensor cores.
     _LINEAR_FP32_ROUTER = True
