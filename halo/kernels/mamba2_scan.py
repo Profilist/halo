@@ -91,8 +91,9 @@ class SavedChunkScan(NamedTuple):
     through each step, the decay from past each step to the chunk's end (alone and times the step, as the chunk state
     scales its input), into each step from its mask block's start and out of it to the block's end ``[batch, heads,
     padded]``, across whole blocks ``[batch, heads, chunks, blocks,
-    blocks]`` and within a block ``[batch, heads, padded, block]``; ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]``
-    and the state entering each chunk ``[batch, chunks, heads, head_dim, state]``."""
+    blocks]`` and within a block ``[batch, heads, padded, block]``; ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]``,
+    ``None`` from a pass that discards its saved state, and the state entering each chunk ``[batch, chunks, heads,
+    head_dim, state]``."""
 
     dt: torch.Tensor
     cumsum: torch.Tensor
@@ -102,7 +103,7 @@ class SavedChunkScan(NamedTuple):
     out_of_block: torch.Tensor
     across_blocks: torch.Tensor
     within_block: torch.Tensor
-    cb: torch.Tensor
+    cb: torch.Tensor | None
     states: torch.Tensor
 
 
@@ -1107,11 +1108,25 @@ def supports_triton_chunk_scan(hidden_states: torch.Tensor, B: torch.Tensor, chu
 
 
 def chunk_scan_forward(
-    x, dt_raw, A, B, C, D, dt_bias, initial_states, chunk, softplus, dt_limit, output, log_a: bool = False
+    x,
+    dt_raw,
+    A,
+    B,
+    C,
+    D,
+    dt_bias,
+    initial_states,
+    chunk,
+    softplus,
+    dt_limit,
+    output,
+    log_a: bool = False,
+    discards_saved: bool = False,
 ):
     """The scan's kernels on prepared inputs (any row stride, contiguous last axes, batch rows that merge; ``A``, or
     ``A_log`` where ``log_a``, ``D``, ``dt_bias`` and the entering state read in fp32). Returns the output, or ``output``
-    itself when given, the fp32 final state and what the backward reads."""
+    itself when given, the fp32 final state and what the backward reads; ``discards_saved``, that no backward reads it,
+    leaves out the ``C·Bᵀ`` only the backward would read."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
@@ -1132,11 +1147,15 @@ def chunk_scan_forward(
         dt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]), HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus,
         LOG_A=log_a, CHUNK=chunk, GROUP=_DECAY_GROUP, BLOCK_H=block_h, num_warps=4,
     )  # fmt: skip
-    cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
-    _cb_fwd_kernel[(groups, chunks, batch)](
-        C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
-        STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
-    )  # fmt: skip
+    group_forward = output is None and uses_group_forward(x, chunk)
+    cb = None
+    # The Triton output kernel and the backward read C·Bᵀ; the group forward computes its own.
+    if not (discards_saved and (output is not None or group_forward)):
+        cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
+        _cb_fwd_kernel[(groups, chunks, batch)](
+            C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
+            STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+        )  # fmt: skip
     if uses_state_walk(x, B):
         states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
     else:
@@ -1155,7 +1174,7 @@ def chunk_scan_forward(
     saved = SavedChunkScan(dt, cumsum, to_end, state_scale, into, out_of, across, within, cb, states)
     if output is not None:
         return output, final, saved
-    if uses_group_forward(x, chunk):
+    if group_forward:
         return group_chunk_out(x, B, C, states, dt, cumsum, into, out_of, across, within, D), final, saved
     y = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
     _chunk_out_fwd_kernel[(heads, chunks * (chunk // rows), batch)](
@@ -1188,6 +1207,11 @@ def chunk_scan_backward(
     """The scan's backward kernels on :func:`chunk_scan_forward`'s inputs and saved state. ``gradients`` takes ``dx``,
     ``ddt``, ``dB`` and ``dC`` in views laid out as the forward's inputs, in place of new tensors. Returns the gradients
     of ``x, dt, A`` (``A_log`` where ``log_a``) ``, B, C, D, dt_bias, initial_states``."""
+    if scan.cb is None:
+        raise RuntimeError(
+            "The Mamba-2 scan's backward reached a forward that ran with discards_saved=True, which leaves out C·Bᵀ: "
+            "pass discards_saved=True only where no backward runs through that pass's graph."
+        )
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
@@ -1288,9 +1312,21 @@ def chunk_scan_backward(
 
 class _ChunkScan(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, dt, A, B, C, D, dt_bias, initial_states, output, chunk, softplus, dt_limit):
+    def forward(ctx, x, dt, A, B, C, D, dt_bias, initial_states, output, chunk, softplus, dt_limit, discards_saved):
         y, final, scan = chunk_scan_forward(
-            x, dt, A, B, C, D, dt_bias, initial_states, chunk, softplus, dt_limit, output
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            initial_states,
+            chunk,
+            softplus,
+            dt_limit,
+            output,
+            discards_saved=discards_saved,
         )
         ctx.save_for_backward(x, dt, A, B, C, D, dt_bias, initial_states, *scan)
         ctx.options = (chunk, softplus, dt_limit)
@@ -1306,7 +1342,7 @@ class _ChunkScan(torch.autograd.Function):
         grads = chunk_scan_backward(
             dy, dfinal, x, dt, A, B, C, D, dt_bias, initial_states, SavedChunkScan(*scan), *ctx.options
         )
-        return *grads, None, None, None, None
+        return *grads, None, None, None, None, None
 
 
 def mamba2_chunk_scan(
@@ -1322,13 +1358,17 @@ def mamba2_chunk_scan(
     dt_softplus: bool = False,
     dt_limit: tuple[float, float] = (0.0, float("inf")),
     output: torch.Tensor | None = None,
+    discards_saved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Mamba-2's chunked scan of ``hidden_states [batch, length, heads, head_dim]`` with time steps ``dt [batch,
     length, heads]``, ``A [heads]``, ``B``/``C [batch, length, groups, state]``, a per-head skip ``D`` and an optional
     entering state ``[batch, heads, head_dim, state]``, as transformers' ``mamba2_chunk_scan`` computes it. Returns the
     output in ``hidden_states``' dtype and the fp32 state past the last step; raises where
     :func:`supports_triton_chunk_scan` refuses the layer. ``output``, a first pass's output of the same inputs, is
-    returned in place of computing it again, as a checkpoint's recompute can; the backward is unchanged."""
+    returned in place of computing it again, as a checkpoint's recompute can; the backward is unchanged.
+    ``discards_saved`` says this pass's saved state is discarded, no backward running through its graph (a reentrant
+    checkpoint's first pass, a no_grad forward): the forward then skips what only the backward reads, and a backward
+    through it raises."""
     batch, length, heads, head_dim = hidden_states.shape
     groups = B.shape[2]
     if not supports_triton_chunk_scan(hidden_states, B, chunk_size):
@@ -1386,6 +1426,7 @@ def mamba2_chunk_scan(
         chunk_size,
         dt_softplus,
         tuple(dt_limit),
+        discards_saved,
     )
     return y, final
 
