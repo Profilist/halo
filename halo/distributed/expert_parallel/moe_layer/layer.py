@@ -463,9 +463,16 @@ class EPMoELayerBase(
                 f"{type(self).__name__} blocks run their eager checkpoint on a forward whose calls differ across ranks "
                 "(the same tokens in another shape, a refusal on one rank); logged once.",
             )
-        # A later layer's digest leaves the forward's first only where its own state does (an MTP head's keywords, a
-        # refusal of its own), which every rank shares.
-        replayable = short and agreed.call_digest is not None and agreed.call_digest == digest()
+        replayable = short and agreed.call_digest is not None
+        if replayable and agreed.call_digest != digest():
+            # Only the forward's first block all-reduces its digest; a later block's own differs on this rank and
+            # perhaps on no other, and agreeing on it would take a collective its peers never enter.
+            raise RuntimeError(
+                f"{type(self).__name__}: a block's CUDA-graph call differs from the first MoE block's of this forward "
+                "(its keywords, a refusal, its parameters or its capture's state), which the ranks agreed on once per "
+                "forward, so they cannot agree whether it replays. Every graphed MoE block of a forward must take the "
+                "same call; set HALO_EP_CHECKPOINT_GRAPHS=0 to run them eagerly."
+            )
         return (agreed.buffer, getattr(self, "expert_load_counter", None)), replayable
 
     def _graph_mutated_state(self) -> list[torch.Tensor]:

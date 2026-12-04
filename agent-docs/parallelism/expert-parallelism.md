@@ -287,9 +287,10 @@ Hybrid sync, with one EP group:
   all-to-all, then `all_reduce(SUM) / world_size` without blocking (`reduce_grad_after_backward`,
   `halo/distributed/grad_reduce.py`). The hook moves the gradient into a slice of a flat bucket of
   `HALO_GRAD_BUCKET_MB` (`HALO_GRAD_HOOK_BUCKETS`, on by default; off, one copy and one collective per
-  gradient), whose all-reduce starts once it is full or its backward ends, two in flight at most, and adds the
-  average back once it is done, with the same sums and divides per element. Inside the trainer's step
-  (`deferred_grad_reductions`) a backward's end starts nothing: under reentrant checkpointing each nested
+  gradient), whose all-reduce starts once it is full or its backward ends, and adds the average back once it is
+  done, with the same sums and divides per element. The start and the add-back run on the default stream, where the
+  clip and the optimizer read the gradients, the start waiting for every stream a hook wrote from (a shared expert's
+  side stream), so no side stream waits on the reduce. Inside the trainer's step (`deferred_grad_reductions`) a backward's end starts nothing: under reentrant checkpointing each nested
   backward fires one layer's hooks, and their buckets reduce beside the layers after it, finished as the
   step's backward returns; outside it, each nested backward reduces its layer's gradients in one collective
   as it ends. `HALO_GRAD_HOOK_ASYNC=0` has each hook block on its own all-reduce instead. The hooks skip sync
@@ -502,7 +503,8 @@ The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HA
   sync-free forward every rank runs at the same length and shape) is the same on every rank: all of them replay a call
   or none does, as the gradient hooks reduce what a replay returns in another order than an eager backward. The same
   tokens in another shape on one rank, or a row of several documents there, keep the call eager everywhere (logged
-  once). A rebuilt arena or a replaced expert-load counter (held by the key, so no id is reused) drops the graphs on
+  once). Only the forward's first block sends its digest; a later block whose own call differs raises, as no
+  collective could agree on it. A rebuilt arena or a replaced expert-load counter (held by the key, so no id is reused) drops the graphs on
   every rank alike; a call at another capacity, a no-grad one included, only runs eagerly.
   A call no rank may replay goes straight to the eager checkpoint, and the forward's later asks (the sync-free and
   overlap decisions, the dispatch) reuse the first agreement, so a block past the budget costs the host what an

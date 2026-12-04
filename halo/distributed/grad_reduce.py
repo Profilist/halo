@@ -66,54 +66,57 @@ class _PendingChunk(NamedTuple):
 class _HookBucket:
     """Gradients hooks took out of their parameters, packed into one flat buffer whose all-reduce starts once it is
     full or its backward ends; each slice is added back, divided, when the reduce is done. Hooks fire on the stream
-    that produced their gradient (a shared expert's side stream among them), so the reduce waits for every stream
-    that wrote into the buffer, and each records its use with the allocator."""
+    that produced their gradient (a shared expert's side stream among them), so the start and the add-back run on the
+    device's default stream, where the clip and the optimizer read the gradients: the start waits for every stream
+    that wrote into the buffer, and no side stream waits on the reduce."""
 
     def __init__(self, key: tuple, numel: int):
         self.key = key
         _group, _op, _divisor, dtype, device = key
         self.flat = torch.empty(numel, dtype=dtype, device=device)
-        self.home = torch.cuda.current_stream(device) if self.flat.is_cuda else None
+        self.home = torch.cuda.default_stream(self.flat.device) if self.flat.is_cuda else None
         self.writers: set = set()
         self.used = 0
         self.grads: list[tuple[torch.Tensor, int]] = []
         self.work: dist.Work | None = None
+        if self.home is not None:
+            # Allocated on the stream of the hook that opened it; every other stream that touches it records its use.
+            self.allocated_on = torch.cuda.current_stream(self.flat.device)
+            if self.home != self.allocated_on:
+                self.flat.record_stream(self.home)
 
     def take(self, grad: torch.Tensor) -> None:
         self.flat[self.used : self.used + grad.numel()].view(grad.shape).copy_(grad)
         grad.zero_()
         self.grads.append((grad, self.used))
         self.used += grad.numel()
-        self._use_here()
+        if self.home is not None:
+            writer = torch.cuda.current_stream(self.flat.device)
+            if writer not in self.writers:
+                self.writers.add(writer)
+                if writer != self.allocated_on:
+                    self.flat.record_stream(writer)
 
     def start(self) -> None:
         group, op, _divisor, _dtype, _device = self.key
-        current = self._use_here()
-        for stream in self.writers:
-            if stream != current:
-                current.wait_stream(stream)
-        self.work = dist.all_reduce(self.flat[: self.used], op=op, group=group, async_op=True)
+        with self._on_home():
+            for writer in self.writers:
+                if writer != self.home:
+                    self.home.wait_stream(writer)
+            self.work = dist.all_reduce(self.flat[: self.used], op=op, group=group, async_op=True)
 
     def finish(self) -> None:
         _group, _op, divisor, _dtype, _device = self.key
-        self.work.wait()
-        self._use_here()
-        reduced = self.flat[: self.used]
-        if divisor is not None:
-            reduced.div_(divisor)
-        for grad, offset in self.grads:
-            grad.add_(reduced[offset : offset + grad.numel()].view(grad.shape))
+        with self._on_home():
+            self.work.wait()
+            reduced = self.flat[: self.used]
+            if divisor is not None:
+                reduced.div_(divisor)
+            for grad, offset in self.grads:
+                grad.add_(reduced[offset : offset + grad.numel()].view(grad.shape))
 
-    def _use_here(self):
-        """The current stream, recorded on the buffer where it is not the one that allocated it."""
-        if self.home is None:
-            return None
-        current = torch.cuda.current_stream(self.flat.device)
-        if current not in self.writers:
-            self.writers.add(current)
-            if current != self.home:
-                self.flat.record_stream(current)
-        return current
+    def _on_home(self):
+        return torch.cuda.stream(self.home) if self.home is not None else contextlib.nullcontext()
 
 
 def _scale_and_write_back(buf: torch.Tensor, target: torch.Tensor, divisor: float | None) -> None:

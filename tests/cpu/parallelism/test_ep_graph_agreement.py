@@ -36,6 +36,9 @@ def test_the_digest_follows_the_geometry_not_the_token_count():
     assert _digest(1, 1024, use_cache=False) != _digest(1, 1024, use_cache=True)
     # Another rank's object of the same type: its repr names an address.
     assert _digest(1, 1024, cache=object()) == _digest(1, 1024, cache=object())
+    # Which keywords share a tensor, as a capture's key holds.
+    mask = torch.ones(1, 1024)
+    assert _digest(1, 1024, a=mask, b=mask) != _digest(1, 1024, a=mask, b=mask.clone())
     assert 0 <= _digest(1, 1024) < 2**62
 
 
@@ -95,11 +98,12 @@ def _replayable(monkeypatch, agreed: AgreedDispatch, local_digest: int) -> bool:
 
 @pytest.mark.cpu
 def test_a_layer_replays_only_its_forwards_agreed_call(monkeypatch):
-    """Every rank sent digest 7 with the forward's first call: a later layer whose own digest is 9 (its own refusal, an
-    MTP head's keywords) runs eagerly, as does any call of a forward whose ranks sent different digests."""
+    """Every rank sent digest 7 with the forward's first call: a call of a forward whose ranks sent different digests
+    runs eagerly, and a later layer whose own digest is 9, which no collective can agree on, raises."""
     agreed = AgreedDispatch(buffer=object(), capacity=1024, tokens_uniform=True, call_digest=7)
     assert _replayable(monkeypatch, agreed, 7)
-    assert not _replayable(monkeypatch, agreed, 9), "a call off the forward's agreed digest replayed"
+    with pytest.raises(RuntimeError, match="HALO_EP_CHECKPOINT_GRAPHS=0"):
+        _replayable(monkeypatch, agreed, 9)
     assert not _replayable(monkeypatch, agreed._replace(call_digest=None), 7)
     assert not _replayable(monkeypatch, agreed._replace(capacity=4096), 7), "a call past the budget replayed"
     assert not _replayable(monkeypatch, agreed._replace(tokens_uniform=False), 7)
