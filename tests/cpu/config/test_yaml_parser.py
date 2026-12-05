@@ -94,17 +94,34 @@ def test_toolkit_defaults_applied():
 
 
 def test_every_declared_toolkit_default_is_applied():
-    """Derived from the registry. ``logging_nan_inf_filter: False`` exists because upstream's ``True`` reads a
-    device scalar per micro-batch and replaces a NaN with the running average."""
-    opposites = {
-        name: (not value if isinstance(value, bool) else None) for name, (value, _) in _TOOLKIT_DEFAULTS.items()
-    }
+    """Derived from the registry, for each default whose guard holds over an empty config (a guarded one has its own
+    test). ``logging_nan_inf_filter: False`` exists because upstream's ``True`` reads a device scalar per micro-batch
+    and replaces a NaN with the running average."""
+    unguarded = {name: value for name, (value, guard) in _TOOLKIT_DEFAULTS.items() if guard is None or guard({})}
+    opposites = {name: (not value if isinstance(value, bool) else None) for name, value in unguarded.items()}
     all_defaults = make_dataclass("AllDefaults", [(name, bool, field(default=v)) for name, v in opposites.items()])
 
     config = _parse_yaml_launch(HaloArgumentParser((all_defaults,)), "{}\n")
 
-    for name, (expected, _) in _TOOLKIT_DEFAULTS.items():
+    for name, expected in unguarded.items():
         assert getattr(config, name) == expected, f"toolkit default {name}={expected} was not applied"
+
+
+def test_persistent_workers_follow_the_worker_count():
+    """Persistent workers by default wherever the loader has workers (torch refuses them without); an explicit value
+    stands."""
+
+    @dataclass
+    class Loader:
+        dataloader_num_workers: int = 0
+        dataloader_persistent_workers: bool = False
+
+    parser = HaloArgumentParser((Loader,))
+    assert _parse_yaml_launch(parser, "dataloader_num_workers: 2\n").dataloader_persistent_workers is True
+    assert _parse_yaml_launch(parser, "{}\n").dataloader_persistent_workers is False
+    assert _parse_yaml_launch(parser, "dataloader_num_workers: 0\n").dataloader_persistent_workers is False
+    explicit = "dataloader_num_workers: 2\ndataloader_persistent_workers: false\n"
+    assert _parse_yaml_launch(parser, explicit).dataloader_persistent_workers is False
 
 
 def test_toolkit_defaults_partial_override():
