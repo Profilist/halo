@@ -55,6 +55,13 @@ SHORT_FORWARD_UNIT_BYTES = 1 << 30
 SHORT_FORWARD_MIN_UNITS = 4
 # Short forwards take those wider units (on); 0 keeps LAYERS_PER_UNIT at every length.
 SHORT_FORWARD_UNITS = env_flag("HALO_FSDP_SHORT_FORWARD_UNITS", True)
+# A unit reduce-scatters once its first layer's backward ends, and the backward runs next into the layer before it. An
+# EP MoE block's backward opens on its combine's backward, a DeepEP dispatch with nothing to hide it once the block
+# recomputes nothing (kept or unchecked by the plan), and a reduce-scatter beside it slows both. On, a ZeRO-2 unit of a
+# model mixing MoE blocks with other layers never ends on an MoE block, so each unit's reduce-scatter runs beside the
+# compute of the Mamba or attention block before it; at two layers per unit, a unit opens at each MoE block that follows
+# another kind of layer. 0 keeps the plain grouping.
+MOE_UNITS = env_flag("HALO_FSDP_MOE_UNITS", True)
 
 
 class IdentityParamSet:
@@ -215,11 +222,14 @@ def _layer_units(
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
+    moe: Sequence[bool] | None = None,
 ) -> list[list[int]]:
     """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
     (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
     so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
+    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip. An
+    MoE block (``moe``, under :data:`MOE_UNITS`) that would fill its unit after a layer that is not one opens the next
+    instead, so a unit ends on the layer before it; consecutive MoE blocks (an all-MoE model) group as before."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
     for index, layer in enumerate(layers):
@@ -228,7 +238,21 @@ def _layer_units(
             p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
         }
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        fills_on_moe = (
+            moe is not None
+            and moe[index]
+            and index > 0
+            and not moe[index - 1]
+            and bool(units)
+            and len(units[-1]) + 1 == layers_per_unit
+        )
+        if (
+            units
+            and len(units[-1]) < layers_per_unit
+            and len(unit_dtypes | dtypes) <= 1
+            and same_calls
+            and not fills_on_moe
+        ):
             units[-1].append(index)
             unit_dtypes |= dtypes
         else:
@@ -363,9 +387,11 @@ def apply_fsdp2_per_layer(
     *,
     layers_per_unit: int | None = None,
     forward_tokens: int = 0,
+    moe_layers: Sequence[nn.Module] = (),
 ) -> int:
     """Apply FSDP2 per unit of consecutive decoder layers (:func:`layers_per_shard_group` of ``forward_tokens`` unless
-    ``layers_per_unit`` is given), then to the backbone and the root; returns the group count.
+    ``layers_per_unit`` is given), then to the backbone and the root; returns the group count. A decoder layer holding
+    one of ``moe_layers`` (the EP MoE layers) is an MoE block, which under :data:`MOE_UNITS` no unit ends on.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
     runs past every trunk layer from the backbone's forward hook, and in a shared group a reshard frees the weights its
     backward reads before the gradient reaches the hidden state that would re-gather them."""
@@ -419,7 +445,15 @@ def apply_fsdp2_per_layer(
         if is_global_main_process():
             logger.info(f"    - Decoder layers per shard group: {per_unit}")
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        moe_ids = {id(module) for module in moe_layers} if MOE_UNITS else set()
+        moe = [any(id(module) in moe_ids for module in layer.modules()) for layer in trunk] if moe_ids else None
+        if moe is not None and (all(moe) or not any(moe)):
+            moe = None  # no MoE block follows another kind of layer, so nothing moves
+        units = _layer_units(
+            trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk], moe=moe
+        )
+        if moe is not None and is_global_main_process():
+            logger.info(f"    - No shard group ends on an MoE block ({sum(moe)} of them): {len(units)} decoder groups")
         if head is not None:
             units.append([len(trunk)])
         for unit in units:
@@ -464,6 +498,7 @@ def _apply_fsdp2(
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
     forward_tokens: int = 0,
+    moe_layers: Sequence[nn.Module] = (),
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -489,6 +524,7 @@ def _apply_fsdp2(
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
         forward_tokens=forward_tokens,
+        moe_layers=moe_layers,
     )
 
     if is_global_main_process():
@@ -551,11 +587,13 @@ def apply_fsdp2_for_dp(
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
     forward_tokens: int = 0,
+    moe_layers: Sequence[nn.Module] = (),
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
     ``ignored_params_replicated`` declares each a whole copy on every DP rank. ``dp_replicate_size > 1`` shards within
-    a domain, replicates across (HSDP). ``forward_tokens``, the declared tokens per forward, sizes the units."""
+    a domain, replicates across (HSDP). ``forward_tokens``, the declared tokens per forward, sizes the units, and the
+    EP ``moe_layers`` mark the MoE blocks no unit ends on."""
     if dp_size <= 1:
         if is_global_main_process():
             logger.info("  Single GPU — skipping FSDP2")
@@ -577,6 +615,7 @@ def apply_fsdp2_for_dp(
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
         forward_tokens=forward_tokens,
+        moe_layers=moe_layers,
     )
     replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)
