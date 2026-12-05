@@ -747,6 +747,46 @@ def _quarter_between(
 
 
 @gluon.jit
+def _staged_between(
+    between, quarter, factor_rows, factor_blocks, CHUNK: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr,
+    LAYOUT: gl.constexpr,
+):  # fmt: skip
+    """The decay across whole blocks per (target row, source block) of ``quarter``, zero where the source block is not
+    before the target's, from the head's table staged in shared memory (``between [blocks, blocks]``, block g's factor
+    across blocks h + 1 to g - 1 at (g, h + 1)): read once per 8-row block by its 8 lanes and spread to their rows in
+    registers, returned in ``LAYOUT``, the factor rows' layout."""
+    BLOCKS: gl.constexpr = QUARTER // GROUP
+    GROUPS: gl.constexpr = CHUNK // GROUP
+    gl.static_assert(CHUNK == 128 and GROUP == 8 and BLOCKS == 4, "the spread layout below")
+    # (target block, member, source block): a block's 8 members on lanes holding the same values.
+    spread: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[0, 0, 1], [0, 0, 2]],
+        lane_bases=[[0, 1, 0], [0, 2, 0], [0, 4, 0], [1, 0, 0], [2, 0, 0]],
+        warp_bases=[[4, 0, 0], [8, 0, 0]],
+        block_bases=[],
+        shape=[GROUPS, GROUP, BLOCKS],
+    )
+    pairs_shape: gl.constexpr = [GROUPS, BLOCKS // 2, 2]
+    # Source block h's factor sits at column h + 1: this quarter's columns past its first, and the next quarter's
+    # first (none past the last quarter, where no target block is later than the source).
+    here = between.slice(quarter * BLOCKS, BLOCKS, dim=1).load(gl.SliceLayout(1, spread))
+    if quarter + 1 < GROUPS // BLOCKS:
+        after = between.slice((quarter + 1) * BLOCKS, BLOCKS, dim=1).load(gl.SliceLayout(1, spread))
+    else:
+        after = gl.zeros_like(here)
+    here_even, here_odd = gl.split(gl.reshape(here, pairs_shape))
+    after_even, _ = gl.split(gl.reshape(after, pairs_shape))
+    _, here_third = gl.split(here_even)
+    after_first, _ = gl.split(after_even)
+    shifted = gl.reshape(gl.join(here_odd, gl.join(here_third, after_first)), [GROUPS, BLOCKS])
+    blocks = gl.convert_layout(shifted, gl.SliceLayout(1, spread))
+    rows = gl.broadcast(blocks[:, None, :], gl.zeros([GROUPS, GROUP, BLOCKS], gl.float32, spread))[0]
+    factors = gl.convert_layout(gl.reshape(rows, [CHUNK, BLOCKS]), LAYOUT)
+    source_block = quarter * BLOCKS + factor_blocks
+    return gl.where(source_block[None, :] < (factor_rows // GROUP)[:, None], factors, 0.0)
+
+
+@gluon.jit
 def _fused_issue_dx(
     k,
     w_smem,
@@ -1118,14 +1158,15 @@ def _fused_dx_dcb_kernel(
 
 @gluon.jit
 def _out_load_partition(
-    c_desc, b_desc, x_desc, h_desc, dt_desc, cumsum_desc, into_desc, out_of_desc, within_desc, c_smem, b_smem, x_bufs,
-    h_bufs, vec_bufs, within_bufs, bc_ready, bc_free, stage_ready, stage_free, tiles, groups, chunks, heads, pid, nprog,
+    c_desc, b_desc, x_desc, h_desc, dt_desc, cumsum_desc, into_desc, out_of_desc, within_desc, between_desc, c_smem,
+    b_smem, x_bufs, h_bufs, vec_bufs, within_bufs, between_bufs, bc_ready, bc_free, stage_ready, stage_free, tiles,
+    groups, chunks, heads, pid, nprog,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
 ):  # fmt: skip
     count = (tiles - pid + nprog - 1) // nprog
     stage_bytes: gl.constexpr = (
         x_desc.block_type.nbytes + h_desc.block_type.nbytes + 4 * dt_desc.block_type.nbytes
-        + within_desc.block_type.nbytes
+        + within_desc.block_type.nbytes + between_desc.block_type.nbytes
     )  # fmt: skip
     for i in range(count):
         row, chunk, group = _fused_tile(pid + i * nprog, groups, chunks)
@@ -1157,6 +1198,9 @@ def _out_load_partition(
             )
             tma.async_copy_global_to_shared(
                 within_desc, [sequence * (chunks * CHUNK) + chunk * CHUNK, 0], ready, within_bufs.index(slot)
+            )
+            tma.async_copy_global_to_shared(
+                between_desc, [(sequence * chunks + chunk) * (CHUNK // 8), 0], ready, between_bufs.index(slot)
             )
 
 
@@ -1205,7 +1249,7 @@ def _out_mma_partition(
 
 @gluon.jit
 def _out_weight_partition(
-    cb_tmem, w_bufs, vec_bufs, within_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free, between_ptr, tiles,
+    cb_tmem, w_bufs, vec_bufs, within_bufs, between_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free, tiles,
     groups, chunks, heads, pid, nprog,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr,
 ):  # fmt: skip
@@ -1225,11 +1269,6 @@ def _out_weight_partition(
     widths = gl.zeros([CHUNK, BLOCKS, GROUP], gl.float32, factor_layout)
     for i in range(count):
         row, chunk, group = _fused_tile(pid + i * nprog, groups, chunks)
-        batch = row.to(gl.int64)
-        between_next = _quarter_between(
-            0, between_ptr, batch, chunk, chunks, heads, group, factor_rows, factor_blocks, HEADS_PER_GROUP, CHUNK,
-            QUARTER, GROUP,
-        )  # fmt: skip
         mbarrier.wait(cb_ready, i & 1)
         for member in range(HEADS_PER_GROUP):
             k = i * HEADS_PER_GROUP + member
@@ -1239,13 +1278,10 @@ def _out_weight_partition(
             within = within_bufs.index(slot).load(gl.SliceLayout(1, factor_layout))
             for quarter in gl.static_range(QUARTERS):
                 step = k * QUARTERS + quarter
-                local = member * QUARTERS + quarter
                 source = quarter * QUARTER + columns
-                # The decay across blocks comes from global memory a step ahead; the rest from the staged rows.
-                between = between_next
-                between_next = _quarter_between(
-                    gl.minimum(local + 1, HEADS_PER_GROUP * QUARTERS - 1), between_ptr, batch, chunk, chunks, heads,
-                    group, factor_rows, factor_blocks, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP,
+                between = _staged_between(
+                    between_bufs.index(slot), quarter, factor_rows, factor_blocks, CHUNK, QUARTER, GROUP,
+                    gl.SliceLayout(2, factor_layout),
                 )  # fmt: skip
                 out_of = vec_bufs.index(slot * 4 + 3).slice(quarter * QUARTER, QUARTER, dim=1).load(layout)
                 dt = vec_bufs.index(slot * 4).slice(quarter * QUARTER, QUARTER, dim=1).load(layout)
@@ -1312,7 +1348,7 @@ def _out_epilogue_partition(
 
 @gluon.jit(do_not_specialize=["chunks", "tiles"])
 def _fused_out_kernel(
-    c_desc, b_desc, x_desc, h_desc, y_desc, dt_desc, cumsum_desc, into_desc, out_of_desc, within_desc, between_ptr,
+    c_desc, b_desc, x_desc, h_desc, y_desc, dt_desc, cumsum_desc, into_desc, out_of_desc, within_desc, between_desc,
     d_ptr, chunks, heads, groups, tiles,
     HAS_D: gl.constexpr, HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr,
     STATE: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr, W_LAYOUT: gl.constexpr,
@@ -1331,6 +1367,7 @@ def _fused_out_kernel(
     h_bufs = gl.allocate_shared_memory(h_desc.dtype, [2, HEAD_DIM, STATE], h_desc.layout)
     vec_bufs = gl.allocate_shared_memory(gl.float32, [8, 1, CHUNK], dt_desc.layout)
     within_bufs = gl.allocate_shared_memory(gl.float32, [2, CHUNK, GROUP], within_desc.layout)
+    between_bufs = gl.allocate_shared_memory(gl.float32, [2, CHUNK // GROUP, CHUNK // GROUP], between_desc.layout)
     w_bufs = gl.allocate_shared_memory(x_desc.dtype, [2, CHUNK, QUARTER], W_LAYOUT)
     y_smem = gl.allocate_shared_memory(y_desc.dtype, [1, CHUNK, HEAD_DIM], y_desc.layout)
     bar_layout: gl.constexpr = mbarrier.MBarrierLayout()
@@ -1363,7 +1400,7 @@ def _fused_out_kernel(
     gl.warp_specialize(
         [
             (_out_weight_partition, (
-                cb_tmem, w_bufs, vec_bufs, within_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free, between_ptr,
+                cb_tmem, w_bufs, vec_bufs, within_bufs, between_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free,
                 tiles, groups, chunks, heads, pid, nprog, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP,
             )),
             (_out_epilogue_partition, (
@@ -1376,8 +1413,9 @@ def _fused_out_kernel(
                 HEAD_DIM, STATE, QUARTER,
             )),
             (_out_load_partition, (
-                c_desc, b_desc, x_desc, h_desc, dt_desc, cumsum_desc, into_desc, out_of_desc, within_desc, c_smem,
-                b_smem, x_bufs, h_bufs, vec_bufs, within_bufs, bc_ready, bc_free, stage_ready, stage_free, tiles,
+                c_desc, b_desc, x_desc, h_desc, dt_desc, cumsum_desc, into_desc, out_of_desc, within_desc, between_desc,
+                c_smem, b_smem, x_bufs, h_bufs, vec_bufs, within_bufs, between_bufs, bc_ready, bc_free, stage_ready,
+                stage_free, tiles,
                 groups, chunks, heads, pid, nprog, HEADS_PER_GROUP, CHUNK, HEAD_DIM, STATE,
             )),
         ],
@@ -1852,6 +1890,9 @@ def persistent_chunk_out(
 
     flat_within = within.view(-1, 8)
     within_desc = TensorDescriptor(flat_within, list(flat_within.shape), [8, 1], [_CHUNK, 8], vec_layout)
+    blocks = _CHUNK // 8
+    flat_across = across.view(-1, blocks)
+    between_desc = TensorDescriptor(flat_across, list(flat_across.shape), [blocks, 1], [blocks, blocks], vec_layout)
     h_block = (head_dim, state)
     flat_states = states.view(-1, state)
     h_desc = TensorDescriptor(
@@ -1861,7 +1902,8 @@ def persistent_chunk_out(
     grid = min(tiles, _multiprocessors(x.device.index))
     _fused_out_kernel[(grid,)](
         _descriptor(C, _CHUNK), _descriptor(B, _CHUNK), _descriptor(x, _CHUNK), h_desc, _descriptor(y, _CHUNK),
-        rows_desc(dt), rows_desc(cumsum), rows_desc(into), rows_desc(out_of), within_desc, across, D, chunks, heads,
+        rows_desc(dt), rows_desc(cumsum), rows_desc(into), rows_desc(out_of), within_desc, between_desc, D, chunks,
+        heads,
         groups, tiles, HAS_D=D is not None, HEADS_PER_GROUP=heads // groups, CHUNK=_CHUNK, HEAD_DIM=head_dim,
         STATE=state, QUARTER=_QUARTER, GROUP=8, W_LAYOUT=_shared_layout((_CHUNK, _QUARTER), x.dtype),
         EPILOGUE_REGS=_FUSED_EPILOGUE_REGS, WORKER_REGS=_FUSED_WORKER_REGS, num_warps=_WARPS,
