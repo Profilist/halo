@@ -1,6 +1,7 @@
 """The recompute plan's callback: measure step :data:`MEASURE_STEP` under the full recompute, agree across the world
-which decoder layers keep their keep sites' tensors for the recompute and which leave checkpointing off, apply that
-from the next step, and turn it off on every rank at the first later step that reserves into the margin."""
+which decoder layers keep their keep sites' tensors for the recompute (each layer's separately planned keep units
+apart) and which leave checkpointing off, apply that from the next step, and turn it off on every rank at the first
+later step that reserves into the margin."""
 
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from halo.callbacks.gradient_checkpointing_plan import CUDA_MEMORY, MEASURE_STEP
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.fa4_output_keep import install_fa4_output_keep
-from halo.models.gradient_checkpointing import RecomputeReading, layer_recompute
+from halo.models.gradient_checkpointing import LayerRecompute, RecomputeReading, layer_recompute
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.loops import is_looped
 from halo.models.recompute_plan import (
@@ -49,11 +50,13 @@ class RecomputePlanCallback(TrainerCallback):
         self.total_device_bytes = total_device_bytes
         self.margin = margin
         self.reader = reader
+        # Indices into the plan's entries (each layer's own keeps, then its units), and unchecked layers' indices.
         self.kept: list[int] = []
         self.unchecked: list[int] = []
         self._steps_begun = 0
         self._backward_peak: int | None = None
         self._layers: list = []
+        self._entries: list[tuple[int, str, LayerRecompute]] = []
         self._checkpointed: list[bool] = []
         self._checked = False
         # The world's largest reserved and allocated bytes over the planned steps, for the train-end line.
@@ -80,17 +83,35 @@ class RecomputePlanCallback(TrainerCallback):
         if self._checked and is_global_main_process():
             reserved, allocated = self._planned_peaks
             logger.info(
-                f"Recompute plan over the run: {len(self.kept)} layers keeping and {len(self.unchecked)} unchecked at "
-                f"the end, largest step under the plan "
+                f"Recompute plan over the run: {len(self.kept)} keep entries keeping and {len(self.unchecked)} layers "
+                f"unchecked at the end, largest step under the plan "
                 f"{allocated / _GIB:.2f} GiB allocated and {reserved / _GIB:.2f} GiB reserved of "
                 f"{self.total_device_bytes / _GIB:.2f} GiB."
             )
 
+    def _plan_entries(self) -> list[tuple[int, str, LayerRecompute]]:
+        """Every keep the plan prices, as (layer index, name, plan state): each layer's own keeps, then its separately
+        planned units by name."""
+        entries = []
+        for index, layer in enumerate(self._layers):
+            state = layer_recompute(layer)
+            entries.append((index, str(index), state))
+            entries += [(index, f"{index}.{name}", state.units[name]) for name in sorted(state.units)]
+        return entries
+
     def _plan(self, step: int) -> None:
-        """COLLECTIVE: one all-reduce of the readings, one agreement on the plan."""
-        readings = [layer_recompute(layer).reading for layer in self._layers]
-        for layer in self._layers:
-            layer_recompute(layer).reading = None
+        """COLLECTIVE: one agreement on the plan's entries, one all-reduce of the readings, one agreement on the
+        plan."""
+        self._entries = self._plan_entries()
+        # The readings' all-reduce lines up entry by entry, so every rank must have seen the same keep units.
+        reject_divergent_settings(
+            {"keep_entries": [name for _, name, _ in self._entries]},
+            "The recompute plan's keep entries",
+            "Every rank must run the same layers through the same keep sites; set HALO_RECOMPUTE_PLAN=0 otherwise.",
+        )
+        readings = [state.reading or RecomputeReading() for _, _, state in self._entries]
+        for _, _, state in self._entries:
+            state.reading = None
         peak = self.reader.peak()
         backward_peak = peak if self._backward_peak is None else self._backward_peak
         ratio = -(-self.reader.reserved_peak() * RESERVED_RATIO_SCALE // max(peak, 1))
@@ -125,17 +146,27 @@ class RecomputePlanCallback(TrainerCallback):
             backward_peak=backward_peak,
             reserved_peak=-(-peak * ratio // RESERVED_RATIO_SCALE),
         )
-        fields = [world[6 + 4 * index : 10 + 4 * index] for index in range(len(self._layers))]
-        layers = [LayerKeepReading(index, keep, flops) for index, (keep, flops, _, _) in enumerate(fields)]
+        fields = [world[6 + 4 * index : 10 + 4 * index] for index in range(len(self._entries))]
+        keeps = [LayerKeepReading(index, keep, flops) for index, (keep, flops, _, _) in enumerate(fields)]
         budget = resolve_keep_budget_bytes(peaks, self.margin)
-        kept = resolve_kept_layers(layers, budget)
+        kept = resolve_kept_layers(keeps, budget)
         unchecked = []
         if uses_unchecked_layers():
-            held = {index: layers[index].nbytes for index in kept}
+            # An unchecked layer frees every keep it held, its units' too: what it adds is its recompute's bytes past
+            # all of them, from what the keeps left.
+            held: dict[int, int] = {}
+            for entry in kept:
+                layer = self._entries[entry][0]
+                held[layer] = held.get(layer, 0) + keeps[entry].nbytes
             left = budget - sum(held.values())
-            recomputes = [LayerUncheckReading(index, nbytes, us) for index, (_, _, nbytes, us) in enumerate(fields)]
+            recomputes = [
+                LayerUncheckReading(layer, fields[entry][2], fields[entry][3])
+                for entry, (layer, name, _) in enumerate(self._entries)
+                if name == str(layer)
+            ]
             unchecked = resolve_unchecked_layers(recomputes, held, left)
-        self.kept = [index for index in kept if index not in unchecked]
+        # An unchecked layer has no recompute to hand anything to.
+        self.kept = [entry for entry in kept if self._entries[entry][0] not in unchecked]
         self.unchecked = unchecked
         reject_divergent_settings(
             {"kept_layers": self.kept, "unchecked_layers": self.unchecked},
@@ -145,14 +176,16 @@ class RecomputePlanCallback(TrainerCallback):
         self._checkpointed = [layer.gradient_checkpointing for layer in self._layers]
         self._apply(self.kept, self.unchecked)
         if is_global_main_process():
-            kept_bytes = sum(layers[index].nbytes for index in self.kept)
-            unchecked_bytes = sum(fields[index][2] for index in self.unchecked)
-            offered = [reading for reading in layers if reading.nbytes]
+            kept_bytes = sum(keeps[index].nbytes for index in self.kept)
+            own = {layer: entry for entry, (layer, name, _) in enumerate(self._entries) if name == str(layer)}
+            unchecked_bytes = sum(fields[own[layer]][2] for layer in self.unchecked)
+            offered = [reading for reading in keeps if reading.nbytes]
             predicted = resolve_predicted_peak_bytes(peaks, kept_bytes + unchecked_bytes)
             logger.info(
-                f"Recompute plan at step {step}: {len(self.kept)} of {len(offered)} layers keep "
+                f"Recompute plan at step {step}: {len(self.kept)} of {len(offered)} keep entries keep "
                 f"{kept_bytes / _GIB:.2f} of {sum(r.nbytes for r in offered) / _GIB:.2f} GiB for their recompute "
-                f"(layers {self.kept}), {len(self.unchecked)} leave checkpointing off for "
+                f"(entries {[self._entries[index][1] for index in self.kept]}, layer index then unit), "
+                f"{len(self.unchecked)} layers leave checkpointing off for "
                 f"{unchecked_bytes / _GIB:.2f} GiB (layers {self.unchecked}); predicted peak {predicted / _GIB:.2f} "
                 f"GiB allocated against {resolve_allowed_allocated_bytes(peaks, self.margin) / _GIB:.2f} GiB allowed "
                 f"(measured: "
@@ -183,10 +216,11 @@ class RecomputePlanCallback(TrainerCallback):
             self._apply(self.kept, self.unchecked)
 
     def _apply(self, kept: list[int], unchecked: list[int]) -> None:
-        """Only the flags move, between steps: a layer's keep, and its checkpointing, off where it is unchecked and as
-        the plan found it elsewhere."""
+        """Only the flags move, between steps: each entry's keep, and a layer's checkpointing, off where it is
+        unchecked and as the plan found it elsewhere."""
+        for entry, (_, _, state) in enumerate(self._entries):
+            state.keeps = entry in kept
         for index, layer in enumerate(self._layers):
-            layer_recompute(layer).keeps = index in kept
             layer.gradient_checkpointing = self._checkpointed[index] and index not in unchecked
 
 

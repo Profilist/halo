@@ -2,8 +2,9 @@
 """The recompute plan's keeps in a Mamba and an FA4 attention block at Lightning's widths, under the scoped reentrant
 checkpoint with CUDA graphs off: a keeping layer's recompute takes the first pass's Mamba ``in_proj`` output and FA4's
 output and log-sum-exp (the FA4 forward runs once a step, not twice), through the dense entry point and through the
-varlen one a batch-1 row takes, and the loss and every gradient are bit for bit the full recompute's, as two
-full-recompute runs are of each other."""
+varlen one a batch-1 row takes, a Mamba layer's ``states`` unit its scan's chunk states (the state walk runs once a
+step), and the loss and every gradient are bit for bit the full recompute's, as two full-recompute runs are of each
+other."""
 
 import contextlib
 import os
@@ -14,6 +15,7 @@ from flash_attn.cute import interface as fa4_interface
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels import mamba2_scan
 from halo.models.attention.fa4_output_keep import install_fa4_output_keep
 from halo.models.families import nemotron_h as nemotron_family
 from halo.models.families.nemotron_h import apply_nemotron_h_patches, warm_mamba2_kernels
@@ -55,13 +57,17 @@ def _counted():
         mock.patch.object(
             fa4_interface.FlashAttnVarlenFunc, "apply", wraps=fa4_interface.FlashAttnVarlenFunc.apply
         ) as varlen,
+        mock.patch.object(mamba2_scan, "walk_chunk_states", wraps=mamba2_scan.walk_chunk_states) as walks,
     ):
-        yield {"mamba_replays": mamba, "dense_forwards": dense, "varlen_forwards": varlen}
+        yield {"mamba_replays": mamba, "dense_forwards": dense, "varlen_forwards": varlen, "state_walks": walks}
 
 
-def _arm(device: torch.device, keeping: tuple[int, ...], varlen: bool = False) -> dict:
-    """A warm step, then a counted one with the layers ``keeping`` keeping: its loss, gradients and counts. ``varlen``
-    passes the one-document lengths a batch-1 row carries, which take FA4's varlen entry point."""
+def _arm(
+    device: torch.device, keeping: tuple[int, ...], varlen: bool = False, states_keeping: tuple[int, ...] = ()
+) -> dict:
+    """A warm step, then a counted one with the layers ``keeping`` keeping and the ``states`` units of
+    ``states_keeping``: its loss, gradients and counts. ``varlen`` passes the one-document lengths a batch-1 row
+    carries, which take FA4's varlen entry point."""
     config = NemotronHConfig(**_CONFIG)
     config._attn_implementation = "flash_attention_4"
     torch.manual_seed(_SEED)
@@ -72,6 +78,7 @@ def _arm(device: torch.device, keeping: tuple[int, ...], varlen: bool = False) -
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     for index, layer in enumerate(plan_layers(model)):
         layer_recompute(layer).keeps = index in keeping
+        layer_recompute(layer).unit("states").keeps = index in states_keeping
     generator = torch.Generator(device=device).manual_seed(_SEED)
     ids = torch.randint(0, config.vocab_size, (_BATCH, _LENGTH), device=device, generator=generator)
     lengths = torch.tensor([0, _LENGTH], dtype=torch.int32, device=device)
@@ -119,16 +126,20 @@ def run(ctx):
     full_varlen = _arm(ctx.device, (), varlen=True)
     again_varlen = _arm(ctx.device, (), varlen=True)
     both_varlen = _arm(ctx.device, (0, 1), varlen=True)
+    states = _arm(ctx.device, (), states_keeping=(0,))
+    every = _arm(ctx.device, (0, 1), states_keeping=(0,))
     arms = (("again", again, full), ("mamba", mamba, full), ("both", both, full))
     arms += (("again_varlen", again_varlen, full_varlen), ("both_varlen", both_varlen, full_varlen))
+    arms += (("states", states, full), ("every", every, full))
     worst = {name: _worst(arm["grads"], reference["grads"]) for name, arm, reference in arms}
     log(
         f"counts full {full['counts']} mamba {mamba['counts']} both {both['counts']} full varlen "
-        f"{full_varlen['counts']} both varlen {both_varlen['counts']}; loss full {full['loss'].item():.6f} both "
+        f"{full_varlen['counts']} both varlen {both_varlen['counts']} states {states['counts']} every "
+        f"{every['counts']}; loss full {full['loss'].item():.6f} both "
         f"{both['loss'].item():.6f} varlen {full_varlen['loss'].item():.6f} / {both_varlen['loss'].item():.6f}; worst "
         f"grad diff against the full recompute {worst}"
     )
-    dense = {"mamba_replays": 0, "dense_forwards": 2, "varlen_forwards": 0}
+    dense = {"mamba_replays": 0, "dense_forwards": 2, "varlen_forwards": 0, "state_walks": 2}
     checks = {
         "the_full_recompute_runs_the_forward_twice": full["counts"] == dense,
         "the_mamba_keep_replays_its_projection": mamba["counts"] == {**dense, "mamba_replays": 1},
@@ -138,9 +149,13 @@ def run(ctx):
         "the_mamba_keep_is_bit_for_bit": _same(mamba, full),
         "both_keeps_are_bit_for_bit": _same(both, full),
         "a_batch_1_row_takes_the_varlen_entry_point": full_varlen["counts"]
-        == {"mamba_replays": 0, "dense_forwards": 0, "varlen_forwards": 2},
+        == {"mamba_replays": 0, "dense_forwards": 0, "varlen_forwards": 2, "state_walks": 2},
         "the_varlen_attention_keep_skips_the_fa4_forward": both_varlen["counts"]
-        == {"mamba_replays": 1, "dense_forwards": 0, "varlen_forwards": 1},
+        == {"mamba_replays": 1, "dense_forwards": 0, "varlen_forwards": 1, "state_walks": 2},
+        "the_states_unit_skips_the_recompute_walk": states["counts"] == {**dense, "state_walks": 1},
+        "every_keep_at_once": every["counts"] == {**dense, "mamba_replays": 1, "dense_forwards": 1, "state_walks": 1},
+        "the_states_keep_is_bit_for_bit": _same(states, full),
+        "every_keep_is_bit_for_bit": _same(every, full),
         "the_varlen_full_recompute_is_repeatable": _same(again_varlen, full_varlen),
         "the_varlen_keeps_are_bit_for_bit": _same(both_varlen, full_varlen),
     }

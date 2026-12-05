@@ -55,13 +55,24 @@ class RecomputeReading:
 
 class LayerRecompute:
     """A checkpointed layer's recompute plan: whether its first pass keeps what its keep sites offer for the recompute,
-    and, while a plan measures, the reading its passes fill."""
+    and, while a plan measures, the reading its passes fill. ``units`` holds the keep sites planned apart from the
+    layer's others, by name, each a plan of its own."""
 
-    __slots__ = ("keeps", "reading")
+    __slots__ = ("keeps", "reading", "units")
 
     def __init__(self):
         self.keeps = False
         self.reading: RecomputeReading | None = None
+        self.units: dict[str, LayerRecompute] = {}
+
+    def unit(self, name: str) -> LayerRecompute:
+        """The keep unit ``name``, made on first use; it measures while its layer does."""
+        unit = self.units.get(name)
+        if unit is None:
+            unit = self.units[name] = LayerRecompute()
+        if self.reading is not None and unit.reading is None:
+            unit.reading = RecomputeReading()
+        return unit
 
 
 def layer_recompute(module: nn.Module) -> LayerRecompute:
@@ -87,6 +98,7 @@ class RecomputeScope:
         "layer",
         "_keep_bytes",
         "_keep_flops",
+        "_unit_keeps",
         "_recompute_start",
     )
 
@@ -101,6 +113,7 @@ class RecomputeScope:
         self.layer = layer
         self._keep_bytes = 0
         self._keep_flops = 0
+        self._unit_keeps: dict[str, list[int]] = {}
         self._recompute_start: tuple[int, torch.cuda.Event] | None = None
 
     @property
@@ -141,9 +154,14 @@ class RecomputeScope:
             return None
         return layer.reading
 
-    def note_keep(self, nbytes: int, flops: int) -> None:
-        self._keep_bytes += nbytes
-        self._keep_flops += flops
+    def note_keep(self, nbytes: int, flops: int, unit: str | None = None) -> None:
+        if unit is None:
+            self._keep_bytes += nbytes
+            self._keep_flops += flops
+            return
+        offered = self._unit_keeps.setdefault(unit, [0, 0])
+        offered[0] += nbytes
+        offered[1] += flops
 
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
@@ -162,6 +180,11 @@ class RecomputeScope:
         reading = self.measuring()
         if reading is not None and self._keep_bytes > reading.keep_bytes:
             reading.keep_bytes, reading.keep_flops = self._keep_bytes, self._keep_flops
+        if reading is not None:
+            for name, (nbytes, flops) in self._unit_keeps.items():
+                unit_reading = self.layer.units[name].reading
+                if nbytes > unit_reading.keep_bytes:
+                    unit_reading.keep_bytes, unit_reading.keep_flops = nbytes, flops
         if self._recompute_start is not None:
             allocated, start = self._recompute_start
             end = torch.cuda.Event(enable_timing=True)
@@ -212,7 +235,7 @@ class RecomputeKeep:
     """A keep site's view of the pass it runs in. ``kept`` is what the first pass held, in the recompute of a layer that
     keeps; ``holding`` is whether this first pass holds what it hands :meth:`hold`."""
 
-    __slots__ = ("kept", "holding", "_slot", "_scope")
+    __slots__ = ("kept", "holding", "_slot", "_scope", "_unit")
 
     def __init__(
         self,
@@ -220,11 +243,13 @@ class RecomputeKeep:
         holding: bool = False,
         slot: dict | None = None,
         scope: RecomputeScope | None = None,
+        unit: str | None = None,
     ):
         self.kept = kept
         self.holding = holding
         self._slot = slot
         self._scope = scope
+        self._unit = unit
 
     @property
     def first_pass(self) -> bool:
@@ -237,7 +262,7 @@ class RecomputeKeep:
         if self._scope is None:
             return
         if self._scope.measuring() is not None:
-            self._scope.note_keep(nbytes, flops)
+            self._scope.note_keep(nbytes, flops, self._unit)
         if self.holding:
             self._slot["value"] = value
 
@@ -245,17 +270,20 @@ class RecomputeKeep:
 _inert_keep = RecomputeKeep()
 
 
-def recompute_keep(owner: object) -> RecomputeKeep:
+def recompute_keep(owner: object, unit: str | None = None) -> RecomputeKeep:
     """The keep of ``owner``'s call in a grad-driven reentrant checkpoint of a planned layer, whose recompute builds the
     graph backward walks and may take a held value in place of computing it. Takes a slot in both passes, so a site
-    calls it once per call, in the first pass and the recompute alike. Outside such a scope nothing is kept."""
+    calls it once per call, in the first pass and the recompute alike. Outside such a scope nothing is kept. A site
+    naming a ``unit`` is planned apart from its layer's other keeps (:meth:`LayerRecompute.unit`), so a keep that saves
+    little per byte takes only the memory the others leave."""
     scope = active_recompute_scope()
     if scope is None or scope.layer is None or not scope.is_reentrant:
         return _inert_keep
     slot = scope.slot(owner, "keep")
     if scope.is_recompute:
         return RecomputeKeep(kept=slot.pop("value", None))
-    return RecomputeKeep(holding=scope.layer.keeps, slot=slot, scope=scope)
+    plan = scope.layer if unit is None else scope.layer.unit(unit)
+    return RecomputeKeep(holding=plan.keeps, slot=slot, scope=scope, unit=unit)
 
 
 def _linear_backward(ctx, grad):
