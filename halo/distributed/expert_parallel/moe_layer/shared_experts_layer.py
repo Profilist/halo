@@ -122,20 +122,32 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             return linear_fp32(flat, self.gate.weight)
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
-        """In a reentrant checkpoint the first pass keeps the selection and its logits; the recompute gates on them,
-        whose backward is the logits' own over a gradient zero off the selection, as in the first pass."""
-        scope = active_recompute_scope()
-        if not (self._LINEAR_FP32_ROUTER and scope is not None and scope.is_reentrant):
+        """A ``_LINEAR_FP32_ROUTER`` family gates on the selected logits as replayed columns of the router's product
+        (:func:`replayed_linear_fp32_columns`), whose backward reads their gradient alone, in every pass that takes a
+        gradient, checkpointed or not; the logits and the selection take none. In a reentrant checkpoint the first pass
+        keeps the selection and its logits, and the recompute gates on them without computing logits."""
+        if not self._LINEAR_FP32_ROUTER:
             return super()._route_hidden_states(flat, **kwargs)
-        slot = scope.slot(self, "router")
-        if scope.is_recompute:
-            indices = slot.pop("indices")
-            logits = replayed_linear_fp32_columns(flat, self.gate.weight, indices, slot.pop("logits"))
-            return indices, self._selected_gate_weights(self._routing_scores(logits))
-        logits = self._router_logits(flat).float()
-        indices, weights = self.route_tokens_to_experts(logits)
-        slot.update(indices=indices, logits=logits.gather(1, indices))
-        return indices, weights
+        scope = active_recompute_scope()
+        slot = scope.slot(self, "router") if scope is not None and scope.is_reentrant else None
+        if slot is not None and scope.is_recompute:
+            indices, selected = slot.pop("indices"), slot.pop("logits")
+        elif torch.is_grad_enabled():
+            with torch.no_grad():
+                logits = self._router_logits(flat).float()
+                scores = self._routing_scores(logits)
+                indices = self._fused_expert_choice(scores)
+                if indices is None:
+                    indices = self._group_limited_topk(self._selection_scores(scores), scores)[0]
+                selected = logits.gather(1, indices)
+        else:
+            logits = self._router_logits(flat).float()
+            indices, weights = self.route_tokens_to_experts(logits)
+            if slot is not None:
+                slot.update(indices=indices, logits=logits.gather(1, indices))
+            return indices, weights
+        logits = replayed_linear_fp32_columns(flat, self.gate.weight, indices, selected)
+        return indices, self._selected_gate_weights(self._routing_scores(logits))
 
     def _routing_scores(self, router_logits: torch.Tensor) -> torch.Tensor:
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
@@ -145,11 +157,17 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         """Select on the biased scores; weights read the unbiased ones. Plain top-k selects in one kernel
         (:func:`topk_select`), the same indices in the same order as the torch selection."""
         scores = self._routing_scores(router_logits)
-        if self.n_group == 1 and supports_topk_select(scores, self.top_k):
-            indices = topk_select(scores.detach(), self.top_k, self._selection_biases(scores))
-            indices = self._apply_routing_replay(indices)
-            return indices, self._selected_gate_weights(scores.gather(1, indices))
-        return self._group_limited_topk(self._selection_scores(scores), scores)
+        indices = self._fused_expert_choice(scores)
+        if indices is None:
+            return self._group_limited_topk(self._selection_scores(scores), scores)
+        return indices, self._selected_gate_weights(scores.gather(1, indices))
+
+    def _fused_expert_choice(self, scores: torch.Tensor) -> torch.Tensor | None:
+        """Plain top-k's indices over the biased ``scores`` in one kernel, the routing replay applied; None where group
+        limiting or the kernel's bounds leave the selection to :meth:`_group_limited_topk`."""
+        if self.n_group != 1 or not supports_topk_select(scores, self.top_k):
+            return None
+        return self._apply_routing_replay(topk_select(scores.detach(), self.top_k, self._selection_biases(scores)))
 
     def _group_limited_topk(
         self, scores_for_select: torch.Tensor, gate_scores: torch.Tensor
