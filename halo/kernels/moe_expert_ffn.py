@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import itertools
 from collections.abc import Iterator
 from typing import NamedTuple
 
@@ -16,7 +17,9 @@ import torch.nn.functional as F
 
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels.deferred_weight_grads import defer_weight_grad
+from halo.kernels.lowp.blocked_mxfp8 import quantize_rows, quantize_weights, varlen_scales
 from halo.kernels.moe_permute import gather_reduce_rows
+from halo.kernels.quack_blockscaled_varlen import patch_quack_blockscaled_varlen_epilogues
 from halo.kernels.quack_if_rewrite import scope_quack_if_rewrite
 
 # quack activation names, by the activation Halo detects on the experts.
@@ -28,6 +31,10 @@ EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
 # Below this many rows per expert on average a layer keeps torch's grouped GEMMs. None by default: with its launch
 # plans replayed the path's host time per layer step is no more than torch's at any receive size.
 EXPERT_FFN_MIN_ROWS_PER_GROUP = env_non_negative_int("HALO_EP_QUACK_EXPERT_FFN_MIN_ROWS", 0)
+# MXFP8 operands for the up projection, the down projection and the input gradient (the activation gradient and both
+# weight gradients stay bf16), where a layer receives at least EXPERT_FFN_MXFP8_MIN_ROWS rows per expert on average.
+EXPERT_FFN_MXFP8 = env_flag("HALO_EP_QUACK_EXPERT_FFN_MXFP8", False)
+EXPERT_FFN_MXFP8_MIN_ROWS = env_non_negative_int("HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS", 4096)
 # Per GEMM, (tile N, whether TMA gathers the rows) on SM100/SM103 (B200, B300), every one on 256-row tiles of a 2-CTA
 # cluster: measured on one B200 at Lightning's shapes (16 local experts, 2688 -> 1856 -> 2688) over eight tiles of
 # quack's SM100 space, picked at ~18k rows per expert (49k tokens per GPU) and within 4% of the best at ~3k rows.
@@ -38,6 +45,8 @@ _SM100_TILES = {
     "dgrad": (224, False),
     "wgrad": (192, False),
 }
+# Tile N of each MXFP8 GEMM on SM100/SM103, on 256-row tiles of a 2-CTA cluster (block-scaled 2-CTA MMAs take 256).
+_SM100_MXFP8_TILES = {"mxfp8_up": 256, "mxfp8_down": 256, "mxfp8_dgrad": 256}
 # Bytes allocated from the base of each B operand of a varlen-K weight-gradient GEMM, the one operand our calls load
 # through quack's ragged TMA view (gathered A takes cp.async): quack 0.6.4's partial-tile load of it reads up to
 # ~127.5 KiB from the base whatever the operand's size (quack#243), and faults where that runs into unmapped memory.
@@ -47,6 +56,9 @@ _RAGGED_TMA_REACH_BYTES = 160 * 1024
 # cu_seqlens and A_idx before griddepcontrol_wait (quack#206); expert_ffn writes both right before its first GEMM, so
 # a kernel started early could read them unwritten. Every kernel here is compiled without it.
 _WITHOUT_PDL = (("use_pdl", False),)
+
+# quack's name for the block-scaled operand format of :mod:`halo.kernels.lowp.blocked_mxfp8`.
+MXFP8_FORMAT = "mxfp8_e4m3"
 
 # quack's launch plan per operand layout (dtypes, contiguous dims, flags), built on its first call: a plan holds no
 # size, as the compiled kernels take every extent at launch, so later calls replay it at any row counts.
@@ -64,6 +76,10 @@ class _Quack(NamedTuple):
     gemm_module: object
     compile_gemm_kernel: object
     jit_cache: object
+    gemm_epilogue: object
+    tile_store: type
+    scale_store: type
+    act_fn_map: dict
 
 
 @functools.lru_cache(maxsize=1)
@@ -71,8 +87,12 @@ def _quack() -> _Quack | None:
     """None when quack-kernels is not installed (a bare host); an install that fails to import raises."""
     try:
         from quack import gemm as gemm_module  # noqa: PLC0415
+        from quack.activation import act_fn_map  # noqa: PLC0415
         from quack.cache import jit_cache  # noqa: PLC0415
+        from quack.epilogue.frontend import gemm_epilogue  # noqa: PLC0415
         from quack.epilogue.library import dact_mod, linear_act_mod  # noqa: PLC0415
+        from quack.epilogue.ops import TileStore  # noqa: PLC0415
+        from quack.epilogue.quantize_out import BlockScaleFactorStore  # noqa: PLC0415
         from quack.gemm import run_gemm_plan  # noqa: PLC0415
         from quack.gemm_config import GemmConfig  # noqa: PLC0415
         from quack.gemm_interface import gemm_tuned  # noqa: PLC0415
@@ -83,7 +103,18 @@ def _quack() -> _Quack | None:
         return None
     scope_quack_if_rewrite()
     return _Quack(
-        gemm_tuned, run_gemm_plan, linear_act_mod, dact_mod, GemmConfig, gemm_module, compile_gemm_kernel, jit_cache
+        gemm_tuned,
+        run_gemm_plan,
+        linear_act_mod,
+        dact_mod,
+        GemmConfig,
+        gemm_module,
+        compile_gemm_kernel,
+        jit_cache,
+        gemm_epilogue,
+        TileStore,
+        BlockScaleFactorStore,
+        act_fn_map,
     )
 
 
@@ -130,6 +161,25 @@ def _epilogue_mods(activation: str) -> tuple:
 
 
 @functools.cache
+def _mxfp8_up_mod(activation: str):
+    """The MXFP8 up projection's epilogue module, on block-scaled operands (quack's mod path takes them over varlen-M
+    groups once :func:`patch_quack_blockscaled_varlen_epilogues` lifts it): the pre-activation, and ``act(preact)``
+    quantized from the fp32 accumulator along N for the down projection, into ``mPostRows`` and its scales
+    ``mPostScales``."""
+    quack = _quack()
+    patch_quack_blockscaled_varlen_epilogues()
+    act = quack.act_fn_map[activation]
+
+    @quack.gemm_epilogue(
+        outputs=(quack.tile_store("mPostRows", quant=quack.scale_store("mPostScales", output="mPostRows")),)
+    )
+    def up_mxfp8(acc):
+        return {"D": acc, "mPostRows": act(acc)}
+
+    return up_mxfp8
+
+
+@functools.cache
 def _configs(capability: tuple[int, int]) -> dict | None:
     """Each GEMM's pinned config, None off SM100/SM103. Built once: quack keys a pinned config's plans by identity."""
     if capability[0] != 10:
@@ -146,7 +196,10 @@ def _configs(capability: tuple[int, int]) -> dict | None:
             device_capacity=10,
             use_tma_gather=tma_gather,
         )
-        for role, (tile_n, tma_gather) in _SM100_TILES.items()
+        for role, (tile_n, tma_gather) in {
+            **_SM100_TILES,
+            **{role: (tile_n, False) for role, tile_n in _SM100_MXFP8_TILES.items()},
+        }.items()
     }
 
 
@@ -168,46 +221,80 @@ def _layout(tensor: torch.Tensor | None) -> tuple | None:
     return None if tensor is None else (tensor.dtype, tuple(stride == 1 for stride in tensor.stride()))
 
 
-def _gemm(a, b, out, config, *, cu_seqlens_m=None, cu_seqlens_k=None, a_idx=None) -> torch.Tensor:
-    """``out = a @ b`` on a pinned config: varlen over M (``b`` per group ``[G, K, N]``) or over K (``out`` per group)."""
+def _gemm(a, b, out, config, *, cu_seqlens_m=None, cu_seqlens_k=None, a_idx=None, scales=None) -> torch.Tensor:
+    """``out = a @ b`` on a pinned config: varlen over M (``b`` per group ``[G, K, N]``) or over K (``out`` per group).
+    ``scales``, ``(SFA, SFB)`` in quack's blocked layout, makes ``a`` and ``b`` MXFP8 (:mod:`blocked_mxfp8`)."""
     quack = _quack()
     key = ("gemm", id(config), cu_seqlens_k is None, a_idx is None, _layout(a), _layout(b), _layout(out))
+    blockscaled = {} if scales is None else {"SFA": scales[0], "SFB": scales[1]}
     plan = _launch_plans.get(key)
     if plan is None:
+        formats = {} if scales is None else {"bs_format_a": MXFP8_FORMAT, "bs_format_b": MXFP8_FORMAT}
         # quack's own path builds and launches the plan, on a cache of plans of its own and the compile above.
         with (
             _attribute_set(quack.gemm_module, "_gemm_plan_cache", {}),
             _attribute_set(quack.gemm_module, "_compile_gemm", _compile_gemm_without_pdl()),
         ):
             _launch_plans[key] = quack.gemm_tuned.fn(
-                a, b, out, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=a_idx, config=config
+                a,
+                b,
+                out,
+                cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
+                A_idx=a_idx,
+                config=config,
+                **blockscaled,
+                **formats,
             )[-1]
     else:
         # A varlen GEMM's B crosses as (n, k): quack relabels a (k, n) B at trace time for dense GEMMs only.
         quack.run_gemm_plan(
-            plan, a, b.mT, out, None, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=a_idx
+            plan,
+            a,
+            b.mT,
+            out,
+            None,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=a_idx,
+            **blockscaled,
         )
     return out
 
 
-def _epilogue_gemm(mod, a, b, c, out: dict, config, cu_seqlens, a_idx, **operands) -> dict:
-    """``mod``'s varlen-M GEMM gathering ``a``'s rows into the buffers ``out`` names; returns its reduces, finalized.
-    The reduce partials are sized per call, by the slot count."""
-    key = ("epilogue", id(mod), id(config), _layout(a), _layout(b), _layout(c))
+def _epilogue_gemm(mod, a, b, c, out: dict, config, cu_seqlens, a_idx, *, scales=None, **operands) -> dict:
+    """``mod``'s varlen-M GEMM gathering ``a``'s rows (or taking them in order, ``a_idx`` None) into the buffers ``out``
+    names; returns its reduces, finalized. The reduce partials are sized per call, by the slot count. ``scales``,
+    ``(SFA, SFB)``, makes ``a`` and ``b`` MXFP8, as in :func:`_gemm`."""
+    key = ("epilogue", id(mod), id(config), a_idx is None, _layout(a), _layout(b), _layout(c))
     key += tuple(sorted((name, _layout(tensor)) for name, tensor in {**out, **operands}.items()))
+    blockscaled = {} if scales is None else {"SFA": scales[0], "SFB": scales[1]}
     plan = _launch_plans.get(key)
     if plan is None:
         gemm = type(mod).gemm
+        formats = {} if scales is None else {"bs_format_a": MXFP8_FORMAT, "bs_format_b": MXFP8_FORMAT}
 
         def gemm_without_pdl(self, *args, post_init_attrs=(), **kwargs):
             return gemm(self, *args, post_init_attrs=(*post_init_attrs, *_WITHOUT_PDL), **kwargs)
 
         with _attribute_set(type(mod), "gemm", gemm_without_pdl):
             plan = _launch_plans[key] = mod.plan(
-                a, b, c, out=out, config=config, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **operands
+                a,
+                b,
+                c,
+                out=out,
+                config=config,
+                cu_seqlens_m=cu_seqlens,
+                A_idx=a_idx,
+                **blockscaled,
+                **formats,
+                **operands,
             )
-    scratch = mod._alloc_sinks({}, (a_idx.shape[0],), b.shape[-1], config, a.device, num_seqs=cu_seqlens.shape[0] - 1)
-    plan.run(a, b, c, out=out, scratch=scratch, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **operands)
+    rows = a.shape[0] if a_idx is None else a_idx.shape[0]
+    scratch = mod._alloc_sinks(
+        {}, (rows,), b.shape[-1], config, a.device, scales is not None, num_seqs=cu_seqlens.shape[0] - 1
+    )
+    plan.run(a, b, c, out=out, scratch=scratch, cu_seqlens_m=cu_seqlens, A_idx=a_idx, **blockscaled, **operands)
     return {name: mod._finalize_sink(name, partials, cu_seqlens, plan.gemm_plan) for name, partials in scratch.items()}
 
 
@@ -231,6 +318,61 @@ def _up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_acti
     return preact, postact
 
 
+def _mxfp8_up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_activation: bool):
+    """As :func:`_up_projection` on MXFP8 operands: one pass gathers and quantizes the rows (quack's block-scaled
+    GEMMs take no row gather), and the GEMM writes preact and, with the activation, ``act(preact)`` as the down
+    projection's MXFP8 operand ``(rows, scales)`` from its epilogue."""
+    rows, rows_scales = quantize_rows(x, rows=a_idx, cu_seqlens=cu_seqlens)
+    weight, weight_scales = quantize_weights(up_w, dim=-2)
+    slots, width = a_idx.shape[0], up_w.shape[-1]
+    preact = x.new_empty((slots, width))
+    if not with_activation:
+        scales = (rows_scales, weight_scales)
+        return _gemm(rows, weight, preact, configs["mxfp8_up"], cu_seqlens_m=cu_seqlens, scales=scales), None
+    post = torch.empty((slots, width), dtype=rows.dtype, device=x.device)
+    post_scales = varlen_scales(slots, cu_seqlens.shape[0] - 1, width, x.device)
+    _epilogue_gemm(
+        _mxfp8_up_mod(activation),
+        rows,
+        weight,
+        None,
+        {"D": preact, "mPostRows": post},
+        configs["mxfp8_up"],
+        cu_seqlens,
+        None,
+        scales=(rows_scales, weight_scales),
+        mPostScales=post_scales,
+    )
+    return preact, (post, post_scales)
+
+
+def _down_projection(postact, down_w, cu_seqlens, configs, *, mxfp8: bool) -> torch.Tensor:
+    """``postact @ W_down`` per group; ``postact`` is ``(rows, scales)`` under ``mxfp8``."""
+    if not mxfp8:
+        out = postact.new_empty((postact.shape[0], down_w.shape[-1]))
+        return _gemm(postact, down_w, out, configs["down"], cu_seqlens_m=cu_seqlens)
+    rows, rows_scales = postact
+    weight, weight_scales = quantize_weights(down_w, dim=-2)
+    out = torch.empty((rows.shape[0], down_w.shape[-1]), dtype=down_w.dtype, device=rows.device)
+    return _gemm(
+        rows, weight, out, configs["mxfp8_down"], cu_seqlens_m=cu_seqlens, scales=(rows_scales, weight_scales)
+    )
+
+
+def _input_grad_rows(grad_preact, up_w, cu_seqlens, configs, *, mxfp8: bool) -> torch.Tensor:
+    """``grad_preact @ W_upᵀ`` per group, the received rows' gradient before the gather-reduce. Under ``mxfp8`` one
+    pass quantizes the activation gradient: writing it from dact's epilogue instead cost that GEMM more than the pass
+    (0.82 ms against 0.34 at 18k rows per expert on one B200), as dact's epilogue already bounds it."""
+    out = grad_preact.new_empty((grad_preact.shape[0], up_w.shape[-2]))
+    if not mxfp8:
+        return _gemm(grad_preact, up_w.transpose(-2, -1), out, configs["dgrad"], cu_seqlens_m=cu_seqlens)
+    rows, rows_scales = quantize_rows(grad_preact, cu_seqlens=cu_seqlens)
+    weight, weight_scales = quantize_weights(up_w, dim=-1)
+    return _gemm(
+        rows, weight.mT, out, configs["mxfp8_dgrad"], cu_seqlens_m=cu_seqlens, scales=(rows_scales, weight_scales)
+    )
+
+
 def _down_weight_grad(grad_out, weighted_act, down_w, a_idx, cu_seqlens, config) -> torch.Tensor:
     """Per group gᵀ @ (w * act), written transposed into W_down's [G, M, N] layout."""
     grad_down = torch.empty_like(down_w)
@@ -250,26 +392,34 @@ class _ExpertFFN(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width, preact, kept
+        ctx,
+        x,
+        weights,
+        up_w,
+        down_w,
+        a_idx,
+        cu_seqlens,
+        inv_map,
+        activation,
+        output_unused,
+        out_width,
+        preact,
+        kept,
+        mxfp8,
     ):
         configs = _configs(torch.cuda.get_device_capability(x.device))
         if preact is None:
-            preact, postact = _up_projection(
+            up_projection = _mxfp8_up_projection if mxfp8 else _up_projection
+            preact, postact = up_projection(
                 x, up_w, a_idx, cu_seqlens, activation, configs, with_activation=not output_unused
             )
         if kept is not None:
             kept["preact"] = preact
         ctx.save_for_backward(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, preact)
-        ctx.activation, ctx.configs, ctx.out_width = activation, configs, out_width
+        ctx.activation, ctx.configs, ctx.out_width, ctx.mxfp8 = activation, configs, out_width, mxfp8
         if output_unused:
             return x.new_empty((inv_map.shape[0], down_w.shape[-1]))
-        expert_out = _gemm(
-            postact,
-            down_w,
-            x.new_empty((postact.shape[0], down_w.shape[-1])),
-            configs["down"],
-            cu_seqlens_m=cu_seqlens,
-        )
+        expert_out = _down_projection(postact, down_w, cu_seqlens, configs, mxfp8=mxfp8)
         return gather_reduce_rows(expert_out, inv_map, weights, out_width=out_width)
 
     @staticmethod
@@ -300,11 +450,10 @@ class _ExpertFFN(torch.autograd.Function):
         grad_up = up() if ctx.needs_input_grad[2] and not defer_weight_grad(ctx, 2, up) else None
         grad_x = None
         if ctx.needs_input_grad[0]:
-            grad_rows = x.new_empty((grad_preact.shape[0], up_w.shape[-2]))
-            _gemm(grad_preact, up_w.transpose(-2, -1), grad_rows, configs["dgrad"], cu_seqlens_m=cu_seqlens)
+            grad_rows = _input_grad_rows(grad_preact, up_w, cu_seqlens, configs, mxfp8=ctx.mxfp8)
             grad_x = gather_reduce_rows(grad_rows, inv_map, out_width=ctx.out_width)
         grad_w = grad_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
-        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None, None, None
+        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None, None, None, None
 
 
 def expert_ffn(
@@ -321,6 +470,7 @@ def expert_ffn(
     out_width: int | None = None,
     preact: torch.Tensor | None = None,
     kept: dict | None = None,
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """``out[t] = sum_j w[j] * act(x[t] @ up_w[e_j]) @ down_w[e_j]`` over the sorted slots ``j = inv_map[t, :]`` of
     received row ``t``. ``sorted_token_idx``/``weights`` are the slots' rows and routing weights sorted by expert,
@@ -328,13 +478,15 @@ def expert_ffn(
     uninitialized and computes only the up projection the backward reads, for a recompute whose combine is replayed;
     ``preact``, a first pass's up projection of the same rows, stands in for it there. ``kept``, a dict, receives the
     up projection under ``"preact"``. ``out_width`` lays ``out`` and ``x``'s gradient at that row width, zero past
-    ``x``'s, as views of ``x``'s width (see ``gather_reduce_rows``), for a transport that pads its rows."""
+    ``x``'s, as views of ``x``'s width (see ``gather_reduce_rows``), for a transport that pads its rows. ``mxfp8`` runs
+    the up and down projections and the input gradient on MXFP8 operands quantized per call from the bf16 rows and
+    weights (:mod:`halo.kernels.lowp.blocked_mxfp8`); a recompute must pass what its first pass did."""
     if preact is not None and not output_unused:
         raise ValueError("expert_ffn replays a first pass's up projection only where the output goes unused.")
     a_idx = sorted_token_idx.to(torch.int32)
     cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
     return _ExpertFFN.apply(
-        x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width, preact, kept
+        x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width, preact, kept, mxfp8
     )
 
 
@@ -346,10 +498,11 @@ def warm_expert_ffn(
     activation: str,
     device: torch.device,
     out_width: int | None = None,
+    mxfp8: bool = False,
 ) -> None:
     """Compile and load every kernel :func:`expert_ffn` launches at ``out_width``, forward with and without its output
-    and backward, over one zero row per group, and build their launch plans; both serve every row count. Call with
-    grad enabled."""
+    and backward, over one zero row per group, and build their launch plans; both serve every row count. ``mxfp8``
+    warms the MXFP8 path's kernels too, as a layer takes either by its receive. Call with grad enabled."""
     rows = torch.zeros((num_groups, hidden + 128), device=device, dtype=torch.bfloat16)[:, :hidden]
     x = rows.requires_grad_()
     up_w = torch.zeros((num_groups, hidden, width), device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -359,7 +512,7 @@ def warm_expert_ffn(
     offs = torch.arange(1, num_groups + 1, device=device, dtype=torch.int32)
     inv_map = torch.full((num_groups, top_k), num_groups, device=device, dtype=torch.long)
     inv_map[:, 0] = sorted_token_idx
-    for output_unused in (False, True):
+    for precision, output_unused in itertools.product((False, True) if mxfp8 else (False,), (False, True)):
         out = expert_ffn(
             x,
             weights,
@@ -371,5 +524,6 @@ def warm_expert_ffn(
             activation,
             output_unused=output_unused,
             out_width=out_width,
+            mxfp8=precision,
         )
         torch.autograd.grad(out, (x, weights, up_w, down_w), torch.zeros_like(out))

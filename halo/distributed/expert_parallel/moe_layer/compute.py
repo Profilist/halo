@@ -25,6 +25,8 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_expert_ffn import (
     EXPERT_FFN_ENABLED,
     EXPERT_FFN_MIN_ROWS_PER_GROUP,
+    EXPERT_FFN_MXFP8,
+    EXPERT_FFN_MXFP8_MIN_ROWS,
     disable_quack_expert_ffn,
     expert_ffn,
     supports_quack_expert_ffn,
@@ -96,8 +98,10 @@ class EPExpertComputeMixin:
     # The quack name of the activation of an ungated, bias-free expert FFN ``act(x @ up_proj) @ down_proj``, set by a
     # family whose experts are that; None keeps the grouped path on torch's GEMMs.
     _expert_ffn_activation: str | None = None
-    # Latched with the kernel warm-up: whether the grouped path may run on :func:`expert_ffn`.
+    # Latched with the kernel warm-up: whether the grouped path may run on :func:`expert_ffn`, and whether a receive
+    # past HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS takes its MXFP8 operands there.
     _quack_expert_ffn: bool = False
+    _quack_expert_mxfp8: bool = False
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -208,6 +212,7 @@ class EPExpertComputeMixin:
             return
         self._expert_kernels_warmed = True
         self._quack_expert_ffn = self._takes_quack_expert_ffn(device, dtype)
+        self._quack_expert_mxfp8 = self._quack_expert_ffn and EXPERT_FFN_MXFP8
         width = 2 * self._expert_intermediate_width()
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
@@ -231,10 +236,18 @@ class EPExpertComputeMixin:
                             self._expert_ffn_activation,
                             device,
                             self._combine_width(),
+                            mxfp8=self._quack_expert_mxfp8,
                         ),
                         disable_quack_expert_ffn,
                         "the quack expert FFN",
                     )
+                    self._quack_expert_mxfp8 = self._quack_expert_mxfp8 and self._quack_expert_ffn
+                    if self._quack_expert_mxfp8 and is_global_main_process():
+                        logger.info(
+                            f"{type(self).__name__}: MXFP8 up/down projections and input gradient on the quack expert "
+                            f"FFN from {EXPERT_FFN_MXFP8_MIN_ROWS} received rows per local expert "
+                            "(HALO_EP_QUACK_EXPERT_FFN_MXFP8)"
+                        )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -431,11 +444,30 @@ class EPExpertComputeMixin:
             and tokens.dtype == output_dtype == torch.bfloat16
         ):
             return False
+        return (
+            self._expert_slots(experts, recv_counts, valid_rows)
+            >= EXPERT_FFN_MIN_ROWS_PER_GROUP * self.experts_per_rank
+        )
+
+    def _expert_slots(
+        self, experts: torch.Tensor, recv_counts: tuple[int, ...] | None, valid_rows: torch.Tensor | None
+    ) -> int:
+        """The receive's expert slots, on the host: a sync-free receive's by its agreed capacity."""
         if valid_rows is not None:
-            rows = experts.shape[0] // self.ep_size * experts.shape[1]
-        else:
-            rows = experts.numel() if recv_counts is None else sum(recv_counts)
-        return rows >= EXPERT_FFN_MIN_ROWS_PER_GROUP * self.experts_per_rank
+            return experts.shape[0] // self.ep_size * experts.shape[1]
+        return experts.numel() if recv_counts is None else sum(recv_counts)
+
+    def _runs_mxfp8(
+        self, experts: torch.Tensor, recv_counts: tuple[int, ...] | None, valid_rows: torch.Tensor | None
+    ) -> bool:
+        """Whether a receive on the quack expert FFN takes its MXFP8 operands: latched on, and at least
+        ``EXPERT_FFN_MXFP8_MIN_ROWS`` slots per local expert. Read off the receive, so a recompute replaying it takes
+        the precision its first pass took."""
+        if not self._quack_expert_mxfp8:
+            return False
+        return (
+            self._expert_slots(experts, recv_counts, valid_rows) >= EXPERT_FFN_MXFP8_MIN_ROWS * self.experts_per_rank
+        )
 
     def _compute_experts_quack(
         self,
@@ -457,6 +489,7 @@ class EPExpertComputeMixin:
             experts, weights, recv_counts, valid_rows
         )
         output_unused = output_unused and self._supports_output_skip
+        mxfp8 = self._runs_mxfp8(experts, recv_counts, valid_rows)
         keep = recompute_keep(self)
         # Only a recompute that leaves the output unused computes the up projection alone, which a kept one replaces.
         kept = {} if keep.first_pass and self._supports_output_skip else None
@@ -474,6 +507,7 @@ class EPExpertComputeMixin:
                 out_width=self._combine_width(),
                 preact=keep.kept if output_unused else None,
                 kept=kept,
+                mxfp8=mxfp8,
             )
         if kept:
             preact = kept["preact"]
