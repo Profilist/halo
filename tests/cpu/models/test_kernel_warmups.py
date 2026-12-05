@@ -5,6 +5,7 @@ that raises again, or has no fallback, fails the load."""
 import pytest
 from torch import nn
 
+from halo.kernels import gpu_fallback
 from halo.models import kernel_warmups
 from halo.models.kernel_warmups import register_kernel_warmup, warm_registered_kernels
 
@@ -24,6 +25,7 @@ class _Warmup:
 
 @pytest.mark.cpu
 def test_a_failing_warm_up_falls_back_once_and_warms_again(monkeypatch):
+    monkeypatch.setattr(gpu_fallback, "FALL_BACK", True)
     monkeypatch.setattr(kernel_warmups, "_warmups", {})
     passing, flaky, fallbacks = _Warmup(0), _Warmup(1), []
     register_kernel_warmup(passing)
@@ -36,6 +38,7 @@ def test_a_failing_warm_up_falls_back_once_and_warms_again(monkeypatch):
 @pytest.mark.cpu
 @pytest.mark.parametrize("fallback", [None, lambda: None], ids=["no_fallback", "failing_again"])
 def test_a_warm_up_it_cannot_recover_fails_the_load(monkeypatch, fallback):
+    monkeypatch.setattr(gpu_fallback, "FALL_BACK", True)
     monkeypatch.setattr(kernel_warmups, "_warmups", {})
     register_kernel_warmup(_Warmup(2), fallback=fallback)
     with pytest.raises(RuntimeError, match="failed to compile"):
