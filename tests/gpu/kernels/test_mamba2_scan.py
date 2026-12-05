@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 """The Triton Mamba-2 scan against an fp64 chunked reference: output, final state and every gradient, at Nemotron-H's
-geometries and on ragged lengths, with and without an entering state, and under decays whose prefix sums dwarf their
-segment sums; repeat calls bit-identical and finite; the load-time warm-up compiling every kernel a short and a banded
-row take; the Nemotron-H dispatch taking the kernel for bf16 and the fp32 body for fp32; and a scoped checkpoint's
-recompute replaying the first pass's output to the same gradients; on Blackwell the forward's state walk giving the
-same bits as the Triton chunk-state and state-passing kernels."""
+geometries, at states other than 128 on the Triton kernels, on ragged lengths, with and without an entering state, and
+under decays whose prefix sums dwarf their segment sums; repeat calls bit-identical and finite; the load-time warm-up
+compiling every kernel a short and a banded row take; the Nemotron-H dispatch taking the kernel for bf16 and the fp32
+body for fp32; and a scoped checkpoint's recompute replaying the first pass's output to the same gradients; on
+Blackwell the forward's state walk giving the same bits as the Triton chunk-state and state-passing kernels."""
 
+import contextlib
 import functools
 import os
 from math import inf
@@ -30,6 +31,10 @@ _SUPER_VL = (128, 64, 8, 128)
 # Head width 80, off a power of two, at four heads per group; head width 32, the state walk's narrowest slices.
 _HEAD_DIM_80 = (32, 80, 4, 128)
 _HEAD_DIM_32 = (32, 32, 4, 128)
+# States the Triton kernels take and the group kernels, which take only state 128, do not: the narrowest, one under 128
+# and the widest.
+_OTHER_STATES = (16, 64, 256)
+_GROUP_KERNELS = ("group_chunk_out", "persistent_chunk_out", "group_dx_dcb", "group_dcb", "group_dc_db")
 # The paths Nemotron-H does not take: fp16, no D, no dt_bias, raw time steps clamped on both sides.
 _BARE = {"dtype": torch.float16, "bare": True, "softplus": False, "dt_limit": (0.01, 0.5)}
 # (batch, length, chunk): inside one chunk, on and off chunk edges, several rows, a row of chunks, chunk 64.
@@ -232,21 +237,30 @@ def test_compact_states_keep_the_exact_gradients(
     blackwell = torch.cuda.get_device_capability(device)[0] == 10
     stock = mamba2_scan.walk_chunk_states
     runs = {}
+    stock_fused = mamba2_scan.group_dx_dcb
     for compact in (True, False):
-        stored = []
+        stored, fused = [], []
 
         def spy(*arguments):
             states, final = stock(*arguments)
             stored.append(states.dtype)
             return states, final
 
+        def fused_spy(*arguments):
+            fused.append(True)
+            return stock_fused(*arguments)
+
         with (
             patch.object(mamba2_state_walk, "_COMPACT_STATES", compact),
             patch.object(mamba2_scan, "walk_chunk_states", spy),
+            patch.object(mamba2_scan, "group_dx_dcb", fused_spy),
         ):
             runs[compact] = _run(_kernel, inputs, weights, final_weights, 128)
         expected = [dtype if compact else torch.float32] if blackwell else []
         assert stored == expected, f"compact={compact}: entering states stored as {stored}"
+        # The gradient walk stores the state gradients in dy's dtype whatever the states', so the fused backward, which
+        # computes its own C·Bᵀ, follows a forward that kept none either way.
+        assert fused == ([True] if blackwell else []), f"compact={compact}: fused backward taken {len(fused)} times"
     (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
     assert torch.equal(output, base_output) and torch.equal(final, base_final), "compact states moved the output"
     reference_grads = _run(mamba2_scan_reference, inputs, weights, final_weights, 128)[2]
@@ -266,6 +280,19 @@ def test_compact_states_keep_the_exact_gradients(
     )
     for name, (_, _, after) in moved.items():
         assert after <= _GRAD_TOL, f"d{name}: rel-L2 {after:.3e} against fp64 > {_GRAD_TOL}"
+
+
+def _refuse(name, *arguments, **options):
+    raise AssertionError(f"took {name}")
+
+
+def test_other_states_take_the_triton_kernels(device, state: int) -> None:
+    """A layer whose state is not 128 takes the Triton kernels, forward and backward, and matches fp64: the group
+    kernels take only state 128."""
+    with contextlib.ExitStack() as stack:
+        for name in _GROUP_KERNELS:
+            stack.enter_context(patch.object(mamba2_scan, name, functools.partial(_refuse, name)))
+        test_the_kernel_matches_fp64(device, (32, 64, 4, state), 2, 333, 128, True)
 
 
 def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk, initial: bool) -> None:
@@ -851,6 +878,12 @@ def run(ctx):
             ),
         )
     record_check(checks, "the_fused_backward_takes_any_grid", lambda: test_the_fused_backward_takes_any_grid(device))
+    for state in _OTHER_STATES:
+        record_check(
+            checks,
+            f"other_states_take_the_triton_kernels[state{state}]",
+            functools.partial(test_other_states_take_the_triton_kernels, device, state),
+        )
     persistent_cases = (
         ("lightning", _LIGHTNING, 1, 1000, False, torch.bfloat16),
         ("lightning", _LIGHTNING, 3, 517, True, torch.bfloat16),

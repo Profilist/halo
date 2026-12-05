@@ -36,6 +36,9 @@ _PERSISTENT_DC_DB_ENABLED = env_flag("HALO_MAMBA2_PERSISTENT_DC_DB", True)
 _CHUNK_DECAY_ENABLED = env_flag("HALO_MAMBA2_DC_DB_CHUNK_DECAY", True)
 # One target row per thread over four warps: the 128-step chunk, whose 32-row blocks are the dCB kernel's row tiles.
 _CHUNK = 128
+# The state the kernels were built and measured at: the persistent ones reuse shared buffers sized for it, and at state
+# 256 the per-tile ones outgrow shared memory.
+_STATE = 128
 _WARPS = 4
 # The dC/dB kernel stores two [chunk, state] fp32 accumulators at the end: eight warps hold them in registers.
 _DC_DB_WARPS = 8
@@ -1736,28 +1739,34 @@ def _shared_layout(shape: tuple[int, ...], dtype: torch.dtype) -> gl.NVMMAShared
     return gl.NVMMASharedLayout.get_default_for(list(shape), _GLUON_DTYPES[dtype])
 
 
-def supports_chunk_group(device: torch.device, dtype: torch.dtype, chunk: int, head_dim: int) -> bool:
-    """Whether the per-chunk-and-group Gluon kernels take a layer: SM100/SM103 Blackwell, a 16-bit dtype, chunk 128 and
-    head width 32 or 64."""
+def supports_chunk_group(device: torch.device, dtype: torch.dtype, chunk: int, head_dim: int, state: int) -> bool:
+    """Whether the per-chunk-and-group Gluon kernels take a layer: SM100/SM103 Blackwell, a 16-bit dtype, chunk 128,
+    head width 32 or 64 and state 128."""
     return (
         device.type == "cuda"
         and _is_blackwell(device.index)
         and dtype in (torch.bfloat16, torch.float16)
         and chunk == _CHUNK
         and head_dim in _HEAD_DIMS
+        and state == _STATE
     )
 
 
-def uses_group_forward(x: torch.Tensor, chunk: int) -> bool:
+def _takes(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
+    return x.numel() > 0 and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3], B.shape[3])
+
+
+def uses_group_forward(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
     """Whether the scan's forward takes the Gluon output kernel: ``HALO_MAMBA2_GROUP_FORWARD`` on (the default), a
-    non-empty batch and a layer :func:`supports_chunk_group` takes."""
-    return _FORWARD_ENABLED and x.numel() > 0 and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3])
+    non-empty batch and a layer :func:`supports_chunk_group` takes, ``B [batch, length, groups, state]`` giving its
+    state."""
+    return _FORWARD_ENABLED and _takes(x, B, chunk)
 
 
-def uses_group_backward(x: torch.Tensor, chunk: int) -> bool:
+def uses_group_backward(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
     """Whether the scan's backward takes the Gluon dCB and dC/dB kernels: ``HALO_MAMBA2_GROUP_BACKWARD`` on (the
     default), a non-empty batch and a layer :func:`supports_chunk_group` takes."""
-    return _BACKWARD_ENABLED and x.numel() > 0 and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3])
+    return _BACKWARD_ENABLED and _takes(x, B, chunk)
 
 
 def uses_persistent_forward(x: torch.Tensor, states: torch.Tensor) -> bool:
@@ -1781,17 +1790,17 @@ def uses_dc_db_chunk_decay(x: torch.Tensor, states: torch.Tensor) -> bool:
     return _CHUNK_DECAY_ENABLED and uses_persistent_dc_db(x, states)
 
 
-def fuses_backward(x: torch.Tensor, chunk: int) -> bool:
+def fuses_backward(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
     """Whether the backward's dx and dCB take the fused persistent kernel, given state gradients in x's dtype:
     ``HALO_MAMBA2_FUSED_BACKWARD`` on (the default) and a layer :func:`supports_chunk_group` takes. That kernel
     computes C·Bᵀ itself."""
-    return _FUSED_ENABLED and x.numel() > 0 and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3])
+    return _FUSED_ENABLED and _takes(x, B, chunk)
 
 
-def uses_fused_backward(x: torch.Tensor, chunk: int, dstates: torch.Tensor) -> bool:
+def uses_fused_backward(x: torch.Tensor, B: torch.Tensor, chunk: int, dstates: torch.Tensor) -> bool:
     """:func:`fuses_backward` with the state gradients in hand: in x's dtype and contiguous, as the gradient walk
     stores them."""
-    return fuses_backward(x, chunk) and dstates.dtype == x.dtype and dstates.is_contiguous()
+    return fuses_backward(x, B, chunk) and dstates.dtype == x.dtype and dstates.is_contiguous()
 
 
 @functools.cache

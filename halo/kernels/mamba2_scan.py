@@ -1169,11 +1169,12 @@ def chunk_scan_forward(
             dt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]), HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus,
             LOG_A=log_a, CHUNK=chunk, GROUP=_DECAY_GROUP, BLOCK_H=block_h, num_warps=4,
         )  # fmt: skip
-    group_forward = output is None and uses_group_forward(x, chunk)
+    group_forward = output is None and uses_group_forward(x, B, chunk)
     # The Triton output kernel and the separate dx and dCB kernels read C·Bᵀ; the group forward and the fused backward
-    # compute their own.
+    # compute their own. The gradient walk stores the state gradients in dy's dtype, which autograd makes y's and so
+    # x's, whatever the entering states' dtype, so the fused backward follows it with fp32 states too.
     output_reads_cb = output is None and not group_forward
-    backward_reads_cb = not (discards_saved or (uses_gradient_walk(x, C) and fuses_backward(x, chunk)))
+    backward_reads_cb = not (discards_saved or (uses_gradient_walk(x, C) and fuses_backward(x, B, chunk)))
     cb = None
     if output_reads_cb or backward_reads_cb:
         cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
@@ -1261,7 +1262,7 @@ def chunk_scan_backward(
 
     walks = uses_gradient_walk(dy, C)
     # The persistent dC/dB kernel holds each chunk's state gradient and entering state, and takes their dot itself.
-    decay_in_dc_db = walks and uses_group_backward(x, chunk) and uses_dc_db_chunk_decay(x, scan.states)
+    decay_in_dc_db = walks and uses_group_backward(x, B, chunk) and uses_dc_db_chunk_decay(x, scan.states)
     if walks:
         dstates, dlast, dinitial = walk_state_gradients(
             dy, C, scan.cumsum, scan.states, dfinal, initial_states is not None, chunk, not decay_in_dc_db
@@ -1290,7 +1291,7 @@ def chunk_scan_backward(
         )
     dx, ddt_raw, dB, dC = gradients
     decays = (scan.into_block, scan.out_of_block, scan.across_blocks, scan.within_block)
-    if uses_fused_backward(x, chunk, dstates):
+    if uses_fused_backward(x, B, chunk, dstates):
         ddt_x, dstate_cumsum, dd, dcb, dintra = group_dx_dcb(
             x, B, C, dy, dstates, scan.dt, scan.to_end, *decays, D, dx
         )
@@ -1311,7 +1312,7 @@ def chunk_scan_backward(
             HAS_D=D is not None, HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
             BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=tiles.dx_warps, num_stages=1,
         )  # fmt: skip
-        if uses_group_backward(x, chunk):
+        if uses_group_backward(x, B, chunk):
             dcb, dintra = group_dcb(x, dy, scan.cb, scan.dt, *decays, groups)
         else:
             dcb = torch.empty_like(scan.cb)
@@ -1327,7 +1328,7 @@ def chunk_scan_backward(
         # The time-step kernel takes the sum of each chunk's parts: one here.
         dlast = torch.empty(batch, heads, chunks, 1, **fp32)
         dout_cumsum = group_dc_db(x, B, C, dy, dcb, scan.states, dstates, scan.cumsum, scan.state_scale, dB, dC, dlast)
-    elif uses_group_backward(x, chunk):
+    elif uses_group_backward(x, B, chunk):
         dout_cumsum = group_dc_db(x, B, C, dy, dcb, scan.states, dstates, scan.cumsum, scan.state_scale, dB, dC)
     else:
         dout_cumsum = torch.empty_like(ddt_x)
