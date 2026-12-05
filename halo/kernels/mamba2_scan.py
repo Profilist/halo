@@ -113,6 +113,15 @@ class SavedChunkScan(NamedTuple):
     states: torch.Tensor
 
 
+class ChunkStates(NamedTuple):
+    """The state entering each chunk ``[batch, chunks, heads, head_dim, state]`` and the fp32 state past the last
+    ``[batch, heads, head_dim, state]``, as :func:`chunk_scan_forward` computes them, the entering states in its saved
+    state's dtype."""
+
+    entering: torch.Tensor
+    final: torch.Tensor
+
+
 class ScanGradients(NamedTuple):
     """Where the backward writes ``dx [batch, length, heads, head_dim]``, the raw time step's gradient ``[batch, length,
     heads]`` and ``dB``/``dC [batch, length, groups, state]``."""
@@ -1128,11 +1137,13 @@ def chunk_scan_forward(
     output,
     log_a: bool = False,
     discards_saved: bool = False,
+    states: ChunkStates | None = None,
 ):
     """The scan's kernels on prepared inputs (any row stride, contiguous last axes, batch rows that merge; ``A``, or
     ``A_log`` where ``log_a``, ``D``, ``dt_bias`` and the entering state read in fp32). Returns the output, or ``output``
     itself when given, the fp32 final state and what the backward reads; ``discards_saved``, that no backward reads it,
-    leaves out the ``C·Bᵀ`` only the backward would read."""
+    leaves out the ``C·Bᵀ`` only the backward would read. ``states``, a pass's on the same inputs, stand in for the
+    chunk states this pass would compute; raises where their shapes are not this scan's."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
@@ -1165,7 +1176,16 @@ def chunk_scan_forward(
             C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
             STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
         )  # fmt: skip
-    if uses_state_walk(x, B):
+    if states is not None:
+        expected = ((batch, chunks, heads, head_dim, state), (batch, heads, head_dim, state))
+        if (tuple(states.entering.shape), tuple(states.final.shape)) != expected:
+            raise ValueError(
+                f"The Mamba-2 scan was handed chunk states of shapes {tuple(states.entering.shape)} and "
+                f"{tuple(states.final.shape)}, not {expected[0]} and {expected[1]}: hand back only a pass's own states "
+                "for the same inputs."
+            )
+        states, final = states
+    elif uses_state_walk(x, B):
         states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
     else:
         states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)

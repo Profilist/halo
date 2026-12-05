@@ -93,7 +93,7 @@ def _unfused(projected, conv_weight, conv_bias, A_log, D, dt_bias, norm_weight, 
 
 def _fused(projected, conv_weight, conv_bias, A_log, D, dt_bias, norm_weight, geometry):
     batch, length, _ = projected.shape
-    y, gate = mamba2_conv_scan(projected, conv_weight, conv_bias, A_log, D, dt_bias, geometry)
+    y, gate, _ = mamba2_conv_scan(projected, conv_weight, conv_bias, A_log, D, dt_bias, geometry)
     group = geometry.inner // geometry.groups
     return gated_rms_norm(y.reshape(batch, length, -1), gate, norm_weight, _NORM_EPS, group)
 
@@ -199,10 +199,10 @@ def test_the_recompute_replays_the_scan_and_skips_the_projection(device) -> None
     replayed, discarded = [], []
     stock = nemotron_h.mamba2_conv_scan
 
-    def spy(*arguments, discards_saved):
+    def spy(*arguments, discards_saved, states):
         replayed.append(arguments[-1] is not None)
         discarded.append(discards_saved)
-        return stock(*arguments, discards_saved=discards_saved)
+        return stock(*arguments, discards_saved=discards_saved, states=states)
 
     results, products = [], []
     for wrap in (lambda function: function, scoped_checkpoint_func):

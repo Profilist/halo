@@ -1,7 +1,7 @@
 """The recompute plan: which layers keep (FLOPs per byte against the measured budget), the keep a reentrant
-checkpoint's two passes share (held in the first, replayed in the recompute, the same gradients), what a measured step
-records, the replayed projection's backward, and the callback's world agreement, refusal on an off-shape step and its
-check that turns every keep off."""
+checkpoint's two passes share (held in the first, replayed in the recompute, the same gradients), a keep unit planned
+apart from its layer, what a measured step records, the replayed projection's backward, and the callback's world
+agreement, refusal on an off-shape step and its check that turns every keep off."""
 
 import functools
 import json
@@ -168,6 +168,61 @@ def test_a_measured_step_records_tokens_and_what_the_first_pass_offers_without_k
     assert (layer.products, layer.replays) == (2, 0)  # measuring keeps nothing
 
 
+class _UnitLayer(_Layer):
+    """A :class:`_Layer` whose last product is a keep site of its own unit, ``"last"``, planned apart."""
+
+    def __init__(self):
+        super().__init__()
+        self.last_products = 0
+        self.last_replays = 0
+
+    def forward(self, hidden):
+        keep = recompute_keep(self)
+        if keep.kept is not None:
+            self.replays += 1
+            middle = replayed_projection(self.first, hidden, keep.kept)
+        else:
+            self.products += 1
+            middle = self.first(hidden)
+            keep.hold(middle, nbytes=middle.numel() * middle.element_size(), flops=7)
+        last_keep = recompute_keep(self.second, unit="last")
+        activated = torch.relu(middle)
+        if last_keep.kept is not None:
+            self.last_replays += 1
+            last = replayed_projection(self.second, activated, last_keep.kept)
+        else:
+            self.last_products += 1
+            last = self.second(activated)
+            last_keep.hold(last, nbytes=3 * last.numel() * last.element_size(), flops=5)
+        # Not the product itself: the checkpoint's output takes its graph, and a kept output would run its backward
+        # again from inside itself.
+        return torch.tanh(last)
+
+
+def _run_units(layer: _UnitLayer, hidden: torch.Tensor, *, keeps: bool, unit_keeps: bool, measure: bool = False):
+    state = layer_recompute(layer)
+    state.unit("last").reading = RecomputeReading() if measure else None
+    state.unit("last").keeps = unit_keeps
+    layer.last_products = layer.last_replays = 0
+    return _run(layer, hidden, keeps=keeps, measure=measure)
+
+
+def test_a_unit_is_measured_and_kept_apart_from_its_layer():
+    torch.manual_seed(0)
+    layer, hidden = _UnitLayer(), torch.randn(3, 5, WIDTH)
+    full = _run_units(layer, hidden, keeps=False, unit_keeps=False)
+    reading = _run_units(layer, hidden, keeps=False, unit_keeps=False, measure=True)[3]
+    unit = layer_recompute(layer).units["last"].reading
+    assert (reading.keep_bytes, reading.keep_flops) == (15 * WIDTH * 4, 7)
+    assert (unit.keep_bytes, unit.keep_flops) == (3 * 15 * WIDTH * 4, 5)
+    kept = _run_units(layer, hidden, keeps=False, unit_keeps=True)
+    # The layer recomputes its first product; only the unit's last one is replayed.
+    assert (layer.products, layer.replays, layer.last_products, layer.last_replays) == (2, 0, 1, 1)
+    torch.testing.assert_close(kept[0], full[0], rtol=0, atol=0)
+    for got, want in zip(kept[1:3], full[1:3], strict=True):
+        torch.testing.assert_close(got, want)
+
+
 def test_the_replayed_projection_carries_the_linears_gradients():
     torch.manual_seed(0)
     linear = nn.Linear(WIDTH, 2 * WIDTH, bias=False).double()
@@ -288,6 +343,52 @@ def _callback_worker(rank: int, out_dir: str, case: str):
     after = [layer.gradient_checkpointing for layer in layers]
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
         json.dump({"planned": planned, "checkpointed": checkpointed, "held": held, "after": after}, handle)
+
+
+def _units_worker(rank: int, out_dir: str, case: str):
+    layers = [nn.Linear(2, 2) for _ in range(2)]
+    for layer in layers:
+        layer.gradient_checkpointing = True
+    plan_callback.plan_layers = lambda _model: layers
+    reader = _reader(peak=40 * GIB, reserved=50 * GIB, non_torch=4 * GIB)
+    callback = RecomputePlanCallback(expected_tokens=1024, total_device_bytes=100 * GIB, margin=0.1, reader=reader)
+    state = SimpleNamespace(global_step=0)
+    for step in (1, 2):
+        callback.on_step_begin(None, state, None, model=None)
+        if step == 2:
+            for index, layer in enumerate(layers):
+                reading = layer_recompute(layer).reading
+                reading.tokens = 1024
+                reading.keep_bytes, reading.keep_flops = 12 * GIB, 100 * 12 * GIB
+                if case == "unchecked":
+                    # Layer 1's recompute leaves half a GiB past its keep and its unit's, and runs longest.
+                    reading.recompute_bytes = (30 * GIB, 33 * GIB // 2)[index]
+                    reading.recompute_events = [(_Elapsed((1, 5)[index]), None)]
+                unit = layer_recompute(layer).unit("states").reading
+                # Layer 1's unit saves more per byte than layer 0's, and both less than either layer's own keeps.
+                unit.keep_bytes, unit.keep_flops = 4 * GIB, (2 + index) * 4 * GIB
+        callback.on_pre_optimizer_step(None, state, None)
+        callback.on_step_end(None, state, None)
+    planned = [[layer_recompute(layer).keeps, layer_recompute(layer).units["states"].keeps] for layer in layers]
+    checkpointed = [layer.gradient_checkpointing for layer in layers]
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
+        json.dump({"planned": planned, "checkpointed": checkpointed, "kept": callback.kept}, handle)
+
+
+@pytest.mark.parametrize("case", ["plan", "unchecked"])
+def test_the_callback_plans_a_layers_units_apart_from_it(tmp_path, case):
+    run_gloo_ranks(_units_worker, 2, str(tmp_path), case)
+    results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
+    assert results[0] == results[1]
+    if case == "plan":
+        # Budget 28.8 GiB: both layers' own keeps (24 GiB) first, then layer 1's states unit (4 GiB), not layer 0's.
+        assert results[0]["planned"] == [[True, False], [True, True]]
+        assert results[0]["checkpointed"] == [True, True]
+        return
+    # 0.8 GiB left: layer 1's recompute holds 16.5 GiB, half a GiB past the 16 its keep and its unit hold, so it goes
+    # unchecked and keeps neither, as it has no recompute; counting only its own keep it would add 4.5 GiB and stay.
+    assert results[0]["planned"] == [[True, False], [False, False]]
+    assert results[0]["checkpointed"] == [True, False]
 
 
 @pytest.mark.parametrize("case", ["plan", "off_shape", "check", "unchecked"])

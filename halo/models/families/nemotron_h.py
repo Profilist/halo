@@ -341,18 +341,26 @@ def _projection(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
 def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """The mixer with its conv and scan as one function, whose backward writes the projection's gradient in place; the
     projections and the norm run as modules, so their adapters and hooks apply. The recompute replays the scan's output
-    and skips the output projection's product, and the input projection's where the layer keeps it."""
+    and skips the output projection's product, the input projection's where the layer keeps it, and the scan's state
+    walk where the layer's ``states`` unit keeps the chunk states (planned apart, as they save few FLOPs a byte)."""
     batch, length, _ = hidden_states.shape
     projected = _projection(mixer, hidden_states)
     cache, output = _replay_slot(_fused_forward)
+    keep = recompute_keep(mamba2_conv_scan, unit="states")
     parameters = (mixer.conv1d.weight, mixer.conv1d.bias, mixer.A_log, mixer.D, mixer.dt_bias)
-    scanned, gate = mamba2_conv_scan(
+    scanned, gate, states = mamba2_conv_scan(
         projected,
         *parameters,
         _geometry(mixer),
         output,
         discards_saved=_is_saved_state_discarded(projected, *parameters),
+        states=keep.kept,
     )
+    if keep.kept is None:
+        # The walk's MMAs: per chunk and head, the state's head_dim x state values over the chunk's steps.
+        flops = 2 * states.entering.numel() * mixer.chunk_size
+        nbytes = states.entering.untyped_storage().nbytes() + states.final.untyped_storage().nbytes()
+        keep.hold(states, nbytes=nbytes, flops=flops)
     if cache is not None:
         # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
         # the checkpoint's backward again from inside itself.
