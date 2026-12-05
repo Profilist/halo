@@ -1,0 +1,43 @@
+#!/usr/bin/env python
+"""A warm-up that raises, as a kernel a GPU cannot build does, turns its family off with one warning and reports it;
+the Gluon switch and the quack expert FFN's gate then refuse every device."""
+
+import logging
+
+import pytest
+import torch
+
+from halo.kernels import gpu_fallback, moe_expert_ffn
+from halo.kernels.gpu_fallback import disable_gluon_kernels, supports_gluon, warm_or_fall_back
+from halo.kernels.moe_expert_ffn import disable_quack_expert_ffn, supports_quack_expert_ffn
+
+
+def _fails():
+    raise RuntimeError("ptxas fatal: Feature 'tcgen05' is not supported on sm_103a")
+
+
+@pytest.mark.cpu
+def test_a_warm_up_that_raises_turns_its_kernels_off_with_one_warning(caplog):
+    disabled = []
+    with caplog.at_level(logging.WARNING, logger=gpu_fallback.__name__):
+        assert warm_or_fall_back(lambda: None, lambda: disabled.append(True), "the passing kernels")
+        assert not disabled and not caplog.records, "a warm-up that passed fell back"
+        assert not warm_or_fall_back(_fails, lambda: disabled.append(True), "the Gluon kernels")
+    assert disabled == [True]
+    assert len(caplog.records) == 1 and "the Gluon kernels" in caplog.text and "sm_103a" in caplog.text
+
+
+@pytest.mark.cpu
+def test_turned_off_paths_refuse_every_device(monkeypatch):
+    monkeypatch.setattr(gpu_fallback, "_gluon_disabled", [])
+    monkeypatch.setattr(moe_expert_ffn, "_disabled", [])
+    # Off a CUDA device both refuse before reading one, so the switch is all the rest of the test reads.
+    assert not supports_gluon(torch.device("cpu"))
+    disable_gluon_kernels()
+    disable_quack_expert_ffn()
+    assert not supports_gluon(torch.device("cuda", 0)), "the Gluon switch stayed on"
+    assert not supports_quack_expert_ffn(torch.device("cuda", 0), "relu_sq"), "the quack gate stayed on"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

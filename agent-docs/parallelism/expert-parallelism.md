@@ -503,7 +503,8 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
 
 - **Capture.** A layer's first eligible call runs the scoped checkpoint, which warms every kernel at the step's shapes.
   The second captures, after three passes of each function on a capture stream with host syncs raising, so a forward
-  that reads the device back is refused before capture. Python's cyclic collector is paused during the captures: a
+  that reads the device back is refused before capture, and a capture that raises refuses the layer, which keeps the
+  scoped checkpoint. Python's cyclic collector is paused during the captures: a
   collection there that frees another graph (a dropped model's) destroys it mid-capture, which invalidates the capture.
   A shape first seen later, a second forward before the first's backward, and every refused call run the scoped
   checkpoint, each reason logged once on rank 0.

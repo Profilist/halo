@@ -25,6 +25,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from halo.env import env_flag
+from halo.kernels.gpu_fallback import supports_gluon
 
 # The CTA barrier: ``thread_barrier`` in upstream Triton 3.6, ``barrier`` in the NVIDIA build of the Blackwell image.
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
@@ -336,11 +337,8 @@ def _gradient_walk_kernel(
 
 
 @functools.cache
-def _multiprocessors(device: int | None) -> int | None:
-    """The SM count of a Blackwell SM100/SM103 GPU, the only GPUs whose tensor memory and tcgen05 the walk runs on;
-    ``None`` on any other."""
-    properties = torch.cuda.get_device_properties(device)
-    return properties.multi_processor_count if properties.major == 10 else None
+def _multiprocessors(device: int | None) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 @functools.cache
@@ -351,8 +349,7 @@ def _shared_layout(shape: tuple[int, ...], dtype: torch.dtype) -> gl.NVMMAShared
 def supports_state_walk(device: torch.device, dtype: torch.dtype, head_dim: int, state: int) -> bool:
     """Whether the walk takes a layer: SM100/SM103 Blackwell, a 16-bit dtype, state 128 and head width 32 or 64."""
     return (
-        device.type == "cuda"
-        and _multiprocessors(device.index) is not None
+        supports_gluon(device)
         and dtype in (torch.bfloat16, torch.float16)
         and state == _STATE
         and head_dim in _HEAD_DIMS

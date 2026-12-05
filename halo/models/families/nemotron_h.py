@@ -20,6 +20,7 @@ from halo.env import env_flag
 from halo.kernels.fp32_matmul import warm_replayed_linear_fp32_columns
 from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.gated_rms_norm import gated_rms_norm
+from halo.kernels.gpu_fallback import disable_gluon_kernels
 from halo.kernels.mamba2_mixer import (
     Mamba2Geometry,
     mamba2_conv_scan,
@@ -748,8 +749,8 @@ def apply_nemotron_h_patches() -> None:
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
-    register_kernel_warmup(warm_mamba2_kernels)
-    register_kernel_warmup(warm_block_norm_kernels)
+    register_kernel_warmup(warm_mamba2_kernels, fallback=disable_gluon_kernels)
+    register_kernel_warmup(warm_block_norm_kernels, fallback=disable_gluon_kernels)
     register_kernel_warmup(warm_moe_kernels)
     if is_global_main_process():
         scan = "on the Triton kernels" if uses_mamba2_kernels() else "per group in fp32"

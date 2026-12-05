@@ -6,8 +6,6 @@ through a cp.async ring. The weight and bias gradients are per-strip partials su
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
@@ -16,6 +14,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from halo.env import env_flag
+from halo.kernels.gpu_fallback import supports_gluon
 
 # Taps the kernels hold: a narrower conv takes zero taps on the left.
 MAX_WIDTH = 4
@@ -420,11 +419,6 @@ def _gluon_conv_bwd_kernel(
     gl.store(partial + WIDTH * channels, dbias, mask=in_channel)
 
 
-@functools.cache
-def _is_gluon_gpu(device: torch.device) -> bool:
-    return torch.cuda.get_device_capability(device)[0] == 10
-
-
 def _uses_gluon(*rows: torch.Tensor) -> bool:
     """The Gluon kernels on SM100/SM103 for 2-byte rows starting on 16 bytes whose strides and channel count are
     multiples of 16, which Triton's specialization tells the compiler, so each thread's copy is one 16-byte transfer."""
@@ -434,7 +428,7 @@ def _uses_gluon(*rows: torch.Tensor) -> bool:
         and head.is_cuda
         and all(t.element_size() == 2 and t.data_ptr() % 16 == 0 and t.stride(1) % 16 == 0 for t in rows)
         and head.shape[-1] % 16 == 0
-        and _is_gluon_gpu(head.device)
+        and supports_gluon(head.device)
     )
 
 

@@ -51,6 +51,8 @@ _WITHOUT_PDL = (("use_pdl", False),)
 # quack's launch plan per operand layout (dtypes, contiguous dims, flags), built on its first call: a plan holds no
 # size, as the compiled kernels take every extent at launch, so later calls replay it at any row counts.
 _launch_plans: dict[tuple, object] = {}
+# Holds one entry once a warm-up turned the path off.
+_disabled: list[bool] = []
 
 
 class _Quack(NamedTuple):
@@ -149,11 +151,16 @@ def _configs(capability: tuple[int, int]) -> dict | None:
 
 
 def supports_quack_expert_ffn(device: torch.device, activation: str | None) -> bool:
-    """Whether :func:`expert_ffn` can run here: a CUDA device with pinned configs (SM100/SM103), quack installed and an
-    activation it fuses."""
-    if activation not in EXPERT_FFN_ACTIVATIONS or device.type != "cuda":
+    """Whether :func:`expert_ffn` can run here: a CUDA device with pinned configs (SM100/SM103), quack installed, an
+    activation it fuses, and no warm-up that turned the path off."""
+    if _disabled or activation not in EXPERT_FFN_ACTIVATIONS or device.type != "cuda":
         return False
     return _quack() is not None and _configs(torch.cuda.get_device_capability(device)) is not None
+
+
+def disable_quack_expert_ffn() -> None:
+    """The path off for the rest of the process, for a GPU that cannot build its kernels."""
+    _disabled.append(True)
 
 
 def _layout(tensor: torch.Tensor | None) -> tuple | None:
