@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """Which EP layers latch the quack expert FFN: expert tensor parallelism keeps the torch path, as its sharded FFN (a
-partial down projection and routing-weight gradient per shard, summed outside) has no quack test."""
+partial down projection and routing-weight gradient per shard, summed outside) has no quack test. Which receives take
+its MXFP8 operands: only with the knob latched, and from the rows-per-expert threshold, a sync-free receive judged by
+its agreed capacity."""
 
 from types import SimpleNamespace
 
@@ -25,6 +27,24 @@ def test_expert_tensor_parallelism_keeps_the_torch_path(monkeypatch, expert_tp_s
     monkeypatch.setattr(compute, "EXPERT_FFN_ENABLED", True)
     monkeypatch.setattr(compute, "supports_quack_expert_ffn", lambda device, activation: True)
     assert _layer(expert_tp_size)._takes_quack_expert_ffn(torch.device("cuda"), torch.bfloat16) is takes
+
+
+@pytest.mark.parametrize(
+    ("latched", "recv_counts", "valid_rows", "takes"),
+    [
+        (True, (64,) * 16, None, True),  # 64 slots per expert, at the threshold
+        (True, (64,) * 15 + (63,), None, False),  # one slot short
+        (False, (640,) * 16, None, False),  # the knob off
+        (True, None, torch.tensor([1]), True),  # sync-free: a 256-row capacity x top-4 over 16 experts is 64
+    ],
+)
+def test_mxfp8_takes_receives_from_the_rows_threshold(monkeypatch, latched, recv_counts, valid_rows, takes):
+    monkeypatch.setattr(compute, "EXPERT_FFN_MXFP8_MIN_ROWS", 64)
+    layer = _layer(1)
+    layer._quack_expert_mxfp8 = latched
+    layer.experts_per_rank, layer.ep_size = 16, 8
+    experts = torch.zeros((8 * 256 if valid_rows is not None else 256, 4), dtype=torch.long)
+    assert layer._runs_mxfp8(experts, recv_counts, valid_rows) is takes
 
 
 if __name__ == "__main__":
