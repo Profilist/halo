@@ -23,6 +23,11 @@ _TOOLKIT_DEFAULTS = {
     # Upstream's True reads a device scalar back per micro-batch (stalling the launch queue, every rank waiting on the
     # slowest) and logs a running average in place of a NaN.
     "logging_nan_inf_filter": (False, None),
+    # Upstream's False shuts the workers down inside the step whose batch fetch exhausts the loader (accelerate fetches
+    # one batch ahead), a ~0.3 s stall on a run's last step when it reads its dataset to the end. Map-style datasets
+    # reseed in the main process's sampler and datasets' IterableDataset shares its epoch with persistent workers, so
+    # each epoch reads as before. torch refuses persistent workers without workers, hence the guard.
+    "dataloader_persistent_workers": (True, lambda values: (values.get("dataloader_num_workers") or 0) > 0),
 }
 
 # (name, key) -> (value, guard): merged into the dict the config gives, never over a key; a JSON file path stays whole.

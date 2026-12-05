@@ -193,7 +193,7 @@ imports torch, `halo.env` and `halo.runtime`, and no parallelism implementation.
 
 ```text
 YAML config
-   │  HaloArgumentParser: toolkit defaults (use_liger_kernel, bf16, logging_nan_inf_filter, non_blocking)
+   │  HaloArgumentParser: toolkit defaults (use_liger_kernel, bf16, logging_nan_inf_filter, non_blocking, persistent workers)
    ▼
 ParallelismConfig  ── validate mode, build process groups
    │

@@ -90,7 +90,7 @@ halo launch sft my-run.yaml -n 8 --learning_rate=1e-5 --max_length=32000
 
 ## Defaults Halo changes
 
-The parser applies four defaults that differ from upstream, each only when your
+The parser applies five defaults that differ from upstream, each only when your
 YAML and command line leave the field unset:
 
 - `bf16: true`. It also switches to the memory-saving `AdamWBF16` optimizer
@@ -101,6 +101,10 @@ YAML and command line leave the field unset:
   in place of a NaN, which hides the step where a run diverged.
 - `accelerator_config: {non_blocking: true}` while batches are pinned, so a batch
   copies to the GPU without waiting for the queued kernels.
+- `dataloader_persistent_workers: true` wherever `dataloader_num_workers` is
+  above 0. Otherwise the step that reads the dataset's last batch also shuts the
+  workers down, a ~0.3 s stall on the last step of a run that reads its dataset
+  to the end.
 
 The trainers also never apply an optimizer step whose gradient norm is NaN or
 inf: the step is skipped with a warning and training goes on. More than

@@ -276,6 +276,7 @@ These configs come from [TRL](https://huggingface.co/docs/trl) and are used dire
 | `bf16` | `bool \| None` | `True` | Toolkit default `True` (TRL leaves it `None`); yields to an explicitly-enabled `fp16`. Applied before the config is built, so `mixed_precision` follows it. |
 | `use_liger_kernel` | `bool` | `True` | Liger Triton kernels. Toolkit default `True` (TRL default `False`). |
 | `logging_nan_inf_filter` | `bool` | `False` | Toolkit default `False` (upstream `True`). Upstream's filter reads the loss scalar back to the host on **every** micro-batch — `gradient_accumulation_steps` stalls per optimizer step, and at large world size every rank then waits on the slowest — and replaces a NaN/Inf loss with the running average, hiding a diverged run from its own loss curve. |
+| `dataloader_persistent_workers` | `bool` | `True` with workers | Toolkit default `True` whenever `dataloader_num_workers` is above 0 (upstream `False`; torch refuses persistent workers without workers). Non-persistent workers shut down inside the step whose batch fetch exhausts the loader, since accelerate fetches one batch ahead: ~0.3 s on the last step of every reference run that reads its dataset to the end (8192x6, 1024x32, 16384x3, 32768x1). A map-style split reseeds in the main process's sampler, and datasets' `IterableDataset` shares its epoch with persistent workers, so each epoch reads as before. |
 | `accelerator_config` | `dict \| str \| None` | `{non_blocking: true}` with pinned batches | Toolkit default for one key: `non_blocking: true` whenever `dataloader_pin_memory` is not `false` and `use_cpu` is off, merged into a dict the config gives and never over a key it sets (a JSON file path is left whole), so a pinned batch copies to the device behind the queued kernels instead of waiting for them (Qwen3-8B CP2 +11.4%, FSDP2 flat; 8× B300, 1.2.0, two rounds). |
 
 ### DPOConfig — `DistributedDPOTrainer` ([TRL docs](https://huggingface.co/docs/trl/dpo_trainer#trl.DPOConfig))
@@ -777,8 +778,9 @@ These extend `CommonScriptArguments` with minimal additions:
 ## YAML shape
 
 A config is the method's fields plus any `TrainingArguments` field. `bf16: true`,
-`use_liger_kernel: true`, `logging_nan_inf_filter: false` and, with pinned batches,
-`accelerator_config.non_blocking: true` are toolkit defaults and need not be written.
+`use_liger_kernel: true`, `logging_nan_inf_filter: false`, with pinned batches
+`accelerator_config.non_blocking: true` and, with loader workers, `dataloader_persistent_workers: true` are toolkit
+defaults and need not be written.
 
 ```yaml
 model_name_or_path: "meta-llama/Llama-3.1-8B-Instruct"
