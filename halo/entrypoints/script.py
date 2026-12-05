@@ -17,6 +17,7 @@ from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
 from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
+from halo.callbacks.recompute_plan import build_recompute_plan_callback
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
     parallelism_config_from_args,
@@ -35,6 +36,7 @@ from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
+from halo.models.recompute_plan import uses_recompute_plan
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
@@ -218,7 +220,8 @@ def configure_balancing_and_build_callbacks(
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
-    the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator.
+    the callback roster, the checkpointing plan last (``gradient_checkpointing_plan: auto``, else the recompute plan
+    under ``HALO_RECOMPUTE_PLAN``). ``packed_rows`` and ``multimodal_rows`` describe the collator.
     ``teacher_is_student_checkpoint`` warns on a resolved bias update, ``auto`` included."""
     balancing_mode = configure_moe_balancing(
         args,
@@ -249,6 +252,12 @@ def configure_balancing_and_build_callbacks(
                 multimodal_rows=multimodal_rows,
             )
         )
+    elif uses_recompute_plan():
+        recompute_plan = build_recompute_plan_callback(
+            training_config, model, context.parallelism_config, context.trainer_cls
+        )
+        if recompute_plan is not None:
+            callbacks.append(recompute_plan)
     return callbacks
 
 

@@ -1,8 +1,8 @@
 """Recompute scopes shared by an activation checkpoint's two passes, and the gradient-checkpointing enable that
-installs them. A scope makes the pass count an exact recompute signal and lets a layer replay first-pass results or
-skip a product whose value the recompute's backward never reads. Also the input a reentrant checkpoint needs for its
-layer's trainable parameters to take a gradient, and the forward replacement that keeps a transformers layer
-checkpointing."""
+installs them. A scope makes the pass count an exact recompute signal and lets a layer replay first-pass results, keep
+what its recompute plan names, or skip a product whose value the recompute's backward never reads. Also the input a
+reentrant checkpoint needs for its layer's trainable parameters to take a gradient, and the forward replacement that
+keeps a transformers layer checkpointing."""
 
 from __future__ import annotations
 
@@ -34,14 +34,56 @@ def _stack() -> list[RecomputeScope]:
     return stack
 
 
+class RecomputeReading:
+    """What one layer's checkpoint showed over a measured step: the most tokens its first pass took, and over the
+    first pass that held the most, the bytes its keep sites offered and the FLOPs its recompute spends rebuilding
+    them."""
+
+    __slots__ = ("tokens", "keep_bytes", "keep_flops")
+
+    def __init__(self):
+        self.tokens = 0
+        self.keep_bytes = 0
+        self.keep_flops = 0
+
+
+class LayerRecompute:
+    """A checkpointed layer's recompute plan: whether its first pass keeps what its keep sites offer for the recompute,
+    and, while a plan measures, the reading its passes fill."""
+
+    __slots__ = ("keeps", "reading")
+
+    def __init__(self):
+        self.keeps = False
+        self.reading: RecomputeReading | None = None
+
+
+def layer_recompute(module: nn.Module) -> LayerRecompute:
+    """``module``'s plan state, made on first use; its recompute scopes read it at each checkpoint call."""
+    state = getattr(module, "_layer_recompute", None)
+    if state is None:
+        state = module._layer_recompute = LayerRecompute()
+    return state
+
+
 class RecomputeScope:
     """``slot(owner, name)`` hands out that owner's cache dict in call order within the pass: the first pass creates
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
-    several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
+    several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled. ``layer`` is the
+    checkpointed layer's plan state, where its checkpoint function installed one."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "_original_pass_grad")
+    __slots__ = (
+        "_slots",
+        "_cursors",
+        "_pass",
+        "grad_enabled",
+        "_original_pass_grad",
+        "layer",
+        "_keep_bytes",
+        "_keep_flops",
+    )
 
-    def __init__(self):
+    def __init__(self, layer: LayerRecompute | None = None):
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
@@ -49,6 +91,9 @@ class RecomputeScope:
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
         self._original_pass_grad = False
+        self.layer = layer
+        self._keep_bytes = 0
+        self._keep_flops = 0
 
     @property
     def is_recompute(self) -> bool:
@@ -81,6 +126,17 @@ class RecomputeScope:
         first pass, whose results its backward graph reads)."""
         return [value for slots in self._slots.values() for slot in slots for value in slot.values()]
 
+    def measuring(self) -> RecomputeReading | None:
+        """The reading a grad-driven first pass fills while its layer's plan measures, else None."""
+        layer = self.layer
+        if layer is None or layer.reading is None or self.is_recompute or not self.grad_enabled:
+            return None
+        return layer.reading
+
+    def note_keep(self, nbytes: int, flops: int) -> None:
+        self._keep_bytes += nbytes
+        self._keep_flops += flops
+
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
         if self._pass == 1:
@@ -91,6 +147,9 @@ class RecomputeScope:
 
     def __exit__(self, *exc_info) -> bool:
         _stack().pop()
+        reading = self.measuring()
+        if reading is not None and self._keep_bytes > reading.keep_bytes:
+            reading.keep_bytes, reading.keep_flops = self._keep_bytes, self._keep_flops
         # The last pass that reads the slots; the reentrant checkpoint keeps this scope until the loss is dropped, and
         # with it every layer's replay cache, DeepEP receive buffers included.
         if self.is_recompute:
@@ -123,9 +182,67 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
+class RecomputeKeep:
+    """A keep site's view of the pass it runs in. ``kept`` is what the first pass held, in the recompute of a layer that
+    keeps; ``holding`` is whether this first pass holds what it hands :meth:`hold`."""
+
+    __slots__ = ("kept", "holding", "_slot", "_scope")
+
+    def __init__(
+        self,
+        kept: object = None,
+        holding: bool = False,
+        slot: dict | None = None,
+        scope: RecomputeScope | None = None,
+    ):
+        self.kept = kept
+        self.holding = holding
+        self._slot = slot
+        self._scope = scope
+
+    @property
+    def first_pass(self) -> bool:
+        """Whether this is a first pass, whose :meth:`hold` counts or keeps."""
+        return self._scope is not None
+
+    def hold(self, value: object, *, nbytes: int, flops: int) -> None:
+        """In a first pass: ``value`` (what the site would otherwise rebuild in the recompute, ``nbytes`` of it, costing
+        the recompute ``flops``) is held where the layer keeps, and counted where its plan measures."""
+        if self._scope is None:
+            return
+        if self._scope.measuring() is not None:
+            self._scope.note_keep(nbytes, flops)
+        if self.holding:
+            self._slot["value"] = value
+
+
+_inert_keep = RecomputeKeep()
+
+
+def recompute_keep(owner: object) -> RecomputeKeep:
+    """The keep of ``owner``'s call in a grad-driven reentrant checkpoint of a planned layer, whose recompute builds the
+    graph backward walks and may take a held value in place of computing it. Takes a slot in both passes, so a site
+    calls it once per call, in the first pass and the recompute alike. Outside such a scope nothing is kept."""
+    scope = active_recompute_scope()
+    if scope is None or scope.layer is None or not scope.is_reentrant:
+        return _inert_keep
+    slot = scope.slot(owner, "keep")
+    if scope.is_recompute:
+        return RecomputeKeep(kept=slot.pop("value", None))
+    return RecomputeKeep(holding=scope.layer.keeps, slot=slot, scope=scope)
+
+
+def _linear_backward(ctx, grad):
+    """A bias-free linear's input and weight gradients, as autograd's matmul backward computes them."""
+    hidden_states, weight = ctx.saved_tensors
+    grad = grad.reshape(-1, grad.shape[-1])
+    grad_input = grad.mm(weight).view(hidden_states.shape) if ctx.needs_input_grad[0] else None
+    grad_weight = grad.t().mm(hidden_states.reshape(-1, hidden_states.shape[-1])) if ctx.needs_input_grad[1] else None
+    return grad_input, grad_weight
+
+
 class _GraphOnlyLinear(torch.autograd.Function):
-    """A bias-free linear's backward, as autograd's matmul backward computes it, under an unwritten tensor standing in
-    for its output."""
+    """A bias-free linear's backward under an unwritten tensor standing in for its output."""
 
     @staticmethod
     def forward(ctx, hidden_states, weight):
@@ -136,13 +253,21 @@ class _GraphOnlyLinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        hidden_states, weight = ctx.saved_tensors
-        grad = grad.reshape(-1, grad.shape[-1])
-        grad_input = grad.mm(weight).view(hidden_states.shape) if ctx.needs_input_grad[0] else None
-        grad_weight = (
-            grad.t().mm(hidden_states.reshape(-1, hidden_states.shape[-1])) if ctx.needs_input_grad[1] else None
-        )
-        return grad_input, grad_weight
+        return _linear_backward(ctx, grad)
+
+
+class _ReplayedLinear(torch.autograd.Function):
+    """A bias-free linear's backward under the output its first pass computed."""
+
+    @staticmethod
+    def forward(ctx, hidden_states, weight, output):
+        ctx.save_for_backward(hidden_states, weight)
+        return output
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        return *_linear_backward(ctx, grad), None
 
 
 class _GraphOnlySum(torch.autograd.Function):
@@ -163,17 +288,27 @@ def _in_reentrant_recompute() -> bool:
     return scope is not None and scope.is_recompute and scope.is_reentrant
 
 
-def _projects_graph_only(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
-    """Autocast, or operands of two dtypes, would have the product cast them, which the graph-only backward multiplies
-    as stored."""
+def is_plain_projection(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Whether ``linear(hidden_states)`` is one bias-free, hook-free ``nn.Linear`` product of operands as stored, whose
+    backward :func:`replayed_projection` and the graph-only output projection rebuild: autocast, or operands of two
+    dtypes, would have the product cast them."""
     return (
-        _in_reentrant_recompute()
-        and type(linear).forward is nn.Linear.forward
+        type(linear).forward is nn.Linear.forward
         and linear.bias is None
-        and not (linear._forward_hooks or linear._forward_pre_hooks)
+        and not (linear._forward_hooks or linear._forward_pre_hooks or getattr(linear, "_hf_hook", None))
         and hidden_states.dtype == linear.weight.dtype
         and not torch.is_autocast_enabled(hidden_states.device.type)
     )
+
+
+def replayed_projection(linear: nn.Linear, hidden_states: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    """``output``, a first pass's ``linear(hidden_states)`` for a :func:`is_plain_projection` linear, carrying the
+    product's backward in a recompute that keeps it."""
+    return _ReplayedLinear.apply(hidden_states, linear.weight, output)
+
+
+def _projects_graph_only(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
+    return _in_reentrant_recompute() and is_plain_projection(linear, hidden_states)
 
 
 def output_projection(linear: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -210,14 +345,18 @@ def output_sum(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
     return first + second
 
 
-def scoped_checkpoint_func(inner: Callable) -> Callable:
-    """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
+def scoped_checkpoint_func(inner: Callable, layer: LayerRecompute | None = None) -> Callable:
+    """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all.
+    ``layer`` is the checkpointed layer's plan state, which each call's scope reads."""
     if getattr(inner, "_ep_scoped", False):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        scope = RecomputeScope()
+        scope = RecomputeScope(layer)
+        reading = scope.measuring()
+        if reading is not None and args and isinstance(args[0], torch.Tensor):
+            reading.tokens = max(reading.tokens, args[0].numel() // max(args[0].shape[-1], 1))
 
         def in_scope(*call_args, **call_kwargs):
             with scope:
@@ -238,7 +377,7 @@ def install_recompute_scopes(model) -> int:
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        scoped = scoped_checkpoint_func(inner)
+        scoped = scoped_checkpoint_func(inner, layer_recompute(module))
         if admits_checkpoint_graphs(module) and not _declares_non_reentrant(scoped):
             scoped = graphed_checkpoint_func(module, scoped)
         module._gradient_checkpointing_func = scoped

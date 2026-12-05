@@ -1,0 +1,274 @@
+"""The recompute plan: which layers keep (FLOPs per byte against the measured budget), the keep a reentrant
+checkpoint's two passes share (held in the first, replayed in the recompute, the same gradients), what a measured step
+records, the replayed projection's backward, and the callback's world agreement, refusal on an off-shape step and its
+check that turns every keep off."""
+
+import functools
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
+
+from halo.callbacks import recompute_plan as plan_callback
+from halo.callbacks.gradient_checkpointing_plan import MemoryReader
+from halo.callbacks.recompute_plan import RecomputePlanCallback, resolve_recompute_plan_refusal
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.models.gradient_checkpointing import (
+    RecomputeReading,
+    is_plain_projection,
+    layer_recompute,
+    recompute_keep,
+    replayed_projection,
+    scoped_checkpoint_func,
+)
+from halo.models.recompute_plan import (
+    LayerKeepReading,
+    StepMemoryPeaks,
+    is_over_check_headroom,
+    resolve_allowed_allocated_bytes,
+    resolve_keep_budget_bytes,
+    resolve_kept_layers,
+    resolve_plan_margin,
+    resolve_predicted_peak_bytes,
+)
+from tests.common.gloo import run_gloo_ranks
+
+WIDTH = 16
+
+
+def _peaks(**changes) -> StepMemoryPeaks:
+    values = {"total": 1000, "non_torch": 100, "peak": 400, "backward_peak": 380, "reserved_peak": 500}
+    return StepMemoryPeaks(**{**values, **changes})
+
+
+def test_the_budget_is_the_device_net_of_margin_and_outside_memory_scaled_by_the_reserve_ratio():
+    peaks = _peaks()
+    # (1000 * 0.9 - 100) * 400 / 500 = 640 allocated, 640 - 380 for the keeps.
+    assert resolve_allowed_allocated_bytes(peaks, 0.1) == 640
+    assert resolve_keep_budget_bytes(peaks, 0.1) == 260
+    assert resolve_keep_budget_bytes(_peaks(non_torch=300), 0.1) == 100  # (600 * 0.8) - 380
+    # A step whose own peak passes the allowed bytes keeps nothing, even with room before its optimizer step.
+    assert resolve_keep_budget_bytes(_peaks(peak=850, backward_peak=300, reserved_peak=850), 0.1) == 0
+    assert resolve_predicted_peak_bytes(peaks, 50) == 430
+    assert resolve_predicted_peak_bytes(_peaks(peak=500), 50) == 500
+
+
+def test_layers_keep_by_flops_per_byte_then_order_filling_what_fits():
+    readings = [
+        LayerKeepReading(0, 100, 100),  # 1 per byte
+        LayerKeepReading(1, 100, 100),  # 1 per byte, after layer 0
+        LayerKeepReading(2, 30, 300),  # 10 per byte: first
+        LayerKeepReading(3, 0, 0),  # offers nothing
+        LayerKeepReading(4, 150, 1500),  # 10 per byte, after layer 2
+    ]
+    assert resolve_kept_layers(readings, 1000) == [0, 1, 2, 4]
+    assert resolve_kept_layers(readings, 280) == [0, 2, 4]  # layer 1 no longer fits after 2, 4 and 0
+    assert resolve_kept_layers(readings, 179) == [0, 2]  # 4 does not fit beside 2, and a 100-byte layer still does
+    assert resolve_kept_layers(readings, 0) == []
+
+
+def test_the_check_trips_in_the_last_half_of_the_margin():
+    assert not is_over_check_headroom(800, 100, 1000, 0.2)
+    assert is_over_check_headroom(801, 100, 1000, 0.2)
+
+
+def test_the_margin_is_a_device_share(monkeypatch):
+    monkeypatch.delenv("HALO_RECOMPUTE_PLAN_MARGIN", raising=False)
+    assert resolve_plan_margin() == 0.10
+    monkeypatch.setenv("HALO_RECOMPUTE_PLAN_MARGIN", "1.5")
+    with pytest.raises(ValueError, match="device share"):
+        resolve_plan_margin()
+
+
+class _Layer(nn.Module):
+    """A layer whose middle product is a keep site, counting the products its passes compute."""
+
+    def __init__(self):
+        super().__init__()
+        self.first = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.second = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.products = 0
+        self.replays = 0
+
+    def forward(self, hidden):
+        keep = recompute_keep(self)
+        if keep.kept is not None:
+            self.replays += 1
+            middle = replayed_projection(self.first, hidden, keep.kept)
+        else:
+            self.products += 1
+            middle = self.first(hidden)
+            keep.hold(middle, nbytes=middle.numel() * middle.element_size(), flops=7)
+        return self.second(torch.relu(middle))
+
+
+def _run(layer: _Layer, hidden: torch.Tensor, *, reentrant: bool = True, keeps: bool = False, measure: bool = False):
+    state = layer_recompute(layer)
+    state.keeps = keeps
+    state.reading = RecomputeReading() if measure else None
+    function = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=reentrant), state)
+    layer.zero_grad(set_to_none=True)
+    layer.products = layer.replays = 0
+    x = hidden.detach().requires_grad_(True)
+    output = function(layer.forward, x)
+    output.square().sum().backward()
+    return output.detach(), x.grad, [p.grad.clone() for p in layer.parameters()], state.reading
+
+
+def test_a_kept_product_is_replayed_in_the_recompute_with_the_full_recompute_gradients():
+    torch.manual_seed(0)
+    layer, hidden = _Layer(), torch.randn(3, 5, WIDTH)
+    full = _run(layer, hidden)
+    assert (layer.products, layer.replays) == (2, 0)
+    kept = _run(layer, hidden, keeps=True)
+    assert (layer.products, layer.replays) == (1, 1)
+    torch.testing.assert_close(kept[0], full[0], rtol=0, atol=0)
+    torch.testing.assert_close(kept[1], full[1])
+    for got, want in zip(kept[2], full[2], strict=True):
+        torch.testing.assert_close(got, want)
+
+
+def test_the_non_reentrant_checkpoint_and_a_no_grad_forward_keep_nothing():
+    torch.manual_seed(0)
+    layer, hidden = _Layer(), torch.randn(2, 4, WIDTH)
+    _run(layer, hidden, reentrant=False, keeps=True)
+    assert (layer.products, layer.replays) == (2, 0)
+    state = layer_recompute(layer)
+    with torch.no_grad():
+        scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True), state)(layer.forward, hidden)
+    assert layer.products == 3 and layer.replays == 0
+
+
+def test_a_measured_step_records_tokens_and_what_the_first_pass_offers_without_keeping():
+    torch.manual_seed(0)
+    layer, hidden = _Layer(), torch.randn(3, 5, WIDTH)
+    reading = _run(layer, hidden, measure=True)[3]
+    assert (reading.tokens, reading.keep_bytes, reading.keep_flops) == (15, 15 * WIDTH * 4, 7)
+    assert (layer.products, layer.replays) == (2, 0)  # measuring keeps nothing
+
+
+def test_the_replayed_projection_carries_the_linears_gradients():
+    torch.manual_seed(0)
+    linear = nn.Linear(WIDTH, 2 * WIDTH, bias=False).double()
+    hidden = torch.randn(2, 3, WIDTH, dtype=torch.float64, requires_grad=True)
+    upstream = torch.randn(2, 3, 2 * WIDTH, dtype=torch.float64)
+    linear(hidden).backward(upstream)
+    want = hidden.grad.clone(), linear.weight.grad.clone()
+    hidden.grad, linear.weight.grad = None, None
+    with torch.no_grad():
+        output = linear(hidden)
+    replayed_projection(linear, hidden, output).backward(upstream)
+    torch.testing.assert_close(hidden.grad, want[0])
+    torch.testing.assert_close(linear.weight.grad, want[1])
+    assert is_plain_projection(linear, hidden)
+    assert not is_plain_projection(nn.Linear(WIDTH, WIDTH).double(), hidden)  # a bias
+    assert not is_plain_projection(linear, hidden.float())  # operands of two dtypes
+
+
+def _training_config(**changes):
+    values = {
+        "gradient_checkpointing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": True},
+        "torch_compile": False,
+        "auto_find_batch_size": False,
+        "max_length": 512,
+        "per_device_train_batch_size": 2,
+    }
+    return SimpleNamespace(**{**values, **changes})
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"gradient_checkpointing": False}, "checkpointing is off"),
+        ({"torch_compile": True}, "torch_compile"),
+        ({"auto_find_batch_size": True}, "auto_find_batch_size"),
+        ({"gradient_checkpointing_kwargs": {"offload": True}}, "offload"),
+        ({"gradient_checkpointing_kwargs": {"every_n_layers": 2}}, "every_n_layers"),
+        ({"max_length": None}, "max_length"),
+    ],
+)
+def test_a_run_the_plan_cannot_price_takes_none(monkeypatch, change, reason):
+    monkeypatch.setattr(plan_callback.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(plan_callback, "named_ep_layers", lambda _model: [("layers.1.mixer", None)])
+    trainer = SimpleNamespace(SYNCS_TO_EXTERNAL_GENERATOR=False)
+    parallelism, model = ParallelismConfig(), _model()
+    assert resolve_recompute_plan_refusal(_training_config(), model, parallelism, trainer) is None
+    assert reason in resolve_recompute_plan_refusal(_training_config(**change), model, parallelism, trainer)
+
+
+def _model(**config) -> nn.Module:
+    model = nn.Linear(2, 2)
+    model.config = SimpleNamespace(num_hidden_layers=4, **config)
+    return model
+
+
+def test_a_run_with_no_recompute_scope_or_with_looped_layers_takes_none(monkeypatch):
+    """Without an EP layer nothing installs the scopes the plan measures; a looped layer holds a keep per pass."""
+    monkeypatch.setattr(plan_callback.torch.cuda, "is_available", lambda: True)
+    trainer, parallelism = SimpleNamespace(SYNCS_TO_EXTERNAL_GENERATOR=False), ParallelismConfig()
+    assert "no EP layer" in resolve_recompute_plan_refusal(_training_config(), _model(), parallelism, trainer)
+    monkeypatch.setattr(plan_callback, "named_ep_layers", lambda _model: [("layers.1.mixer", None)])
+    looped = _model(loop_num_passes=2, loop_layer_index_start=1, loop_layer_index_end=3)
+    assert "looped layer" in resolve_recompute_plan_refusal(_training_config(), looped, parallelism, trainer)
+
+
+LAYERS = 4
+GIB = 2**30
+
+
+def _reader(peak: int, reserved: int, non_torch: int) -> MemoryReader:
+    return MemoryReader(lambda: 0, lambda: peak, lambda: reserved, lambda: None, lambda: non_torch)
+
+
+def _callback_worker(rank: int, out_dir: str, case: str):
+    layers = [nn.Linear(2, 2) for _ in range(LAYERS)]
+    plan_callback.plan_layers = lambda _model: layers
+    reader = _reader(peak=40 * GIB, reserved=50 * GIB, non_torch=4 * GIB)
+    callback = RecomputePlanCallback(expected_tokens=1024, total_device_bytes=100 * GIB, margin=0.1, reader=reader)
+    state = SimpleNamespace(global_step=0)
+    for step in (1, 2):
+        callback.on_step_begin(None, state, None, model=None)
+        if step == 2:
+            for index, layer in enumerate(layers):
+                reading = layer_recompute(layer).reading
+                reading.tokens = 1024 if not (case == "off_shape" and rank == 1 and index == 2) else 512
+                # Rank 1 routes more rows into layer 1; layer 3 offers the most FLOPs per byte.
+                reading.keep_bytes = (8 + 6 * rank * (index == 1)) * GIB
+                reading.keep_flops = (10 if index == 3 else 1) * reading.keep_bytes
+        callback.on_pre_optimizer_step(None, state, None)
+        callback.on_step_end(None, state, None)
+    planned = [layer_recompute(layer).keeps for layer in layers]
+    held = []
+    # Steps 3 to 5: within the margin's first half, then rank 1's reserve grows into its last half at step 5.
+    for reserved in (70, 80, 92 if case == "check" else 80):
+        callback.reader = _reader(peak=60 * GIB, reserved=(reserved if rank == 1 else 70) * GIB, non_torch=4 * GIB)
+        callback.on_step_begin(None, state, None, model=None)
+        callback.on_step_end(None, state, None)
+        held.append(any(layer_recompute(layer).keeps for layer in layers))
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
+        json.dump({"planned": planned, "held": held, "kept": callback.kept}, handle)
+
+
+@pytest.mark.parametrize("case", ["plan", "off_shape", "check"])
+def test_the_callback_plans_one_set_for_the_world_and_a_later_step_can_turn_it_off(tmp_path, case):
+    run_gloo_ranks(_callback_worker, 2, str(tmp_path), case)
+    results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
+    assert results[0] == results[1]
+    planned = results[0]["planned"]
+    if case == "off_shape":
+        assert planned == [False] * LAYERS
+        return
+    # Budget (90 - 4) * 40 / 50 - 40 = 28.8 GiB: layer 3 (8 GiB), layer 0 (8), not layer 1 at rank 1's 14, which rank 0
+    # alone (8) would have taken, then layer 2 (8).
+    assert planned == [True, False, True, True]
+    # Checked every step: the plan holds through step 4 and, under the check, every rank drops it at step 5.
+    assert results[0]["held"] == ([True, True, True] if case == "plan" else [True, True, False])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

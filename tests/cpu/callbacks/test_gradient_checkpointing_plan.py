@@ -862,6 +862,7 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "configure_moe_balancing", return_value="none"),
         mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
+        mock.patch.object(script_entry, "build_recompute_plan_callback", return_value=None) as recompute,
     ):
         args = SimpleNamespace(gradient_checkpointing_plan="auto")
         assert configure_balancing_and_build_callbacks(
@@ -872,8 +873,11 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         configure_balancing_and_build_callbacks(args, "config", "model", context)
         assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
         args.gradient_checkpointing_plan = "off"
+        assert recompute.call_count == 0  # auto owns the layers' checkpointing
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
         assert build.call_count == 2
+        # Off, the recompute plan is asked for, and a run it does not take gets none.
+        assert recompute.call_args.args == ("config", "model", context.parallelism_config, _PlainTrainer)
 
 
 class _Stop(Exception):

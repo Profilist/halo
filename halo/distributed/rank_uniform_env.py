@@ -23,6 +23,7 @@ from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.recompute_plan import resolve_plan_margin, uses_recompute_plan
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
@@ -58,6 +59,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
+        "HALO_RECOMPUTE_PLAN": uses_recompute_plan(),
+        "HALO_RECOMPUTE_PLAN_MARGIN": resolve_plan_margin(),
     }
 
 

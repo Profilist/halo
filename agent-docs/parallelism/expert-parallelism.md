@@ -457,6 +457,29 @@ forward calls graph-only in the same recompute: Nemotron-H installs it on the at
 and the adapter's own runs. `test_ep_router_replay.py`, `test_output_projection_recompute.py` and the whole tiny
 Nemotron-H under the scoped checkpoint in `test_nemotron_h_patches.py` hold every gradient to the computing path.
 
+### Recompute keeps
+
+A layer can hand its recompute tensors its first pass already computed. `install_recompute_scopes` gives each
+checkpointed module its plan state (`layer_recompute`), which every scope of that module reads; a keep site calls
+`recompute_keep(owner)` once in each pass, which takes a slot in both, holds the site's tensor in a grad-driven
+reentrant first pass where the layer keeps, and returns it in the recompute, which builds the same backward on it in
+place of the product. The sites:
+
+- the quack expert FFN's up projection (`expert_ffn`'s `preact`), where the recompute already
+  [skips the expert output](#the-recompute-skips-the-expert-output) and so runs that GEMM alone; the routing sort the
+  recompute replays lays the rows out alike;
+- Nemotron-H's Mamba `in_proj` output ([Mamba layers](../models/nemotron-h.md#mamba-layers));
+- FA4's dense output and log-sum-exp (`halo/models/attention/fa4_output_keep.py`): the first pass asks FA4 for the
+  log-sum-exp, and the recompute runs `FlashAttnFunc`'s own backward on the kept pair in place of the forward kernel.
+  Its context layout is FA4's, so it keeps only on flash-attn-4 4.0.0b37, and only plain softmax attention.
+
+The non-reentrant checkpoint, a `no_grad` forward and a CUDA-graph capture keep nothing, and a layer keeps only where
+the [recompute plan](../training-methods/callbacks.md#recomputeplancallback) marked it from a measured step. On one
+B200, a Lightning layer's recompute at 6x8192 takes 1.67 ms to rebuild the 1.0 GB `in_proj` output and 2.78 ms for
+the FA4 forward, whose output and log-sum-exp take 0.41 GB. `test_nemotron_h_recompute_keeps.py` (Lightning's Mamba
+and attention widths) and `test_ep_recompute_keeps.py` (EP=2, through the SFT trainer) hold the loss and every
+gradient to the full recompute bit for bit and count the skipped products.
+
 ### CUDA graphs on short forwards
 
 A forward of at most `HALO_CHECKPOINT_GRAPH_TOKENS` tokens (4,096) is bound by the host's launches. There

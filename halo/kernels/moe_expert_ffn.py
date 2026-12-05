@@ -242,11 +242,16 @@ class _ExpertFFN(torch.autograd.Function):
     backward rebuilds the weighted activation in the down projection's ``dact`` epilogue."""
 
     @staticmethod
-    def forward(ctx, x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width):
+    def forward(
+        ctx, x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width, preact, kept
+    ):
         configs = _configs(torch.cuda.get_device_capability(x.device))
-        preact, postact = _up_projection(
-            x, up_w, a_idx, cu_seqlens, activation, configs, with_activation=not output_unused
-        )
+        if preact is None:
+            preact, postact = _up_projection(
+                x, up_w, a_idx, cu_seqlens, activation, configs, with_activation=not output_unused
+            )
+        if kept is not None:
+            kept["preact"] = preact
         ctx.save_for_backward(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, preact)
         ctx.activation, ctx.configs, ctx.out_width = activation, configs, out_width
         if output_unused:
@@ -292,7 +297,7 @@ class _ExpertFFN(torch.autograd.Function):
             _gemm(grad_preact, up_w.transpose(-2, -1), grad_rows, configs["dgrad"], cu_seqlens_m=cu_seqlens)
             grad_x = gather_reduce_rows(grad_rows, inv_map, out_width=ctx.out_width)
         grad_w = grad_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
-        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None
+        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None, None, None
 
 
 def expert_ffn(
@@ -307,16 +312,23 @@ def expert_ffn(
     *,
     output_unused: bool = False,
     out_width: int | None = None,
+    preact: torch.Tensor | None = None,
+    kept: dict | None = None,
 ) -> torch.Tensor:
     """``out[t] = sum_j w[j] * act(x[t] @ up_w[e_j]) @ down_w[e_j]`` over the sorted slots ``j = inv_map[t, :]`` of
     received row ``t``. ``sorted_token_idx``/``weights`` are the slots' rows and routing weights sorted by expert,
     ``offs`` the int32 group ends, ``up_w``/``down_w`` ``[G, K, M]``/``[G, M, K]``. ``output_unused`` returns ``out``
-    uninitialized and computes only the up projection the backward reads, for a recompute whose combine is replayed.
-    ``out_width`` lays ``out`` and ``x``'s gradient at that row width, zero past ``x``'s, as views of ``x``'s width (see
-    ``gather_reduce_rows``), for a transport that pads its rows."""
+    uninitialized and computes only the up projection the backward reads, for a recompute whose combine is replayed;
+    ``preact``, a first pass's up projection of the same rows, stands in for it there. ``kept``, a dict, receives the
+    up projection under ``"preact"``. ``out_width`` lays ``out`` and ``x``'s gradient at that row width, zero past
+    ``x``'s, as views of ``x``'s width (see ``gather_reduce_rows``), for a transport that pads its rows."""
+    if preact is not None and not output_unused:
+        raise ValueError("expert_ffn replays a first pass's up projection only where the output goes unused.")
     a_idx = sorted_token_idx.to(torch.int32)
     cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
-    return _ExpertFFN.apply(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width)
+    return _ExpertFFN.apply(
+        x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width, preact, kept
+    )
 
 
 def warm_expert_ffn(

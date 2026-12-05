@@ -38,7 +38,7 @@ from halo.kernels.moe_route_sort import (
     warm_route_sort_kernels,
 )
 from halo.kernels.row_sum import warm_row_sum
-from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.gradient_checkpointing import active_recompute_scope, recompute_keep
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -443,11 +443,17 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :func:`expert_ffn`, which gathers the rows itself; the routing weights stay fp32 through the weighted
         combine and the down projection's backward, in the first pass and the recompute alike. Over a padded sort the
-        varlen GEMMs stop at ``offs[-1]`` on the device, and nothing gathers the padding back."""
+        varlen GEMMs stop at ``offs[-1]`` on the device, and nothing gathers the padding back. A layer its recompute plan
+        keeps holds the up projection from the first pass, and the recompute, whose sort lays the rows out alike, skips
+        that GEMM."""
         sorted_token_idx, sorted_weights, _, offs, inv_map, _ = self._sort_routing(
             experts, weights, recv_counts, valid_rows
         )
-        return expert_ffn(
+        output_unused = output_unused and self._supports_output_skip
+        keep = recompute_keep(self)
+        # Only a recompute that leaves the output unused computes the up projection alone, which a kept one replaces.
+        kept = {} if keep.first_pass and self._supports_output_skip else None
+        output = expert_ffn(
             tokens,
             sorted_weights,
             self.up_proj.to(output_dtype),
@@ -456,9 +462,16 @@ class EPExpertComputeMixin:
             offs,
             inv_map,
             self._expert_ffn_activation,
-            output_unused=output_unused and self._supports_output_skip,
+            output_unused=output_unused,
             out_width=self._combine_width(),
+            preact=keep.kept if output_unused else None,
+            kept=kept,
         )
+        if kept:
+            preact = kept["preact"]
+            flops = 2 * preact.numel() * tokens.shape[-1]
+            keep.hold(preact, nbytes=preact.untyped_storage().nbytes(), flops=flops)
+        return output
 
     def _combine_width(self) -> int | None:
         """The row width the combine's transport carries, at which the quack expert FFN lays its output and the

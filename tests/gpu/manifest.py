@@ -675,6 +675,9 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600
     ),
     "models/test_nemotron_h_fused_mlp.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
+    "models/test_nemotron_h_recompute_keeps.py": TestSpec(
+        nproc=1, markers=("gpu", "full", "1gpu", "nemotron"), timeout=600
+    ),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stage_once.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stream_safety.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
@@ -1050,6 +1053,9 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
     "parallelism/ep/test_ep_replicated_spine.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
+    "parallelism/ep/test_ep_recompute_keeps.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
     "parallelism/ep/test_ep_recompute_skips_unused_output.py": TestSpec(

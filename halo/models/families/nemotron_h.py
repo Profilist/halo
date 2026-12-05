@@ -35,9 +35,12 @@ from halo.models.checkpoint_graphs import CollectiveGraphHooks, register_graph_s
 from halo.models.gradient_checkpointing import (
     active_recompute_scope,
     install_output_projection,
+    is_plain_projection,
     output_projection,
     output_sum,
     patch_layer_forward,
+    recompute_keep,
+    replayed_projection,
 )
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
@@ -321,12 +324,26 @@ def _takes_fused_path(mixer: nn.Module, hidden_states: torch.Tensor, cache, atte
     )
 
 
+def _projection(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``in_proj``'s output, which a layer its recompute plan keeps holds from the first pass for the recompute, where
+    a plain projection's backward takes it in place of the product."""
+    keep = recompute_keep(_projection)
+    plain = is_plain_projection(mixer.in_proj, hidden_states)
+    if keep.kept is not None and plain:
+        return replayed_projection(mixer.in_proj, hidden_states, keep.kept)
+    projected = mixer.in_proj(hidden_states)
+    if plain:
+        flops = 2 * projected.numel() * hidden_states.shape[-1]
+        keep.hold(projected, nbytes=projected.untyped_storage().nbytes(), flops=flops)
+    return projected
+
+
 def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """The mixer with its conv and scan as one function, whose backward writes the projection's gradient in place; the
     projections and the norm run as modules, so their adapters and hooks apply. The recompute replays the scan's output
-    and skips the output projection's product."""
+    and skips the output projection's product, and the input projection's where the layer keeps it."""
     batch, length, _ = hidden_states.shape
-    projected = mixer.in_proj(hidden_states)
+    projected = _projection(mixer, hidden_states)
     cache, output = _replay_slot(_fused_forward)
     parameters = (mixer.conv1d.weight, mixer.conv1d.bias, mixer.A_log, mixer.D, mixer.dt_bias)
     scanned, gate = mamba2_conv_scan(
