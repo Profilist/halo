@@ -220,6 +220,30 @@ def test_collection_waits_for_the_capture(device: torch.device) -> None:
     assert node() == "_GraphedCheckpointBackward", "replays after the dropped graph is freed"
 
 
+def test_a_capture_that_raises_keeps_the_eager_checkpoint(device: torch.device) -> None:
+    """An op that fails only under capture refuses the block, which keeps its eager checkpoint instead of failing."""
+    model, _ = _model(device, fsdp=False)
+    block = next(
+        layer for layer in model.model.layers if isinstance(layer.mixer, nemotron_modeling.NemotronHMamba2Mixer)
+    )
+    hidden = torch.randn(1, _TOKENS, _CONFIG["hidden_size"], device=device, dtype=torch.bfloat16, requires_grad=True)
+    in_proj = block.mixer.in_proj.forward
+
+    def in_proj_failing_under_capture(states: torch.Tensor) -> torch.Tensor:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("operation not permitted when stream is capturing")
+        return in_proj(states)
+
+    block.mixer.in_proj.forward = in_proj_failing_under_capture
+    nodes = []
+    for _ in range(3):
+        output = block(hidden)
+        output.float().sum().backward()
+        nodes.append(type(output.grad_fn).__name__)
+    assert nodes == ["CheckpointFunctionBackward"] * 3, nodes
+    assert hidden.grad.isfinite().all()
+
+
 @gpu_test_main(exact_world_size=1, prefix="nemotron_h_checkpoint_graphs")
 def run(ctx):
     apply_nemotron_h_patches()
@@ -232,6 +256,11 @@ def run(ctx):
         )
     record_check(checks, "refused_calls_run_eager", lambda: test_refused_calls_run_eager(ctx.device))
     record_check(checks, "collection_waits_for_the_capture", lambda: test_collection_waits_for_the_capture(ctx.device))
+    record_check(
+        checks,
+        "a_capture_that_raises_keeps_the_eager_checkpoint",
+        lambda: test_a_capture_that_raises_keeps_the_eager_checkpoint(ctx.device),
+    )
     return {"checks": checks, "metrics": {}}
 
 

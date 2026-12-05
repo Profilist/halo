@@ -25,6 +25,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from halo.env import env_flag
+from halo.kernels.gpu_fallback import supports_gluon
 
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
@@ -1726,11 +1727,6 @@ def _persistent_dc_db_kernel(
         mbarrier.invalidate(q_free.index(i))
 
 
-@functools.cache
-def _is_blackwell(device: int | None) -> bool:
-    return torch.cuda.get_device_properties(device).major == 10
-
-
 _GLUON_DTYPES = {torch.bfloat16: gl.bfloat16, torch.float16: gl.float16, torch.float32: gl.float32}
 
 
@@ -1743,8 +1739,7 @@ def supports_chunk_group(device: torch.device, dtype: torch.dtype, chunk: int, h
     """Whether the per-chunk-and-group Gluon kernels take a layer: SM100/SM103 Blackwell, a 16-bit dtype, chunk 128,
     head width 32 or 64 and state 128."""
     return (
-        device.type == "cuda"
-        and _is_blackwell(device.index)
+        supports_gluon(device)
         and dtype in (torch.bfloat16, torch.float16)
         and chunk == _CHUNK
         and head_dim in _HEAD_DIMS

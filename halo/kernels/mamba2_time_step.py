@@ -12,6 +12,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import fence_async_shar
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from halo.env import env_flag
+from halo.kernels.gpu_fallback import supports_gluon
 
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
@@ -170,12 +171,7 @@ def _time_step_kernel(
 
 def supports_gluon_time_step(device: torch.device, chunk: int, heads: int) -> bool:
     """Whether the Gluon time-step kernel takes a layer: SM100/SM103 Blackwell, chunk 128 and heads a multiple of 8."""
-    return (
-        device.type == "cuda"
-        and torch.cuda.get_device_capability(device)[0] == 10
-        and chunk == _CHUNK
-        and heads % _HEADS == 0
-    )
+    return supports_gluon(device) and chunk == _CHUNK and heads % _HEADS == 0
 
 
 def uses_gluon_time_step(dt_raw: torch.Tensor, chunk: int) -> bool:

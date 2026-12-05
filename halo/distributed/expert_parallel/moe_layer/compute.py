@@ -17,6 +17,7 @@ from halo.distributed.expert_parallel.deepep.settings import EP_GATHER_AT_WIRE_W
 from halo.env import env_flag, env_optional_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
+from halo.kernels.gpu_fallback import warm_or_fall_back
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
@@ -24,6 +25,7 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_expert_ffn import (
     EXPERT_FFN_ENABLED,
     EXPERT_FFN_MIN_ROWS_PER_GROUP,
+    disable_quack_expert_ffn,
     expert_ffn,
     supports_quack_expert_ffn,
     warm_expert_ffn,
@@ -219,14 +221,19 @@ class EPExpertComputeMixin:
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if self._quack_expert_ffn:
-                    warm_expert_ffn(
-                        self.experts_per_rank,
-                        hidden,
-                        self._expert_intermediate_width(),
-                        top_k,
-                        self._expert_ffn_activation,
-                        device,
-                        self._combine_width(),
+                    # On a GPU that cannot build its kernels every layer takes the torch path, warmed above.
+                    self._quack_expert_ffn = warm_or_fall_back(
+                        lambda: warm_expert_ffn(
+                            self.experts_per_rank,
+                            hidden,
+                            self._expert_intermediate_width(),
+                            top_k,
+                            self._expert_ffn_activation,
+                            device,
+                            self._combine_width(),
+                        ),
+                        disable_quack_expert_ffn,
+                        "the quack expert FFN",
                     )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)

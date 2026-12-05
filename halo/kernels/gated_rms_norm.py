@@ -16,6 +16,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from halo.env import env_flag
+from halo.kernels.gpu_fallback import supports_gluon
 
 # Rows one forward program normalizes per group. A backward program takes ``_BWD_ROWS`` rows a step for
 # ``_BWD_STEPS`` steps and leaves one fp32 row of weight-gradient partials; its eight live fp32 tiles stay in registers
@@ -239,7 +240,7 @@ def _uses_gluon_backward(dout: torch.Tensor, x: torch.Tensor, gate: torch.Tensor
         and group % 8 == 0
         and triton.next_power_of_2(group) >= 8 * 32 * _BWD_WARPS
         and all(t.element_size() == 2 and t.data_ptr() % 16 == 0 and t.stride(0) % 16 == 0 for t in (dout, x, gate))
-        and torch.cuda.get_device_capability(x.device)[0] == 10
+        and supports_gluon(x.device)
     )
 
 

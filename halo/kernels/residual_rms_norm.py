@@ -17,6 +17,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from halo.env import env_flag
+from halo.kernels.gpu_fallback import supports_gluon
 
 # Backward programs per streaming multiprocessor: each walks a strip of rows and keeps one fp32 row of weight-gradient
 # partials, enough strips in flight to hide each row's loads behind the others'.
@@ -239,7 +240,7 @@ def _uses_gluon(*rows: torch.Tensor) -> bool:
         and head.shape[-1] % 16 == 0
         and block >= 8 * 32 * _warps(block)
         and all(t.element_size() == 2 and t.data_ptr() % 16 == 0 and t.stride(0) % 16 == 0 for t in rows)
-        and torch.cuda.get_device_capability(head.device)[0] == 10
+        and supports_gluon(head.device)
     )
 
 
