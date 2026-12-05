@@ -7,6 +7,7 @@ fp32 registers, its one multiply-add per chunk the only serial step."""
 from __future__ import annotations
 
 import functools
+import itertools
 
 import torch
 import triton
@@ -242,10 +243,11 @@ def _gradient_state_partition(
     acc, acc_ready, acc_free, cumsum_ptr, states_ptr, dfinal_ptr, dstates_ptr, dlast_ptr, dinitial_ptr, batch, head,
     part, parts, chunks, heads,
     CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr, SLICE: gl.constexpr,
-    ACCUMULATORS: gl.constexpr, HAS_DFINAL: gl.constexpr, HAS_DINITIAL: gl.constexpr,
+    ACCUMULATORS: gl.constexpr, HAS_DFINAL: gl.constexpr, HAS_DINITIAL: gl.constexpr, CHUNK_DECAY: gl.constexpr,
 ):  # fmt: skip
-    """Last chunk first, the running gradient in fp32 registers: store the gradient of the state the chunk adds, its
-    share of ``cs_last``'s gradient per state row, then G = the chunk's contribution + exp(cs_last)·G."""
+    """Last chunk first, the running gradient in fp32 registers: store the gradient of the state the chunk adds, where
+    ``CHUNK_DECAY`` its share of ``cs_last``'s gradient per state row, then G = the chunk's contribution +
+    exp(cs_last)·G."""
     tmem_layout: gl.constexpr = TensorMemoryLayout([STATE, SLICE], col_stride=1)
     state_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (STATE, SLICE), tmem_layout, gl.num_warps())
     state = gl.arange(0, STATE, gl.SliceLayout(1, state_layout))
@@ -258,28 +260,31 @@ def _gradient_state_partition(
         running = gl.zeros([STATE, SLICE], gl.float32, state_layout)
     lasts = cumsum_ptr + sequence * (chunks * CHUNK) + CHUNK - 1
     last_chunk = chunks - 1
-    entering = gl.load(states_ptr + ((batch * chunks + last_chunk) * heads + head) * HEAD_DIM * STATE + offsets).to(
-        gl.float32
-    )
+    if CHUNK_DECAY:
+        entering = gl.load(
+            states_ptr + ((batch * chunks + last_chunk) * heads + head) * HEAD_DIM * STATE + offsets
+        ).to(gl.float32)
     last = gl.load(lasts + last_chunk * CHUNK)
     for i in range(chunks):
         c = last_chunk - i
         a = i % ACCUMULATORS
         last_next = gl.load(lasts + gl.maximum(c - 1, 0) * CHUNK)
         state_offset = ((batch * chunks + c) * heads + head) * HEAD_DIM * STATE
-        entering_next = gl.load(states_ptr + state_offset - gl.minimum(c, 1) * heads * HEAD_DIM * STATE + offsets).to(
-            gl.float32
-        )
         gl.store(dstates_ptr + state_offset + offsets, running.to(dstates_ptr.dtype.element_ty))
         decay = gl.exp(last)
-        # Per state row, so no step waits on a reduction across warps; the caller sums the rows.
-        rows_sum = gl.sum(running * entering, 1) * decay
-        gl.store(dlast_ptr + ((sequence * chunks + c) * parts + part) * STATE + state, rows_sum)
+        if CHUNK_DECAY:
+            entering_next = gl.load(
+                states_ptr + state_offset - gl.minimum(c, 1) * heads * HEAD_DIM * STATE + offsets
+            ).to(gl.float32)
+            # Per state row, so no step waits on a reduction across warps; the caller sums the rows.
+            rows_sum = gl.sum(running * entering, 1) * decay
+            gl.store(dlast_ptr + ((sequence * chunks + c) * parts + part) * STATE + state, rows_sum)
+            entering = entering_next
         mbarrier.wait(acc_ready.index(a), (i // ACCUMULATORS) & 1)
         running = acc.index(a).load(state_layout) + decay * running
         _cta_barrier()
         mbarrier.arrive(acc_free.index(a))
-        last, entering = last_next, entering_next
+        last = last_next
     if HAS_DINITIAL:
         gl.store(dinitial_ptr + sequence * HEAD_DIM * STATE + offsets, running)
 
@@ -289,12 +294,12 @@ def _gradient_walk_kernel(
     c_desc, dy_desc, cumsum_ptr, states_ptr, dfinal_ptr, dstates_ptr, dlast_ptr, dinitial_ptr, length, chunks, heads,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
     SLICE: gl.constexpr, BUFFERS: gl.constexpr, HAS_DFINAL: gl.constexpr, HAS_DINITIAL: gl.constexpr,
-    XS_LAYOUT: gl.constexpr, SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr, SCALE_REGS: gl.constexpr,
-    num_warps: gl.constexpr,
+    CHUNK_DECAY: gl.constexpr, XS_LAYOUT: gl.constexpr, SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr,
+    SCALE_REGS: gl.constexpr, num_warps: gl.constexpr,
 ):  # fmt: skip
     """Last chunk first: the gradient of the state each chunk adds (the next chunk's entering state), then that of the
-    state entering it, ``G_c = Cᵀ·(dy∘exp(cs)) + exp(cs_last)·G_{c+1}``, and per state row of this slice its share of
-    ``cs_last``'s gradient ``exp(cs_last)·Σ G_{c+1}∘H_c``. Warp roles as the forward walk's."""
+    state entering it, ``G_c = Cᵀ·(dy∘exp(cs)) + exp(cs_last)·G_{c+1}``, and where ``CHUNK_DECAY`` per state row of
+    this slice its share of ``cs_last``'s gradient ``exp(cs_last)·Σ G_{c+1}∘H_c``. Warp roles as the forward walk's."""
     part = gl.program_id(0)
     head = gl.program_id(1)
     row = gl.program_id(2)
@@ -309,7 +314,7 @@ def _gradient_walk_kernel(
             (_gradient_state_partition, (
                 acc, acc_ready, acc_free, cumsum_ptr, states_ptr, dfinal_ptr, dstates_ptr, dlast_ptr, dinitial_ptr,
                 batch, head, part, gl.num_programs(0), chunks, heads, CHUNK, HEAD_DIM, STATE, SLICE, ACCUMULATORS,
-                HAS_DFINAL, HAS_DINITIAL,
+                HAS_DFINAL, HAS_DINITIAL, CHUNK_DECAY,
             )),
             (_walk_scale_partition, (
                 dy_bufs, dys_bufs, ready, xs_ready, xs_free, cumsum_ptr, batch * heads + head, chunks, CHUNK, BUFFERS,
@@ -421,7 +426,7 @@ def _launch(x, B, state_scale, cumsum, initial_states, chunk, parts):
     return states, final
 
 
-def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts):
+def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts, chunk_decay):
     dy, C = _tma_rows(dy), _tma_rows(C)
     batch, length, heads, head_dim = dy.shape
     groups, state = C.shape[2:]
@@ -430,16 +435,16 @@ def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts):
     fp32 = {"device": dy.device, "dtype": torch.float32}
     # Every reader takes the gradient as a bf16 or fp16 dot operand, so it is stored in that dtype.
     dstates = torch.empty(batch, chunks, heads, head_dim, state, device=dy.device, dtype=dy.dtype)
-    dlast = torch.empty(batch, heads, chunks, parts, state, **fp32)
+    dlast = torch.empty(batch, heads, chunks, parts, state, **fp32) if chunk_decay else None
     dinitial = torch.empty(batch, heads, head_dim, state, **fp32) if has_initial else None
     _gradient_walk_kernel[(parts, heads, batch)](
         _descriptor(C, chunk, state), _descriptor(dy, chunk, slice_), cumsum, states, dfinal, dstates, dlast, dinitial,
         length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
         SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_DFINAL=dfinal is not None, HAS_DINITIAL=has_initial,
-        XS_LAYOUT=_shared_layout((chunk, slice_), dy.dtype), SCALES=_SCALES, ACCUMULATORS=_ACCUMULATORS[slice_],
-        SCALE_REGS=_SCALE_REGS, num_warps=_GRADIENT_WARPS[slice_],
+        CHUNK_DECAY=chunk_decay, XS_LAYOUT=_shared_layout((chunk, slice_), dy.dtype), SCALES=_SCALES,
+        ACCUMULATORS=_ACCUMULATORS[slice_], SCALE_REGS=_SCALE_REGS, num_warps=_GRADIENT_WARPS[slice_],
     )  # fmt: skip
-    return dstates, dlast.view(batch, heads, chunks, parts * state), dinitial
+    return dstates, None if dlast is None else dlast.view(batch, heads, chunks, parts * state), dinitial
 
 
 def _slice_counts(head_dim: int) -> tuple[int, ...]:
@@ -477,15 +482,17 @@ def walk_state_gradients(
     dfinal: torch.Tensor | None,
     has_initial: bool,
     chunk: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    chunk_decay: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """From ``dy [batch, length, heads, head_dim]``, ``C [batch, length, groups, state]``, the time-step kernel's
     ``cumsum``, the forward's entering states and an optional fp32 gradient of the final state: the gradient of the
-    state each chunk adds ``[batch, chunks, heads, head_dim, state]`` in dy's dtype, each chunk's ``cs_last`` gradient
-    in parts per slice and state row ``[batch, heads, chunks, parts * state]`` and, where ``has_initial``, the entering
-    state's gradient, both fp32, where :func:`uses_gradient_walk` holds."""
+    state each chunk adds ``[batch, chunks, heads, head_dim, state]`` in dy's dtype, where ``chunk_decay`` each chunk's
+    ``cs_last`` gradient in parts per slice and state row ``[batch, heads, chunks, parts * state]`` (else None, and the
+    states go unread) and, where ``has_initial``, the entering state's gradient, both fp32, where
+    :func:`uses_gradient_walk` holds."""
     batch, _, heads, head_dim = dy.shape
     parts = _parts(batch, heads, head_dim, dy.device)
-    return _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts)
+    return _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts, chunk_decay)
 
 
 def warm_state_walk(
@@ -508,5 +515,5 @@ def warm_state_walk(
             if _ENABLED:
                 _launch(x, B, vectors, vectors, initial, chunk, parts)
             if _GRADIENT_ENABLED:
-                for dfinal in (None, entering):
-                    _gradient_launch(x, B, vectors, states, dfinal, initial is not None, chunk, parts)
+                for dfinal, chunk_decay in itertools.product((None, entering), (True, False)):
+                    _gradient_launch(x, B, vectors, states, dfinal, initial is not None, chunk, parts, chunk_decay)

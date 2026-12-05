@@ -21,6 +21,7 @@ from halo.kernels.mamba2_chunk_group import (
     group_dcb,
     group_dx_dcb,
     persistent_chunk_out,
+    uses_dc_db_chunk_decay,
     uses_fused_backward,
     uses_group_backward,
     uses_group_forward,
@@ -1233,9 +1234,12 @@ def chunk_scan_backward(
     dy = dy.contiguous()
     dfinal = None if dfinal is None else dfinal.contiguous()
 
-    if uses_gradient_walk(dy, C):
+    walks = uses_gradient_walk(dy, C)
+    # The persistent dC/dB kernel holds each chunk's state gradient and entering state, and takes their dot itself.
+    decay_in_dc_db = walks and uses_group_backward(x, chunk) and uses_dc_db_chunk_decay(x, scan.states)
+    if walks:
         dstates, dlast, dinitial = walk_state_gradients(
-            dy, C, scan.cumsum, scan.states, dfinal, initial_states is not None, chunk
+            dy, C, scan.cumsum, scan.states, dfinal, initial_states is not None, chunk, not decay_in_dc_db
         )
     else:
         dstates = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
@@ -1294,7 +1298,11 @@ def chunk_scan_backward(
                     ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
                     GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
                 )  # fmt: skip
-    if uses_group_backward(x, chunk):
+    if decay_in_dc_db:
+        # The time-step kernel takes the sum of each chunk's parts: one here.
+        dlast = torch.empty(batch, heads, chunks, 1, **fp32)
+        dout_cumsum = group_dc_db(x, B, C, dy, dcb, scan.states, dstates, scan.cumsum, scan.state_scale, dB, dC, dlast)
+    elif uses_group_backward(x, chunk):
         dout_cumsum = group_dc_db(x, B, C, dy, dcb, scan.states, dstates, scan.cumsum, scan.state_scale, dB, dC)
     else:
         dout_cumsum = torch.empty_like(ddt_x)
