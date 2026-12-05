@@ -324,14 +324,15 @@ def _takes_fused_path(mixer: nn.Module, hidden_states: torch.Tensor, cache, atte
     )
 
 
-def _projection(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``in_proj``'s output, which a layer its recompute plan keeps holds from the first pass for the recompute, where
-    a plain projection's backward takes it in place of the product."""
-    keep = recompute_keep(_projection)
-    plain = is_plain_projection(mixer.in_proj, hidden_states)
+def _kept_projection(owner: object, linear: nn.Module, hidden_states: torch.Tensor, unit: str | None = None):
+    """``linear(hidden_states)``, which a planned layer (or its ``unit``) holds from the first pass for the recompute,
+    where a plain projection's backward takes it in place of the product; a measured recompute times the product."""
+    keep = recompute_keep(owner, unit)
+    plain = is_plain_projection(linear, hidden_states)
     if keep.kept is not None and plain:
-        return replayed_projection(mixer.in_proj, hidden_states, keep.kept)
-    projected = mixer.in_proj(hidden_states)
+        return replayed_projection(linear, hidden_states, keep.kept)
+    with keep.timed():
+        projected = linear(hidden_states)
     if plain:
         flops = 2 * projected.numel() * hidden_states.shape[-1]
         keep.hold(projected, nbytes=projected.untyped_storage().nbytes(), flops=flops)
@@ -344,7 +345,7 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
     and skips the output projection's product, the input projection's where the layer keeps it, and the scan's state
     walk where the layer's ``states`` unit keeps the chunk states (planned apart, as they save few FLOPs a byte)."""
     batch, length, _ = hidden_states.shape
-    projected = _projection(mixer, hidden_states)
+    projected = _kept_projection(_fused_forward, mixer.in_proj, hidden_states)
     cache, output = _replay_slot(_fused_forward)
     keep = recompute_keep(mamba2_conv_scan, unit="states")
     parameters = (mixer.conv1d.weight, mixer.conv1d.bias, mixer.A_log, mixer.D, mixer.dt_bias)
@@ -541,7 +542,8 @@ def _takes_relu_squared_kernel(mlp: nn.Module, hidden: torch.Tensor) -> bool:
 
 def _patch_mlp() -> None:
     """The MLP's relu2 (a block's own and a MoE's shared expert) in one kernel each way with torch's bits, where the eager
-    form launches two forward and three backward kernels over the ``[tokens, intermediate]`` plane."""
+    form launches two forward and three backward kernels over the ``[tokens, intermediate]`` plane, and its up
+    projection a keep of the recompute plan."""
     mlp_cls = nemotron_modeling.NemotronHMLP
     original_init = mlp_cls.__init__
 
@@ -552,7 +554,8 @@ def _patch_mlp() -> None:
 
     @functools.wraps(mlp_cls.forward)
     def forward(self, x):
-        hidden = self.up_proj(x)
+        # Its own keep unit: the up projection saves less recompute a byte than the layer's other keeps.
+        hidden = _kept_projection(forward, self.up_proj, x, unit="mlp_up_projection")
         if _takes_relu_squared_kernel(self, hidden):
             return self.down_proj(relu_squared(hidden.reshape(-1, hidden.shape[-1])).view(hidden.shape))
         return self.down_proj(self.act_fn(hidden))

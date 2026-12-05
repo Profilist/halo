@@ -150,7 +150,8 @@ def _with_output_keep(original: Callable, varlen: bool) -> Callable:
     def keeping(*args, **kwargs):
         keep = recompute_keep(keeping)
         if not keep.first_pass and keep.kept is None:
-            return original(*args, **kwargs)
+            with keep.timed():
+                return original(*args, **kwargs)
         call = signature.bind(*args, **kwargs)
         call.apply_defaults()
         arguments = call.arguments
@@ -164,9 +165,11 @@ def _with_output_keep(original: Callable, varlen: bool) -> Callable:
                     f"(output {tuple(out.shape)}), so the recompute took another path than its first pass."
                 )
             attributes, saved_after = _replay_layout(arguments, varlen)
-            return _ReplayedAttention.apply(
+            out, lse = _ReplayedAttention.apply(
                 function, attributes, saved_after, arguments["q"], arguments["k"], arguments["v"], out, lse
             )
+            # As the entry point returns: the log-sum-exp only where the caller asked for it.
+            return out, (lse if arguments["return_lse"] else None)
         nbytes, flops = _keep_size(arguments, varlen)
         if not keep.holding:
             keep.hold(None, nbytes=nbytes, flops=flops)

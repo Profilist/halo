@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_int
+from halo.env import env_non_negative_int
 from halo.log import warn_once
 from halo.runtime.ranks import is_global_main_process
 
@@ -108,7 +108,7 @@ def register_graph_safe_layer(
 
 
 def graph_tokens() -> int:
-    return env_int("HALO_CHECKPOINT_GRAPH_TOKENS", DEFAULT_GRAPH_TOKENS)
+    return env_non_negative_int("HALO_CHECKPOINT_GRAPH_TOKENS", DEFAULT_GRAPH_TOKENS)
 
 
 def _registration(layer: nn.Module) -> tuple | None:
