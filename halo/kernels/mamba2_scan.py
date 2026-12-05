@@ -34,6 +34,7 @@ from halo.kernels.mamba2_state_walk import (
     walk_state_gradients,
     warm_state_walk,
 )
+from halo.kernels.mamba2_time_step import SOFTPLUS_THRESHOLD, store_time_step_tables, uses_gluon_time_step
 
 _DOT_DTYPES = (torch.bfloat16, torch.float16)
 # The smallest side ``tl.dot`` takes, and the chunks, heads and states the pinned tiles hold.
@@ -47,8 +48,6 @@ MAX_GRID_YZ = 65535
 # forward, which builds every decay-mask factor of the chunk per head.
 _TIME_STEP_HEADS = 16
 _TIME_STEP_FWD_HEADS = 4
-# torch's ``F.softplus`` threshold, above which it returns its input.
-_SOFTPLUS_THRESHOLD = tl.constexpr(20.0)
 # Steps per block of the intra-chunk decay mask, which the time-step kernel stores as per-step, per-block-pair and
 # within-block factors, so the kernels that apply it take no exponential.
 _DECAY_GROUP = 8
@@ -125,7 +124,7 @@ class ScanGradients(NamedTuple):
 
 @triton.jit
 def _softplus(value):
-    return tl.where(value > _SOFTPLUS_THRESHOLD, value, libdevice.log1p(tl.exp(value)))
+    return tl.where(value > SOFTPLUS_THRESHOLD, value, libdevice.log1p(tl.exp(value)))
 
 
 @triton.jit
@@ -1147,12 +1146,18 @@ def chunk_scan_forward(
     blocks = chunk // _DECAY_GROUP
     across = torch.empty(batch, heads, chunks, blocks, blocks, **fp32)
     within = torch.empty(batch, heads, padded, _DECAY_GROUP, **fp32)
-    block_h = min(_TIME_STEP_FWD_HEADS, triton.next_power_of_2(heads))
-    _time_step_fwd_kernel[(chunks, batch, triton.cdiv(heads, block_h))](
-        dt_raw, dt_bias, A, dt, cumsum, to_end, state_scale, into, out_of, across, within, length, chunks, heads,
-        dt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]), HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus,
-        LOG_A=log_a, CHUNK=chunk, GROUP=_DECAY_GROUP, BLOCK_H=block_h, num_warps=4,
-    )  # fmt: skip
+    if uses_gluon_time_step(dt_raw, chunk):
+        store_time_step_tables(
+            dt_raw, dt_bias, A, (dt, cumsum, to_end, state_scale, into, out_of), across, within, dt_limit, softplus,
+            log_a,
+        )  # fmt: skip
+    else:
+        block_h = min(_TIME_STEP_FWD_HEADS, triton.next_power_of_2(heads))
+        _time_step_fwd_kernel[(chunks, batch, triton.cdiv(heads, block_h))](
+            dt_raw, dt_bias, A, dt, cumsum, to_end, state_scale, into, out_of, across, within, length, chunks, heads,
+            dt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]), HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus,
+            LOG_A=log_a, CHUNK=chunk, GROUP=_DECAY_GROUP, BLOCK_H=block_h, num_warps=4,
+        )  # fmt: skip
     group_forward = output is None and uses_group_forward(x, chunk)
     # The Triton output kernel and the separate dx and dCB kernels read C·Bᵀ; the group forward and the fused backward
     # compute their own.
