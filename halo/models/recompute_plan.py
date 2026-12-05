@@ -29,12 +29,13 @@ class StepMemoryPeaks:
 
 @dataclass(frozen=True)
 class LayerKeepReading:
-    """One decoder layer's keep, the world's: the bytes its first pass would hold and the FLOPs its recompute spends
-    rebuilding them."""
+    """One keep entry's reading, the world's: the bytes its first pass would hold, the FLOPs its recompute spends
+    rebuilding them and, where its sites timed the rebuild, the GPU microseconds that took."""
 
     index: int
     nbytes: int
     flops: int
+    microseconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,36 +80,59 @@ def resolve_keep_budget_bytes(peaks: StepMemoryPeaks, margin: float) -> int:
     return max(allowed - peaks.backward_peak, 0)
 
 
-def resolve_kept_layers(readings: list[LayerKeepReading], budget_bytes: int) -> list[int]:
-    """The layers that keep, in decoder order: by the recompute FLOPs a byte saves, most first, then by layer, each
-    taken while the kept bytes fit ``budget_bytes``."""
-    order = sorted((r for r in readings if r.nbytes > 0), key=lambda r: (-r.flops / r.nbytes, r.index))
-    chosen, used = [], 0
-    for reading in order:
+def _keep_order(reading: LayerKeepReading) -> tuple:
+    """Timed entries first, by the recompute time a byte saves, then the untimed by the FLOPs a byte saves, then by
+    index: a measured time prices what FLOPs cannot (a GEMM's shape, a memory-bound rebuild)."""
+    if reading.microseconds > 0:
+        return (0, -reading.microseconds / reading.nbytes, reading.index)
+    return (1, -reading.flops / reading.nbytes, reading.index)
+
+
+def resolve_kept_layers(
+    readings: list[LayerKeepReading], budget_bytes: int, chosen: tuple[int, ...] = ()
+) -> list[int]:
+    """The entries that keep, in index order: ``chosen`` (already kept), then the others in :func:`_keep_order`, each
+    taken while the bytes added past ``chosen`` fit ``budget_bytes``."""
+    kept, used = list(chosen), 0
+    for reading in sorted((r for r in readings if r.nbytes > 0 and r.index not in chosen), key=_keep_order):
         if used + reading.nbytes <= budget_bytes:
-            chosen.append(reading.index)
+            kept.append(reading.index)
             used += reading.nbytes
-    return sorted(chosen)
+    return sorted(kept)
 
 
 def resolve_unchecked_layers(
-    readings: list[LayerUncheckReading], held: dict[int, int], budget_bytes: int
+    readings: list[LayerUncheckReading], held: dict[int, int], budget_bytes: int, chosen: tuple[int, ...] = ()
 ) -> list[int]:
-    """The layers that leave checkpointing off, in decoder order, from what the keeps left of the budget: each adds what
-    its recompute left allocated beyond the bytes ``held[index]`` it already keeps, taken by recompute time a byte
-    saves, most first, then by layer, while the added bytes fit ``budget_bytes``."""
+    """The layers that leave checkpointing off, in decoder order: ``chosen`` (already unchecked), then from what the
+    keeps left of the budget, each adding what its recompute left allocated beyond the bytes ``held[index]`` it
+    already keeps, taken by recompute time a byte saves, most first, then by layer, while the added bytes fit
+    ``budget_bytes``."""
 
     def added(reading: LayerUncheckReading) -> int:
         return max(reading.nbytes - held.get(reading.index, 0), 0)
 
-    candidates = [r for r in readings if r.nbytes > 0 and r.microseconds > 0]
+    candidates = [r for r in readings if r.nbytes > 0 and r.microseconds > 0 and r.index not in chosen]
     order = sorted(candidates, key=lambda r: (-r.microseconds / max(added(r), 1), r.index))
-    chosen, used = [], 0
+    unchecked, used = list(chosen), 0
     for reading in order:
         if used + added(reading) <= budget_bytes:
-            chosen.append(reading.index)
+            unchecked.append(reading.index)
             used += added(reading)
-    return sorted(chosen)
+    return sorted(unchecked)
+
+
+def resolve_second_round_budget_bytes(
+    total: int, non_torch: int, margin: float, reserved_before: int, reserved_after: int, planned_bytes: int
+) -> int:
+    """What a second round may add once the first ran a step: the reserved bytes left under the device net of the
+    margin and the memory outside the allocator, divided by what reserving grew per planned byte (never below 1, as
+    the allocator holds every allocated byte); 0 where the first round planned nothing."""
+    if planned_bytes <= 0:
+        return 0
+    growth = max((reserved_after - reserved_before) / planned_bytes, 1.0)
+    left = int(total * (1 - margin)) - non_torch - reserved_after
+    return max(int(left / growth), 0)
 
 
 def resolve_predicted_peak_bytes(peaks: StepMemoryPeaks, held_bytes: int) -> int:

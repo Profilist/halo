@@ -464,14 +464,17 @@ checkpointed module its plan state (`layer_recompute`), which every scope of tha
 `recompute_keep(owner)` once in each pass, which takes a slot in both, holds the site's tensor in a grad-driven
 reentrant first pass where the layer keeps, and returns it in the recompute, which builds the same backward on it in
 place of the product. A site naming a unit (`recompute_keep(owner, unit=...)`) is planned as an entry of its own
-beside its layer's other keeps (`LayerRecompute.unit`), so a site that saves few FLOPs a byte takes only the memory
-the others leave. The sites:
+beside its layer's other keeps (`LayerRecompute.unit`), so a site that saves less a byte takes only the memory the
+others leave. A site times its rebuild in a measured recompute (`RecomputeKeep.timed`), which the plan ranks by. The
+sites:
 
 - the quack expert FFN's up projection (`expert_ffn`'s `preact`), where the recompute already
   [skips the expert output](#the-recompute-skips-the-expert-output) and so runs that GEMM alone; the routing sort the
   recompute replays lays the rows out alike;
 - Nemotron-H's Mamba `in_proj` output and, as the unit `states`, its scan's chunk states
   ([Mamba layers](../models/nemotron-h.md#mamba-layers));
+- as the unit `mlp_up_projection`, Nemotron-H's MLP up projection: a MoE layer's shared expert, on whichever stream
+  the layer runs it;
 - FA4's output and log-sum-exp (`halo/models/attention/fa4_output_keep.py`): the first pass asks FA4 for the
   log-sum-exp, and the recompute runs `FlashAttnFunc`'s or `FlashAttnVarlenFunc`'s own backward on the kept pair in
   place of the forward kernel; a batch-1 row takes the varlen entry point (`HALO_FA4_VARLEN_OUTPUT_KEEP`). Its

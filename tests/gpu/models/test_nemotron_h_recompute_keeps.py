@@ -19,20 +19,21 @@ from halo.kernels import mamba2_scan
 from halo.models.attention.fa4_output_keep import install_fa4_output_keep
 from halo.models.families import nemotron_h as nemotron_family
 from halo.models.families.nemotron_h import apply_nemotron_h_patches, warm_mamba2_kernels
-from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing, layer_recompute
+from halo.models.gradient_checkpointing import RecomputeReading, enable_scoped_gradient_checkpointing, layer_recompute
 from halo.models.gradient_checkpointing_plan import plan_layers
 from tests.common.harness import gpu_test_main
 from tests.common.rank_log import log
 
 _SEED = 1234
 _BATCH, _LENGTH = 1, 4096
-# Lightning's Mamba and attention widths, one block each.
+# Lightning's Mamba and attention widths, one block each, and an MLP block at its shared expert's width: the class a
+# MoE layer's shared expert runs.
 _CONFIG = {
     "model_type": "nemotron_h",
     "vocab_size": 2048,
     "hidden_size": 2688,
-    "intermediate_size": 1024,
-    "layers_block_type": ["linear_attention", "full_attention"],
+    "intermediate_size": 3712,
+    "layers_block_type": ["linear_attention", "full_attention", "mlp"],
     "mamba_num_heads": 64,
     "mamba_head_dim": 64,
     "ssm_state_size": 128,
@@ -63,10 +64,16 @@ def _counted():
 
 
 def _arm(
-    device: torch.device, keeping: tuple[int, ...], varlen: bool = False, states_keeping: tuple[int, ...] = ()
+    device: torch.device,
+    keeping: tuple[int, ...],
+    varlen: bool = False,
+    states_keeping: tuple[int, ...] = (),
+    mlp_keeping: tuple[int, ...] = (),
+    measured: bool = False,
 ) -> dict:
     """A warm step, then a counted one with the layers ``keeping`` keeping and the ``states`` units of
-    ``states_keeping``: its loss, gradients and counts. ``varlen`` passes the one-document lengths a batch-1 row
+    ``states_keeping`` and ``mlp_up_projection`` units of ``mlp_keeping``: its loss, gradients and counts, and where
+    ``measured``, the keep sites' timed rebuilds by entry. ``varlen`` passes the one-document lengths a batch-1 row
     carries, which take FA4's varlen entry point."""
     config = NemotronHConfig(**_CONFIG)
     config._attn_implementation = "flash_attention_4"
@@ -76,24 +83,42 @@ def _arm(
     model = model.to(dtype=torch.bfloat16).train()
     warm_mamba2_kernels(model)
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
-    for index, layer in enumerate(plan_layers(model)):
+    layers = plan_layers(model)
+    for index, layer in enumerate(layers):
         layer_recompute(layer).keeps = index in keeping
         layer_recompute(layer).unit("states").keeps = index in states_keeping
+        layer_recompute(layer).unit("mlp_up_projection").keeps = index in mlp_keeping
     generator = torch.Generator(device=device).manual_seed(_SEED)
     ids = torch.randint(0, config.vocab_size, (_BATCH, _LENGTH), device=device, generator=generator)
     lengths = torch.tensor([0, _LENGTH], dtype=torch.int32, device=device)
     row = {"cu_seq_lens_q": lengths, "cu_seq_lens_k": lengths, "max_length_q": _LENGTH, "max_length_k": _LENGTH}
     with _counted() as counts:
-        for _ in range(2):
+        for counted in (False, True):
             model.zero_grad(set_to_none=True)
             for counter in counts.values():
                 counter.reset_mock()
+            if counted and measured:
+                for layer in layers:
+                    state = layer_recompute(layer)
+                    state.reading = RecomputeReading()
+                    for unit in state.units.values():
+                        unit.reading = RecomputeReading()
             loss = model(input_ids=ids, labels=ids, **(row if varlen else {})).loss
             loss.backward()
+        torch.cuda.synchronize()
+        timed = {}
+        if measured:
+            for index, layer in enumerate(layers):
+                state = layer_recompute(layer)
+                timed[str(index)] = state.reading.keep_microseconds()
+                timed.update(
+                    {f"{index}.{name}": unit.reading.keep_microseconds() for name, unit in state.units.items()}
+                )
         result = {
             "loss": loss.detach(),
             "grads": {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None},
             "counts": {name: counter.call_count for name, counter in counts.items()},
+            "timed": timed,
         }
     del model
     torch.cuda.empty_cache()
@@ -128,14 +153,17 @@ def run(ctx):
     both_varlen = _arm(ctx.device, (0, 1), varlen=True)
     states = _arm(ctx.device, (), states_keeping=(0,))
     every = _arm(ctx.device, (0, 1), states_keeping=(0,))
+    mlp = _arm(ctx.device, (), mlp_keeping=(2,))
+    measured = _arm(ctx.device, (), measured=True)
     arms = (("again", again, full), ("mamba", mamba, full), ("both", both, full))
     arms += (("again_varlen", again_varlen, full_varlen), ("both_varlen", both_varlen, full_varlen))
-    arms += (("states", states, full), ("every", every, full))
+    arms += (("states", states, full), ("every", every, full), ("mlp", mlp, full), ("measured", measured, full))
     worst = {name: _worst(arm["grads"], reference["grads"]) for name, arm, reference in arms}
     log(
         f"counts full {full['counts']} mamba {mamba['counts']} both {both['counts']} full varlen "
         f"{full_varlen['counts']} both varlen {both_varlen['counts']} states {states['counts']} every "
-        f"{every['counts']}; loss full {full['loss'].item():.6f} both "
+        f"{every['counts']} mlp {mlp['counts']}; timed rebuilds (us) {measured['timed']}; loss full "
+        f"{full['loss'].item():.6f} both "
         f"{both['loss'].item():.6f} varlen {full_varlen['loss'].item():.6f} / {both_varlen['loss'].item():.6f}; worst "
         f"grad diff against the full recompute {worst}"
     )
@@ -158,6 +186,13 @@ def run(ctx):
         "every_keep_is_bit_for_bit": _same(every, full),
         "the_varlen_full_recompute_is_repeatable": _same(again_varlen, full_varlen),
         "the_varlen_keeps_are_bit_for_bit": _same(both_varlen, full_varlen),
+        "the_mlp_keep_replays_its_up_projection": mlp["counts"] == {**dense, "mamba_replays": 1},
+        "the_mlp_keep_is_bit_for_bit": _same(mlp, full),
+        # The states unit's rebuild runs inside the scan and is priced by its FLOPs instead.
+        "a_measured_recompute_times_each_timed_keep": all(
+            measured["timed"][entry] > 0 for entry in ("0", "1", "2.mlp_up_projection")
+        ),
+        "timing_the_rebuilds_changes_no_bit": _same(measured, full),
     }
     return {"checks": checks, "metrics": {f"worst_{name}": value for name, value in worst.items()}}
 

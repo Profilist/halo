@@ -6,11 +6,12 @@ keeps a transformers layer checkpointing."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import torch
 import torch.nn as nn
@@ -36,17 +37,25 @@ def _stack() -> list[RecomputeScope]:
 
 class RecomputeReading:
     """What one layer's checkpoint showed over a measured step: the most tokens its first pass took; over the first
-    pass that held the most, the bytes its keep sites offered and the FLOPs its recompute spends rebuilding them; the
-    most a recompute left allocated (what the layer would hold unchecked), and each recompute's CUDA events."""
+    pass that held the most, the bytes its keep sites offered and the FLOPs its recompute spends rebuilding them; per
+    recompute, the CUDA events around the keep sites' rebuilds; the most a recompute left allocated (what the layer
+    would hold unchecked), and each recompute's CUDA events."""
 
-    __slots__ = ("tokens", "keep_bytes", "keep_flops", "recompute_bytes", "recompute_events")
+    __slots__ = ("tokens", "keep_bytes", "keep_flops", "keep_events", "recompute_bytes", "recompute_events")
 
     def __init__(self):
         self.tokens = 0
         self.keep_bytes = 0
         self.keep_flops = 0
+        self.keep_events: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = []
         self.recompute_bytes = 0
         self.recompute_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+
+    def keep_microseconds(self) -> int:
+        """The GPU time the keep sites' rebuilds took in the longest recompute; reads the events, so the step's work
+        must have finished. 0 where no site timed its rebuild."""
+        totals = (sum(start.elapsed_time(end) for start, end in events) for events in self.keep_events)
+        return int(1000 * max(totals, default=0.0))
 
     def recompute_microseconds(self) -> int:
         """The longest recompute's GPU time; reads the events, so the step's work must have finished."""
@@ -99,6 +108,7 @@ class RecomputeScope:
         "_keep_bytes",
         "_keep_flops",
         "_unit_keeps",
+        "_keep_events",
         "_recompute_start",
     )
 
@@ -114,6 +124,7 @@ class RecomputeScope:
         self._keep_bytes = 0
         self._keep_flops = 0
         self._unit_keeps: dict[str, list[int]] = {}
+        self._keep_events: dict[str | None, list[tuple[torch.cuda.Event, torch.cuda.Event]]] = {}
         self._recompute_start: tuple[int, torch.cuda.Event] | None = None
 
     @property
@@ -163,6 +174,17 @@ class RecomputeScope:
         offered[0] += nbytes
         offered[1] += flops
 
+    @contextlib.contextmanager
+    def time_keep(self, unit: str | None) -> Iterator[None]:
+        """CUDA events around a keep site's rebuild in a measured recompute, for its layer's (or ``unit``'s) reading."""
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        try:
+            yield
+        finally:
+            end.record()
+            self._keep_events.setdefault(unit, []).append((start, end))
+
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
         if self._pass == 1:
@@ -193,6 +215,11 @@ class RecomputeScope:
             held = torch.cuda.memory_allocated() - allocated
             self.layer.reading.recompute_bytes = max(self.layer.reading.recompute_bytes, held)
             self._recompute_start = None
+            for name, events in self._keep_events.items():
+                plan = self.layer if name is None else self.layer.units.get(name)
+                if plan is not None and plan.reading is not None:
+                    plan.reading.keep_events.append(events)
+            self._keep_events = {}
         # The last pass that reads the slots; the reentrant checkpoint keeps this scope until the loss is dropped, and
         # with it every layer's replay cache, DeepEP receive buffers included.
         if self.is_recompute:
@@ -235,7 +262,7 @@ class RecomputeKeep:
     """A keep site's view of the pass it runs in. ``kept`` is what the first pass held, in the recompute of a layer that
     keeps; ``holding`` is whether this first pass holds what it hands :meth:`hold`."""
 
-    __slots__ = ("kept", "holding", "_slot", "_scope", "_unit")
+    __slots__ = ("kept", "holding", "_slot", "_scope", "_unit", "_timer")
 
     def __init__(
         self,
@@ -244,12 +271,14 @@ class RecomputeKeep:
         slot: dict | None = None,
         scope: RecomputeScope | None = None,
         unit: str | None = None,
+        timer: RecomputeScope | None = None,
     ):
         self.kept = kept
         self.holding = holding
         self._slot = slot
         self._scope = scope
         self._unit = unit
+        self._timer = timer
 
     @property
     def first_pass(self) -> bool:
@@ -266,6 +295,11 @@ class RecomputeKeep:
         if self.holding:
             self._slot["value"] = value
 
+    def timed(self) -> contextlib.AbstractContextManager:
+        """Around a recompute's rebuild of what the site would keep: in a measured step, the CUDA events that price the
+        keep in milliseconds per byte; elsewhere nothing."""
+        return contextlib.nullcontext() if self._timer is None else self._timer.time_keep(self._unit)
+
 
 _inert_keep = RecomputeKeep()
 
@@ -281,7 +315,9 @@ def recompute_keep(owner: object, unit: str | None = None) -> RecomputeKeep:
         return _inert_keep
     slot = scope.slot(owner, "keep")
     if scope.is_recompute:
-        return RecomputeKeep(kept=slot.pop("value", None))
+        kept = slot.pop("value", None)
+        timer = scope if kept is None and scope._times_recompute() else None
+        return RecomputeKeep(kept=kept, unit=unit, timer=timer)
     plan = scope.layer if unit is None else scope.layer.unit(unit)
     return RecomputeKeep(holding=plan.keeps, slot=slot, scope=scope, unit=unit)
 

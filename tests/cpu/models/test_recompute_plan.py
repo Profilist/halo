@@ -35,6 +35,7 @@ from halo.models.recompute_plan import (
     resolve_kept_layers,
     resolve_plan_margin,
     resolve_predicted_peak_bytes,
+    resolve_second_round_budget_bytes,
     resolve_unchecked_layers,
 )
 from tests.common.gloo import run_gloo_ranks
@@ -71,6 +72,35 @@ def test_layers_keep_by_flops_per_byte_then_order_filling_what_fits():
     assert resolve_kept_layers(readings, 280) == [0, 2, 4]  # layer 1 no longer fits after 2, 4 and 0
     assert resolve_kept_layers(readings, 179) == [0, 2]  # 4 does not fit beside 2, and a 100-byte layer still does
     assert resolve_kept_layers(readings, 0) == []
+
+
+def test_keeps_rank_by_measured_time_per_byte_before_the_untimed_by_flops():
+    """Equal FLOPs per byte (every K=2688 GEMM output) separate by what their rebuilds took; untimed entries follow."""
+    readings = [
+        LayerKeepReading(0, 100, 268_800, 165),  # 1.65 us per byte
+        LayerKeepReading(1, 100, 268_800, 240),  # 2.4: first
+        LayerKeepReading(2, 50, 1_000_000),  # untimed, the most FLOPs per byte: after every timed entry
+        LayerKeepReading(3, 50, 6_400),  # untimed, few FLOPs per byte: last
+    ]
+    assert resolve_kept_layers(readings, 1000) == [0, 1, 2, 3]
+    assert resolve_kept_layers(readings, 250) == [0, 1, 2]
+    assert resolve_kept_layers(readings, 150) == [1, 2]
+    assert resolve_kept_layers(readings, 100) == [1]
+    # A second round adds to what the first chose, from the bytes it adds alone.
+    assert resolve_kept_layers(readings, 100, chosen=(1,)) == [0, 1]
+    assert resolve_kept_layers(readings, 99, chosen=(1,)) == [1, 2]
+
+
+def test_a_second_round_spends_the_reserved_bytes_left_at_the_measured_growth():
+    gib = 2**30
+    # 90 GiB under the margin, 4 outside the allocator, 70 reserved after the first round: 16 left. Reserving grew 20
+    # GiB for 16 planned: 1.25 a byte, so 12.8 GiB more; growth under 1 counts as 1, as every allocated byte is held.
+    assert resolve_second_round_budget_bytes(100 * gib, 4 * gib, 0.1, 50 * gib, 70 * gib, 16 * gib) == int(
+        16 * gib / 1.25
+    )
+    assert resolve_second_round_budget_bytes(100 * gib, 4 * gib, 0.1, 50 * gib, 70 * gib, 40 * gib) == 16 * gib
+    assert resolve_second_round_budget_bytes(100 * gib, 4 * gib, 0.1, 50 * gib, 95 * gib, 40 * gib) == 0
+    assert resolve_second_round_budget_bytes(100 * gib, 4 * gib, 0.1, 50 * gib, 70 * gib, 0) == 0
 
 
 def test_layers_leave_checkpointing_off_by_recompute_time_per_added_byte():
@@ -373,6 +403,73 @@ def _units_worker(rank: int, out_dir: str, case: str):
     checkpointed = [layer.gradient_checkpointing for layer in layers]
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
         json.dump({"planned": planned, "checkpointed": checkpointed, "kept": callback.kept}, handle)
+
+
+class _Allocator:
+    """A device's allocator stats as torch keeps them without the efficiency callback: the allocated peak since the
+    last reset, the reserved bytes each step reports, and the resets the plan made."""
+
+    def __init__(self):
+        self.peak = 0
+        self.reserved = 0
+        self.resets: list[int] = []
+        self.step = 0
+
+    def run(self, peak: int, reserved: int) -> None:
+        self.peak, self.reserved = max(self.peak, peak), reserved
+
+    def reset(self) -> None:
+        self.resets.append(self.step)
+        self.peak = 0
+
+    def reader(self, non_torch: int) -> MemoryReader:
+        return MemoryReader(lambda: 0, lambda: self.peak, lambda: self.reserved, self.reset, lambda: non_torch)
+
+
+def _second_round_worker(rank: int, out_dir: str):
+    layers = [nn.Linear(2, 2) for _ in range(LAYERS)]
+    for layer in layers:
+        layer.gradient_checkpointing = True
+    plan_callback.plan_layers = lambda _model: layers
+    allocator = _Allocator()
+    callback = RecomputePlanCallback(
+        expected_tokens=1024, total_device_bytes=100 * GIB, margin=0.1, reader=allocator.reader(4 * GIB)
+    )
+    state = SimpleNamespace(global_step=0)
+    keeps = []
+    # Step 1 peaks at 150 GiB in its warm-ups; step 2 at 40 (50 reserved); the planned steps at 60 (70, then 80).
+    for allocator.step, (peak, reserved) in enumerate(((150, 60), (40, 50), (60, 70), (60, 80)), start=1):
+        callback.on_step_begin(None, state, None, model=None)
+        allocator.run(peak * GIB, reserved * GIB)
+        if allocator.step == 2:
+            for index, layer in enumerate(layers):
+                reading = layer_recompute(layer).reading
+                reading.tokens = 1024
+                reading.keep_bytes = (8 + 6 * rank * (index == 1)) * GIB
+                reading.keep_flops = (10 if index == 3 else 1) * reading.keep_bytes
+        callback.on_pre_optimizer_step(None, state, None)
+        callback.on_step_end(None, state, None)
+        keeps.append([layer_recompute(layer).keeps for layer in layers])
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
+        json.dump({"keeps": keeps, "resets": allocator.resets}, handle)
+
+
+def test_without_the_efficiency_callback_each_read_step_is_its_own_and_a_second_round_fills_the_margin(tmp_path):
+    """Without the plan's own resets, step 1's warm-up peak (150 GiB, past the 68.8 allowed) would read as step 2's and
+    nothing would keep."""
+    run_gloo_ranks(_second_round_worker, 2, str(tmp_path))
+    results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
+    assert results[0] == results[1]
+    # Reset at the measured step and at each planned step's start.
+    assert results[0]["resets"] == [2, 3, 4]
+    keeps = results[0]["keeps"]
+    assert keeps[0] == [False] * LAYERS
+    # The first round as in the one-set test: 28.8 GiB, layer 1 at rank 1's 14 GiB left out.
+    assert keeps[1] == [True, False, True, True]
+    # Step 3 reserved 70 GiB, 20 more for 24 planned: growth counts as 1, so the 16 GiB left under the margin take
+    # layer 1's 14 GiB.
+    assert keeps[2] == [True] * LAYERS
+    assert keeps[3] == [True] * LAYERS
 
 
 @pytest.mark.parametrize("case", ["plan", "unchecked"])

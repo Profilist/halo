@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """The recompute plan's keeps on 2 GPUs, a tiny Nemotron-H under EP=2 on the quack expert FFN, reentrant
-checkpointing, CUDA graphs off. Model level: with every layer keeping, the recompute skips the expert up projection
-(counted), a measured step records every layer's tokens and each MoE layer's keep, and the loss and every gradient are
+checkpointing, CUDA graphs off. Model level: with every layer and keep unit keeping, the recompute skips the expert
+up projection (counted) and the shared expert's, a measured step records every layer's tokens and each MoE layer's keep, and the loss and every gradient are
 bit for bit the full recompute's; with every layer's checkpointing off they are bit for bit the never checkpointed
 model's. Trainer level: SFT with the plan's callback keeps every MoE layer from step 3 and trains to the same loss at
 every step as without it, and with unchecked layers on leaves every layer unchecked and trains within bf16 rounding of
@@ -109,6 +109,9 @@ def _model_arm(ctx, keeps: bool = False, checkpointing: str = "on") -> dict:
                 readings = [layer_recompute(layer).reading for layer in layers]
                 for layer in layers:
                     layer_recompute(layer).reading = None
+                    # The units the warm step's sites named (the shared expert's up projection) keep alike.
+                    for unit in layer_recompute(layer).units.values():
+                        unit.keeps, unit.reading = keeps, None
         result = {
             "loss": loss.detach(),
             "grads": {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None},
@@ -181,7 +184,7 @@ def _trainer_arm(ctx, base: str, tokenizer, planned: bool, unchecked: bool = Fal
         trainer.train()
         result = {
             "losses": losses.losses,
-            "kept": None if plan is None else plan.kept,
+            "kept": None if plan is None else [plan._entries[entry][1] for entry in plan.kept],
             "unchecked": None if plan is None else plan.unchecked,
             "layers": len(plan_layers(trainer.model)),
             "up_projections": counts["expert_up_projections"].call_count,
@@ -242,7 +245,9 @@ def run(ctx):
         f"planned {trained_kept['losses']}, "
         f"peak {trained_full['peak_gib']:.3f} / {trained_kept['peak_gib']:.3f} GiB"
     )
-    checks["the_plan_keeps_every_offering_layer_of_a_roomy_run"] = trained_kept["kept"] == keeping
+    # Each MoE layer's own keep (the routed experts' up projection) and its shared expert's unit.
+    offering = sorted([str(index) for index in keeping] + [f"{index}.mlp_up_projection" for index in keeping])
+    checks["the_plan_keeps_every_offering_layer_of_a_roomy_run"] = sorted(trained_kept["kept"]) == offering
     # From step 3 on each MoE layer's recompute takes its first pass's up projection (the kernel warm-ups count alike).
     checks["the_planned_steps_replay"] = trained_full["up_projections"] - trained_kept["up_projections"] == (
         (STEPS - 2) * moe

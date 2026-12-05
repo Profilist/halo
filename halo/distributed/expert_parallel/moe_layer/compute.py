@@ -453,20 +453,21 @@ class EPExpertComputeMixin:
         keep = recompute_keep(self)
         # Only a recompute that leaves the output unused computes the up projection alone, which a kept one replaces.
         kept = {} if keep.first_pass and self._supports_output_skip else None
-        output = expert_ffn(
-            tokens,
-            sorted_weights,
-            self.up_proj.to(output_dtype),
-            self.down_proj.to(output_dtype),
-            sorted_token_idx,
-            offs,
-            inv_map,
-            self._expert_ffn_activation,
-            output_unused=output_unused,
-            out_width=self._combine_width(),
-            preact=keep.kept if output_unused else None,
-            kept=kept,
-        )
+        with keep.timed():
+            output = expert_ffn(
+                tokens,
+                sorted_weights,
+                self.up_proj.to(output_dtype),
+                self.down_proj.to(output_dtype),
+                sorted_token_idx,
+                offs,
+                inv_map,
+                self._expert_ffn_activation,
+                output_unused=output_unused,
+                out_width=self._combine_width(),
+                preact=keep.kept if output_unused else None,
+                kept=kept,
+            )
         if kept:
             preact = kept["preact"]
             flops = 2 * preact.numel() * tokens.shape[-1]
