@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from transformers import TrainerCallback
 
@@ -32,8 +33,14 @@ from halo.models.recompute_plan import (
     resolve_unchecked_layers,
     uses_unchecked_layers,
 )
-from halo.runtime.consensus import DeferredRankFailure, rank_max, rank_min, reject_divergent_settings
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.consensus import (
+    DeferredRankFailure,
+    agree_across_ranks,
+    rank_max,
+    rank_min,
+    reject_divergent_settings,
+)
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -106,16 +113,24 @@ class RecomputePlanCallback(TrainerCallback):
             entries += [(index, f"{index}.{name}", state.units[name]) for name in sorted(state.units)]
         return entries
 
+    def _agreed_entries(self) -> list[tuple[int, str, LayerRecompute]]:
+        """COLLECTIVE: :meth:`_plan_entries` over every keep unit any rank made, as the readings' all-reduce lines up
+        entry by entry. A unit is made on its first use, and one rank's batches can miss a site another's took: a padded
+        preference row runs upstream's Mamba forward, which offers no ``states`` keep. A unit made here reads nothing,
+        so the ranks that ran it price it."""
+        names = [name for _, name, _ in self._plan_entries()]
+        if is_multi_rank_run() and not agree_across_ranks(names):
+            gathered: list[list[str]] = [[] for _ in range(dist.get_world_size())]
+            dist.all_gather_object(gathered, names)
+            for name in sorted(set().union(*gathered) - set(names)):
+                index, unit = name.split(".", 1)
+                layer_recompute(self._layers[int(index)]).unit(unit)
+        return self._plan_entries()
+
     def _plan(self, step: int) -> None:
         """COLLECTIVE: one agreement on the plan's entries, one all-reduce of the readings, one agreement on the
         plan."""
-        self._entries = self._plan_entries()
-        # The readings' all-reduce lines up entry by entry, so every rank must have seen the same keep units.
-        reject_divergent_settings(
-            {"keep_entries": [name for _, name, _ in self._entries]},
-            "The recompute plan's keep entries",
-            "Every rank must run the same layers through the same keep sites; set HALO_RECOMPUTE_PLAN=0 otherwise.",
-        )
+        self._entries = self._agreed_entries()
         readings = [state.reading or RecomputeReading() for _, _, state in self._entries]
         for _, _, state in self._entries:
             state.reading = None

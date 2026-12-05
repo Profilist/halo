@@ -394,6 +394,9 @@ def _units_worker(rank: int, out_dir: str, case: str):
                     # Layer 1's recompute leaves half a GiB past its keep and its unit's, and runs longest.
                     reading.recompute_bytes = (30 * GIB, 33 * GIB // 2)[index]
                     reading.recompute_events = [(_Elapsed((1, 5)[index]), None)]
+                if case == "one_rank" and rank == 1:
+                    # Rank 1's rows took a path without the unit's site, which then never made it there.
+                    continue
                 unit = layer_recompute(layer).unit("states").reading
                 # Layer 1's unit saves more per byte than layer 0's, and both less than either layer's own keeps.
                 unit.keep_bytes, unit.keep_flops = 4 * GIB, (2 + index) * 4 * GIB
@@ -472,12 +475,13 @@ def test_without_the_efficiency_callback_each_read_step_is_its_own_and_a_second_
     assert keeps[3] == [True] * LAYERS
 
 
-@pytest.mark.parametrize("case", ["plan", "unchecked"])
+@pytest.mark.parametrize("case", ["plan", "one_rank", "unchecked"])
 def test_the_callback_plans_a_layers_units_apart_from_it(tmp_path, case):
+    """``one_rank``: a unit only rank 0 made is priced from rank 0's reading on every rank, the same plan as ``plan``."""
     run_gloo_ranks(_units_worker, 2, str(tmp_path), case)
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
     assert results[0] == results[1]
-    if case == "plan":
+    if case in ("plan", "one_rank"):
         # Budget 28.8 GiB: both layers' own keeps (24 GiB) first, then layer 1's states unit (4 GiB), not layer 0's.
         assert results[0]["planned"] == [[True, False], [True, True]]
         assert results[0]["checkpointed"] == [True, True]
