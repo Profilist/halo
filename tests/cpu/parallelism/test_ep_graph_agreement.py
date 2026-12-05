@@ -62,8 +62,9 @@ def test_the_digest_is_the_same_in_every_process():
     assert len(seen) == 1, f"the digest moved with the process's hash seed: {seen}"
 
 
-def _agree(monkeypatch, tokens: tuple[int, int], digests: tuple[int, int]):
-    """The forward agreement rank 0 resolves when rank 1 sends ``tokens[1]`` and ``digests[1]``."""
+def _agree(monkeypatch, tokens: tuple[int, int], digests: tuple[int | None, int]):
+    """The forward agreement rank 0 resolves when rank 1 sends ``tokens[1]`` and ``digests[1]``; rank 0 asks with no
+    digest where ``digests[0]`` is None."""
     real_tensor = torch.tensor
     monkeypatch.setattr(
         ep_backends.torch, "tensor", lambda data, **kwargs: real_tensor(data, **{**kwargs, "device": "cpu"})
@@ -75,7 +76,8 @@ def _agree(monkeypatch, tokens: tuple[int, int], digests: tuple[int, int]):
     monkeypatch.setattr(ep_backends, "EP_CAPACITY_DEDUP", True)
     capacity_scope.bump()
     resolver = SimpleNamespace(_d=SimpleNamespace(dispatch_group=object()))
-    return ep_backends._ElasticBackend._resolve_capacity(resolver, tokens[0], 2, functools.partial(int, digests[0]))
+    digest = None if digests[0] is None else functools.partial(int, digests[0])
+    return ep_backends._ElasticBackend._resolve_capacity(resolver, tokens[0], 2, digest)
 
 
 @pytest.mark.cpu
@@ -94,6 +96,17 @@ def _replayable(monkeypatch, agreed: AgreedDispatch, local_digest: int) -> bool:
         expert_load_counter=None, top_k=2, dispatcher=SimpleNamespace(agree_dispatch=lambda *a, **k: agreed)
     )
     return ep_layer.EPMoELayerBase._agree_graph_call(layer, 1024, lambda: local_digest)[1]
+
+
+@pytest.mark.cpu
+def test_a_forward_whose_first_layer_sent_no_digest_replays_nothing(monkeypatch):
+    """A forward's first MoE layer outside a graphed checkpoint, as the recompute plan unchecks it, asks with no
+    digest on every rank: the forward agrees on no call, so a later graphed block runs eagerly where it would raise on
+    its own digest."""
+    unsent = _agree(monkeypatch, (1024, 1024), (None, 0))
+    assert unsent.tokens_uniform and unsent.call_digest is None, "an ask without a digest agreed on digest 0"
+    agreed = AgreedDispatch(buffer=object(), capacity=1024, tokens_uniform=True, call_digest=unsent.call_digest)
+    assert not _replayable(monkeypatch, agreed, 7)
 
 
 @pytest.mark.cpu

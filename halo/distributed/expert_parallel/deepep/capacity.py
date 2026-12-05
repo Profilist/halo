@@ -31,7 +31,7 @@ ARENA_HEADROOM = 1.5
 class ForwardAgreement(NamedTuple):
     """What a forward's first MoE layer all-reduced over its EP group: the capacity (the most tokens any rank
     dispatches, aligned), whether every rank dispatches the same count, and the call digest every rank sent, None where
-    they differ (or none was sent: 0)."""
+    they differ or none was sent."""
 
     capacity: int
     tokens_uniform: bool

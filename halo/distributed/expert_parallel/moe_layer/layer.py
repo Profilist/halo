@@ -483,8 +483,9 @@ class EPMoELayerBase(
                 logger,
                 _graph_divergence_logged,
                 type(self).__name__,
-                f"{type(self).__name__} blocks run their eager checkpoint on a forward whose calls differ across ranks "
-                "(the same tokens in another shape, a refusal on one rank); logged once.",
+                f"{type(self).__name__} blocks run their eager checkpoint on a forward whose ranks agreed on no call "
+                "(calls that differ across ranks: the same tokens in another shape, a refusal on one rank; or a first "
+                "MoE layer outside the checkpoint, as a recompute plan unchecks it); logged once.",
             )
         replayable = short and agreed.call_digest is not None
         if replayable and agreed.call_digest != digest():
