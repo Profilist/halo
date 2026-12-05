@@ -15,7 +15,7 @@ import torch
 import triton
 from torch.utils.checkpoint import checkpoint
 
-from halo.kernels import mamba2_chunk_group, mamba2_scan, mamba2_state_walk
+from halo.kernels import mamba2_chunk_group, mamba2_scan, mamba2_state_walk, mamba2_time_step
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -43,6 +43,17 @@ _SEED = 0
 # Adversarial time steps at A = -1, as (decay of each chunk's first step, the others' mean decay): the first step's
 # input is zero, so it only resets the state. 2^24 and 2^30 put the running sum where an fp32 ulp is 2 and 128, so each
 # later step is under half an ulp of it; 30 a step makes every earlier source a factor e^-30 smaller than the next.
+# The time-step kernel's tables, the clamped steps first.
+_DECAY_TABLES = (
+    "dt",
+    "cumsum",
+    "to_end",
+    "state_scale",
+    "into_block",
+    "out_of_block",
+    "across_blocks",
+    "within_block",
+)
 _DECAYS = {"burst24": (2.0**24, 0.5), "burst30": (2.0**30, 32.0), "strong": (30.0, 30.0)}
 
 
@@ -154,13 +165,13 @@ def test_the_warm_up_covers_every_band(device) -> None:
     compile no kernel: a compile inside a step stalls every rank at its next collective."""
     heads, head_dim, groups, state = _LIGHTNING
     warm_mamba2_scan_kernels(device, torch.bfloat16, heads, head_dim, groups, state, 128)
-    compiled = _compiled_kernels(mamba2_scan, mamba2_state_walk)
+    compiled = _compiled_kernels(mamba2_scan, mamba2_state_walk, mamba2_time_step)
     for batch, length in ((1, 1000), (1, 4096), (3, 2100)):
         for initial in (False, True):
             inputs = _inputs(batch, length, _LIGHTNING, 128, initial=initial, device=device)
             weights = torch.randn_like(inputs["hidden_states"], dtype=torch.float64)
             _run(_kernel, inputs, weights, torch.ones_like(inputs["initial_states"]) if initial else None, 128)
-    assert _compiled_kernels(mamba2_scan, mamba2_state_walk) == compiled, (
+    assert _compiled_kernels(mamba2_scan, mamba2_state_walk, mamba2_time_step) == compiled, (
         "a step compiled a kernel the warm-up left out"
     )
 
@@ -521,6 +532,66 @@ def test_the_chunk_decay_moves_to_dc_db(device, geometry, batch, length, initial
             assert torch.equal(grad, grads[name]), f"the program count moved d{name}"
 
 
+def test_the_gluon_time_step_matches_the_triton_kernel(
+    device, geometry, batch, length, initial: bool, dtype=torch.bfloat16, bare=False, decays=None, **options
+) -> None:
+    """On SM100/SM103 the time-step forward takes the Gluon kernel: its clamped steps equal the Triton kernel's bit for
+    bit, and every decay table, summed in another order, within a few units in the last place (the exponentials are
+    at most 1, so 1e-6 absolute; the prefix sums and the state scale 2e-6 of their size, or of 1 below it). A
+    last-place change in a factor flips a few of the bf16 output's roundings: the output stays within 1e-4 rel L2 of
+    the Triton kernel's, and every gradient within 5e-4 (the time step's and dt_bias's, sums over every step that
+    nearly cancel, move the most, up to 1.5e-4)."""
+    inputs = _inputs(
+        batch, length, geometry, 128, initial=initial, device=device, dtype=dtype, bare=bare, decays=decays
+    )
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    takes = torch.cuda.get_device_capability(device)[0] == 10 and geometry[0] % 8 == 0
+    softplus, dt_limit = options.get("softplus", True), options.get("dt_limit", (0.0, inf))
+    x, dt, A, B, C = (inputs[name] for name in ("hidden_states", "dt", "A", "B", "C"))
+    D, dt_bias = inputs["D"], inputs["dt_bias"]
+    stock = mamba2_scan.store_time_step_tables
+    runs, tables = [], []
+    for enabled in (False, True):
+        calls = []
+
+        def spy(*arguments):
+            calls.append(True)
+            return stock(*arguments)
+
+        with (
+            patch.object(mamba2_time_step, "_ENABLED", enabled),
+            patch.object(mamba2_scan, "store_time_step_tables", spy),
+        ):
+            runs.append(_run(_kernel, inputs, weights, final_weights, 128, **options))
+            saved = mamba2_scan.chunk_scan_forward(
+                x, dt, A, B, C, None if D is None else D.float(), None if dt_bias is None else dt_bias.float(),
+                None, 128, softplus, dt_limit, None, discards_saved=True,
+            )[2]  # fmt: skip
+        tables.append({name: getattr(saved, name) for name in _DECAY_TABLES})
+        assert bool(calls) == (enabled and takes), f"Gluon time step on={enabled}: taken {bool(calls)}"
+    (base_output, base_final, base_grads), (output, final, grads) = runs
+    base_tables, gluon_tables = tables
+    assert torch.equal(gluon_tables["dt"], base_tables["dt"]), "the Gluon time step moved the clamped steps"
+    for name in _DECAY_TABLES[1:]:
+        gluon, base = gluon_tables[name], base_tables[name]
+        assert torch.equal(torch.isfinite(gluon), torch.isfinite(base)), f"{name}: non-finite entries moved"
+        relative = name in ("cumsum", "state_scale")
+        scale = base.abs().clamp_min(1.0) if relative else torch.ones_like(base)
+        moved = ((gluon - base).abs() / scale).nan_to_num().max().item()
+        bound = 2e-6 if relative else 1e-6
+        log(f"Gluon time step: {name} moved {moved:.2e}")
+        assert moved <= bound, f"{name}: the Gluon time step moved it by {moved:.2e} > {bound}"
+    for name, gluon, base in (("output", output, base_output), ("final", final, base_final)):
+        moved = fro_rel_err(gluon, base)
+        log(f"Gluon time step: {name} moved {moved:.2e} rel L2")
+        assert moved <= 1e-4, f"{name}: {moved:.2e}"
+    for name, grad in grads.items():
+        moved = fro_rel_err(grad, base_grads[name])
+        log(f"Gluon time step: d{name} moved {moved:.2e} rel L2")
+        assert moved <= 5e-4, f"d{name}: {moved:.2e}"
+
+
 def test_the_state_walk_reads_any_layout(device) -> None:
     """x with a gap between heads and B on an unaligned base, which TMA cannot read as they are, still take the walk
     (on copies), to the Triton kernels' bits."""
@@ -807,6 +878,21 @@ def run(ctx):
             checks,
             f"the_chunk_decay_moves_to_dc_db[{name}-{batch}x{length}-initial={initial}]",
             functools.partial(test_the_chunk_decay_moves_to_dc_db, device, geometry, batch, length, initial, dtype),
+        )
+    time_step_cases = (
+        ("lightning", _LIGHTNING, 1, 1000, False, {}),
+        ("lightning", _LIGHTNING, 3, 517, True, {}),
+        ("super_vl", _SUPER_VL, 2, 700, False, {}),
+        ("head_dim32-fp16-bare", _HEAD_DIM_32, 2, 333, True, _BARE),
+        *((f"lightning-{decays}", _LIGHTNING, 2, 1000, False, {"decays": decays}) for decays in _DECAYS),
+    )
+    for name, geometry, batch, length, initial, options in time_step_cases:
+        record_check(
+            checks,
+            f"the_gluon_time_step_matches_the_triton_kernel[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(
+                test_the_gluon_time_step_matches_the_triton_kernel, device, geometry, batch, length, initial, **options
+            ),
         )
     record_check(checks, "the_state_walk_reads_any_layout", lambda: test_the_state_walk_reads_any_layout(device))
     record_check(
