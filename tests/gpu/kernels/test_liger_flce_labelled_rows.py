@@ -13,14 +13,17 @@ import torch
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 
 from halo.model_loading.liger import cross_entropy
-from halo.model_loading.liger.cross_entropy import fused_loss_chunk_budget, patch_liger_flce
+from halo.model_loading.liger.cross_entropy import fused_loss_chunk_budget, patch_liger_flce, warm_labelled_rows_loss
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
 LIGER_FORWARD = liger_flce_ops.fused_linear_cross_entropy_forward
 LIGER_KERNEL = liger_ce_ops.liger_cross_entropy_kernel
-# Lightning's head; two documents per row, each with a masked prompt prefix, the shifted last token unlabelled.
+# Lightning's head; two documents per row, each with a masked prompt prefix, the shifted last token unlabelled: 671
+# labelled rows, which the default granule pads to 1,024 of the 2,048.
 ROWS, HIDDEN, VOCAB = 2048, 2688, 131072
+# Each labelled row alone, and the default granule.
+GRANULES = (1, cross_entropy.LABELLED_ROW_GRANULE)
 
 
 def _case(labelled: str = "prompts"):
@@ -29,15 +32,17 @@ def _case(labelled: str = "prompts"):
     weight = (torch.randn(VOCAB, HIDDEN, generator=generator, device="cuda") * 0.02).to(torch.bfloat16)
     target = torch.randint(0, VOCAB, (ROWS,), generator=generator, device="cuda")
     if labelled == "prompts":
-        target[:300] = -100
-        target[1024:1300] = -100
+        target[:700] = -100
+        target[1024:1700] = -100
         target[-1] = -100
     elif labelled == "none":
         target[:] = -100
     return hidden, weight, target
 
 
-def _run(hidden, weight, target, *, halo_forward: bool, frozen_head=False, input_grad=True, **options):
+def _run(
+    hidden, weight, target, *, halo_forward: bool, frozen_head=False, input_grad=True, granule=GRANULES[-1], **options
+):
     """``(loss, token accuracy, predicted tokens, input grad, head grad)`` and whether Halo's forward ran; Liger's run
     takes Liger's own forward and kernel."""
     calls = []
@@ -52,6 +57,7 @@ def _run(hidden, weight, target, *, halo_forward: bool, frozen_head=False, input
         liger_flce_ops.fused_linear_cross_entropy_forward = LIGER_FORWARD
         liger_flce_ops.liger_cross_entropy_kernel = LIGER_KERNEL
     cross_entropy._labelled_rows_forward = counted
+    default_granule, cross_entropy.LABELLED_ROW_GRANULE = cross_entropy.LABELLED_ROW_GRANULE, granule
     try:
         hidden = hidden.detach().clone().requires_grad_(input_grad)
         weight = weight.detach().clone().requires_grad_(not frozen_head)
@@ -64,39 +70,47 @@ def _run(hidden, weight, target, *, halo_forward: bool, frozen_head=False, input
             return_predicted_tokens=True,
             **{"reduction": "sum", **options},
         )
-        if input_grad:
+        if input_grad or not frozen_head:
             result.loss.backward()
     finally:
         cross_entropy._labelled_rows_forward = labelled_rows_forward
+        cross_entropy.LABELLED_ROW_GRANULE = default_granule
         patch_liger_flce()
     outputs = (result.loss.detach(), result.token_accuracy, result.predicted_tokens, hidden.grad, weight.grad)
     return outputs, bool(calls)
 
 
-# (reduction, accum_dtype, softcap, frozen head, input needs grad): the causal-LM loss in sum and mean, and
-# fused_head_ce_sum's fp32 accumulator, softcap and frozen head.
+# (reduction, accum_dtype, softcap, frozen head, input needs grad): the causal-LM loss in sum and mean,
+# fused_head_ce_sum's fp32 accumulator, softcap and frozen head, a frozen backbone under a trained head, and no grad.
 OPTIONS = (
     ("sum", None, None, False, True),
     ("mean", None, None, False, True),
     ("sum", torch.float32, None, False, True),
     ("sum", torch.float32, 30.0, True, True),
     ("mean", None, None, False, False),
+    ("sum", None, None, True, False),
 )
 
 
-def test_labelled_rows_give_liger_loss_and_gradients(reduction, accum_dtype, softcap, frozen_head, input_grad) -> None:
+def test_labelled_rows_give_liger_loss_and_gradients(
+    reduction, accum_dtype, softcap, frozen_head, input_grad, granule
+) -> None:
     hidden, weight, target = _case()
     options = {"reduction": reduction, "accum_dtype": accum_dtype, "softcap": softcap}
-    shape = {"frozen_head": frozen_head, "input_grad": input_grad}
+    shape = {"frozen_head": frozen_head, "input_grad": input_grad, "granule": granule}
     liger, liger_ran_halo = _run(hidden, weight, target, halo_forward=False, **shape, **options)
     halo, halo_ran_halo = _run(hidden, weight, target, halo_forward=True, **shape, **options)
     assert halo_ran_halo and not liger_ran_halo, "the forward under test is not the one that ran"
     assert fro_rel_err(halo[0], liger[0]) < 1e-6, (halo[0], liger[0])
     assert torch.equal(halo[1], liger[1]) and torch.equal(halo[2], liger[2])
+    unlabelled = target == -100
     if not input_grad:
         assert halo[3] is None and liger[3] is None
+        if not frozen_head:
+            # Liger gives a frozen backbone no head gradient; Halo gives the one a trained backbone's step takes.
+            trained = _run(hidden, weight, target, halo_forward=True, granule=granule, **options)[0]
+            assert liger[4] is None and torch.equal(halo[4], trained[4])
         return
-    unlabelled = target == -100
     assert torch.count_nonzero(halo[3][unlabelled]) == 0
     assert torch.equal(halo[3][~unlabelled], liger[3][~unlabelled]), "a labelled row's input gradient moved"
     if frozen_head:
@@ -119,9 +133,10 @@ def test_every_row_labelled_is_liger_bit_for_bit() -> None:
 
 def test_no_row_labelled_gives_zero() -> None:
     hidden, weight, target = _case("none")
-    (loss, _, predicted, grad_input, grad_weight), ran = _run(hidden, weight, target, halo_forward=True)
+    (loss, accuracy, predicted, grad_input, grad_weight), ran = _run(hidden, weight, target, halo_forward=True)
     assert ran
-    assert loss.item() == 0.0 and (predicted == -1).all()
+    # Liger divides the accuracy by the zero count; a rank with no labelled row reports zero instead.
+    assert loss.item() == 0.0 and accuracy.item() == 0.0 and (predicted == -1).all()
     assert torch.count_nonzero(grad_input) == 0 and torch.count_nonzero(grad_weight) == 0
 
 
@@ -139,6 +154,32 @@ def test_reads_the_device_once() -> None:
             torch.cuda.set_sync_debug_mode("default")
     syncs = [str(warning.message) for warning in caught if "called a synchronizing" in str(warning.message)]
     assert len(syncs) == 1, syncs
+
+
+class _Head(torch.nn.Module):
+    def __init__(self, weight: torch.Tensor):
+        super().__init__()
+        self.lm_head = torch.nn.Linear(HIDDEN, VOCAB, bias=False, device="cuda", dtype=torch.bfloat16)
+        self.lm_head.weight.data.copy_(weight)
+
+    def get_output_embeddings(self) -> torch.nn.Module:
+        return self.lm_head
+
+
+def test_the_warm_up_compiles_what_a_step_runs() -> None:
+    """After the load-time warm-up, a causal-LM loss over padded labelled rows compiles no cross-entropy kernel."""
+    hidden, weight, target = _case()
+    kernel = cross_entropy._CROSS_ENTROPY_KERNEL
+    kernel.device_caches.clear()
+    warm_labelled_rows_loss(_Head(weight))
+    device = torch.cuda.current_device()
+    warm = len(kernel.device_caches[device][0])
+    patch_liger_flce()
+    leaf = hidden.detach().requires_grad_(True)
+    liger_fused_linear_cross_entropy(
+        leaf, weight.detach().requires_grad_(True), target, reduction="sum", return_token_accuracy=True
+    ).loss.backward()
+    assert warm >= 1 and len(kernel.device_caches[device][0]) == warm, "a step compiled a kernel the warm-up left cold"
 
 
 def _launch(kernel, count: int) -> None:
@@ -195,16 +236,19 @@ def test_no_label_count_compiles_a_second_binary() -> None:
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for reduction, accum_dtype, softcap, frozen_head, input_grad in OPTIONS:
-        record_check(
-            checks,
-            f"labelled_rows_give_liger_loss_and_gradients[{reduction},{accum_dtype},{softcap},{frozen_head},{input_grad}]",
-            lambda: test_labelled_rows_give_liger_loss_and_gradients(
-                reduction, accum_dtype, softcap, frozen_head, input_grad
-            ),
-        )
+        for granule in GRANULES:
+            record_check(
+                checks,
+                f"labelled_rows_give_liger_loss_and_gradients[{reduction},{accum_dtype},{softcap},{frozen_head},"
+                f"{input_grad},{granule}]",
+                lambda: test_labelled_rows_give_liger_loss_and_gradients(
+                    reduction, accum_dtype, softcap, frozen_head, input_grad, granule
+                ),
+            )
     record_check(checks, "every_row_labelled_is_liger_bit_for_bit", test_every_row_labelled_is_liger_bit_for_bit)
     record_check(checks, "no_row_labelled_gives_zero", test_no_row_labelled_gives_zero)
     record_check(checks, "reads_the_device_once", test_reads_the_device_once)
+    record_check(checks, "the_warm_up_compiles_what_a_step_runs", test_the_warm_up_compiles_what_a_step_runs)
     record_check(checks, "no_label_count_compiles_a_second_binary", test_no_label_count_compiles_a_second_binary)
     return {"checks": checks}
 

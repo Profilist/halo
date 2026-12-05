@@ -856,6 +856,9 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe"), timeout=300
     ),
     # Eleven fresh-interpreter lazy-load probes on top of the in-process checks.
+    "parallelism/ep/test_ep_router_sparse_backward.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=600
+    ),
     "parallelism/ep/test_ep_sort_sync_free.py": TestSpec(
         nproc=1,
         markers=("gpu", "core", "1gpu", "ep", "moe", *_family_markers(("gpt_oss", "qwen3_5_moe_text", "qwen3_moe"))),

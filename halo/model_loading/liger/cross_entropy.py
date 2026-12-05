@@ -24,6 +24,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_e
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
@@ -38,6 +39,10 @@ _CROSS_ENTROPY_KERNEL = triton.jit(do_not_specialize=["n_non_ignore", "sum_non_i
 # The fused loss runs its head GEMMs and cross-entropy over the labelled rows only, its gradient zero elsewhere as the
 # kernel writes it; off, over every row as Liger does.
 SKIP_UNLABELLED_ROWS = env_flag("HALO_FUSED_LOSS_SKIP_UNLABELLED", True)
+# The labelled rows round up to a multiple of this many, unlabelled rows filling the rest, so the head GEMMs take one of
+# the few row counts the load-time warm-up ran: a new count each step makes cuBLAS choose, and at some counts load
+# (~0.35 s once on one B200), a kernel mid-run.
+LABELLED_ROW_GRANULE = 512
 # The fused loss's chunks of rows each hold at most this logits plane (elements; 2 GiB in bf16), which 80 GB GPUs keep
 # beside the largest batches. Each extra chunk re-reads and re-writes the whole head gradient and adds three GEMMs and
 # kernel launches.
@@ -202,31 +207,49 @@ def _labelled_rows_forward(
 ):
     """Liger's forward contract, ``(loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight,
     grad_bias)``, over the rows of ``hidden`` whose ``target`` is not ``ignore_index``, chunked as Liger chunks that
-    many rows."""
+    many rows. Each operand that needs a gradient gets one: the head's under a frozen ``hidden`` too, which Liger
+    leaves None."""
     device = hidden.device
     rows, width = hidden.shape
     vocab = weight.shape[0]
+    input_needs_grad, weight_needs_grad = hidden.requires_grad, weight.requires_grad
+    needs_grads = input_needs_grad or weight_needs_grad
     labelled = target != ignore_index
     count = int(labelled.sum())
-    kept = None if count == rows else torch.nonzero_static(labelled, size=count).squeeze(1)
+    grad_input = torch.zeros_like(hidden)
+    grad_weight = torch.zeros_like(weight, dtype=accum_dtype or weight.dtype) if weight_needs_grad else None
+    if count == 0:
+        # Nothing to score: a zero loss and accuracy, where Liger's count division gives NaN accuracy.
+        accuracy = torch.zeros((), dtype=torch.float32, device=device) if return_token_accuracy else None
+        predicted = torch.full_like(target, -1) if return_predicted_tokens else None
+        loss = torch.zeros((), dtype=torch.float32, device=device)
+        return (
+            loss,
+            None,
+            accuracy,
+            predicted,
+            grad_input,
+            None if grad_weight is None else grad_weight.to(weight.dtype),
+            None,
+        )
+    # The labelled rows first, then unlabelled ones up to a multiple of the granule, so the head GEMMs see a few row
+    # counts a run repeats rather than a new one every step.
+    padded = min(rows, triton.cdiv(count, LABELLED_ROW_GRANULE) * LABELLED_ROW_GRANULE)
+    kept = None if padded == rows else torch.argsort(labelled.logical_not().to(torch.uint8), stable=True)[:padded]
     kept_hidden = hidden if kept is None else hidden.index_select(0, kept)
     kept_target = target.contiguous() if kept is None else target.index_select(0, kept)
-    input_needs_grad, weight_needs_grad = hidden.requires_grad, weight.requires_grad
+    scored = rows if kept is None else padded
 
     inc_factor = triton.cdiv(vocab, chunk_mem_const * width)
-    chunk_size = min(triton.next_power_of_2(triton.cdiv(max(count, 1), inc_factor)), max(count, 1))
-    grad_input = torch.zeros_like(hidden)
-    grad_weight = None
-    if input_needs_grad and weight_needs_grad:
-        grad_weight = torch.zeros_like(weight, dtype=accum_dtype or weight.dtype)
-    loss_1d = torch.zeros(count, dtype=torch.float32, device=device)
-    accuracy_1d = torch.zeros(count, dtype=torch.float32, device=device) if return_token_accuracy else None
-    predicted_1d = torch.full((count,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
-    logits_storage = torch.empty((min(chunk_size, count), vocab), dtype=hidden.dtype, device=device)
-    grad_rows = torch.empty((min(chunk_size, count), width), dtype=hidden.dtype, device=device)
+    chunk_size = min(triton.next_power_of_2(triton.cdiv(scored, inc_factor)), scored)
+    loss_1d = torch.zeros(scored, dtype=torch.float32, device=device)
+    accuracy_1d = torch.zeros(scored, dtype=torch.float32, device=device) if return_token_accuracy else None
+    predicted_1d = torch.full((scored,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+    logits_storage = torch.empty((chunk_size, vocab), dtype=hidden.dtype, device=device)
+    grad_rows = torch.empty((chunk_size, width), dtype=hidden.dtype, device=device)
     block_size = min(liger_flce_ops.MAX_FUSED_SIZE, triton.next_power_of_2(vocab))
-    for start in range(0, count, chunk_size):
-        end = min(start + chunk_size, count)
+    for start in range(0, scored, chunk_size):
+        end = min(start + chunk_size, scored)
         hidden_chunk = kept_hidden[start:end]
         logits_chunk = logits_storage[: end - start]
         torch.mm(hidden_chunk, weight.t(), out=logits_chunk)
@@ -258,23 +281,20 @@ def _labelled_rows_forward(
             RETURN_PREDICTED_TOKENS=return_predicted_tokens,
             HAS_WEIGHT=False,
             HAS_SOFTCAPPING=softcap is not None,
-            HAS_GRADIENTS=input_needs_grad,
+            HAS_GRADIENTS=needs_grads,
             BLOCK_SIZE=block_size,
             num_warps=16 if is_hip() else 32,
         )
-        if not input_needs_grad:
-            continue
         # The kernel wrote the logits' gradient over them.
-        if kept is None:
+        if input_needs_grad and kept is None:
             torch.mm(logits_chunk, weight, out=grad_input[start:end])
-        else:
+        elif input_needs_grad:
             torch.mm(logits_chunk, weight, out=grad_rows[: end - start])
             grad_input.index_copy_(0, kept[start:end], grad_rows[: end - start])
-        if grad_weight is not None:
-            if grad_weight.dtype == torch.float32:
-                torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out_dtype=torch.float32, out=grad_weight)
-            else:
-                torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out=grad_weight)
+        if grad_weight is not None and grad_weight.dtype == torch.float32:
+            torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out_dtype=torch.float32, out=grad_weight)
+        elif grad_weight is not None:
+            torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out=grad_weight)
 
     loss = loss_1d.sum()
     token_accuracy = accuracy_1d.sum() / count if return_token_accuracy else None
@@ -288,14 +308,73 @@ def _labelled_rows_forward(
     return loss, None, token_accuracy, predicted_tokens, grad_input, grad_weight, None
 
 
+def _warm_head_gemms(weight: torch.Tensor) -> None:
+    """Launch the head GEMMs :func:`_labelled_rows_forward` runs, logits, input gradient and both weight-gradient
+    accumulators, at every row count a chunk of padded labelled rows can take, then the forward itself once."""
+    vocab, width = weight.shape
+    widest = FUSED_LOSS_CHUNK_LOGITS // vocab
+    if widest < LABELLED_ROW_GRANULE:
+        return
+    hidden = torch.zeros((widest, width), device=weight.device, dtype=weight.dtype)
+    logits = torch.zeros((widest, vocab), device=weight.device, dtype=weight.dtype)
+    grad_rows = torch.empty_like(hidden)
+    grad_weight, grad_weight_fp32 = torch.zeros_like(weight), torch.zeros_like(weight, dtype=torch.float32)
+    with torch.no_grad():
+        for rows in range(LABELLED_ROW_GRANULE, widest + 1, LABELLED_ROW_GRANULE):
+            torch.mm(hidden[:rows], weight.t(), out=logits[:rows])
+            torch.mm(logits[:rows], weight, out=grad_rows[:rows])
+            torch.addmm(grad_weight, logits[:rows].t(), hidden[:rows], out=grad_weight)
+            torch.addmm(
+                grad_weight_fp32, logits[:rows].t(), hidden[:rows], out_dtype=torch.float32, out=grad_weight_fp32
+            )
+    # The compaction's own kernels, the sort, the gathers and the scatter back, and the cross-entropy kernel: once, over
+    # rows half of which carry a label.
+    rows = 2 * LABELLED_ROW_GRANULE
+    target = torch.full((rows,), LABEL_IGNORE_INDEX, device=weight.device, dtype=torch.long)
+    target[::2] = 0
+    # Under no_grad, as Liger's autograd forward runs it; the operands still ask for their gradients.
+    with torch.no_grad():
+        _labelled_rows_forward(
+            hidden[:rows].clone().requires_grad_(True),
+            weight.detach().requires_grad_(True),
+            target,
+            ignore_index=LABEL_IGNORE_INDEX,
+            lse_square_scale=0.0,
+            label_smoothing=0.0,
+            reduction="sum",
+            softcap=None,
+            accum_dtype=None,
+            return_token_accuracy=True,
+            return_predicted_tokens=False,
+            chunk_mem_const=fused_loss_chunk_budget(rows, weight),
+        )
+
+
+def warm_labelled_rows_loss(model: nn.Module) -> None:
+    """Load the kernels the labelled-rows fused loss can launch, its head GEMMs at every padded row count, the
+    compaction and the cross-entropy kernel, so no step loads or compiles one mid-run. Rank-local, no collective; a no-op with the knob off or a head that is not a plain CUDA ``nn.Linear`` in a half
+    dtype."""
+    head = base_transformers_model(model).get_output_embeddings()
+    if not (SKIP_UNLABELLED_ROWS and isinstance(head, nn.Linear)):
+        return
+    weight = head.weight
+    if (
+        weight.device.type == "cuda"
+        and type(weight.data) is torch.Tensor
+        and weight.dtype in (torch.bfloat16, torch.float16)
+    ):
+        _warm_head_gemms(weight.detach())
+
+
 def patch_liger_flce() -> None:
     """Replace Liger's fused linear cross-entropy backward with :func:`_scale_flce_gradients`, its forward with
-    :func:`_fused_loss_forward`, and its cross-entropy kernel with one that never specializes on the label count.
-    Idempotent."""
+    :func:`_fused_loss_forward`, and its cross-entropy kernel with one that never specializes on the label count, and
+    register :func:`warm_labelled_rows_loss`. Idempotent."""
     liger_flce_ops.fused_linear_cross_entropy_backward = _scale_flce_gradients
     liger_flce_ops.fused_linear_cross_entropy_forward = _fused_loss_forward
     liger_flce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
     liger_ce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
+    register_kernel_warmup(warm_labelled_rows_loss)
 
 
 def fused_loss_chunk_budget(rows: int, weight: torch.Tensor, *, token_scaling: bool = False) -> int:
