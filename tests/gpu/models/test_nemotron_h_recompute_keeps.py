@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The recompute plan's keeps in a Mamba and an FA4 attention block at Lightning's widths, under the scoped reentrant
 checkpoint with CUDA graphs off: a keeping layer's recompute takes the first pass's Mamba ``in_proj`` output and FA4's
-output and log-sum-exp (the FA4 forward runs once a step, not twice), and the loss and every gradient are bit for bit
-the full recompute's, as two full-recompute runs are of each other."""
+output and log-sum-exp (the FA4 forward runs once a step, not twice), through the dense entry point and through the
+varlen one a batch-1 row takes, and the loss and every gradient are bit for bit the full recompute's, as two
+full-recompute runs are of each other."""
 
 import contextlib
 import os
@@ -49,14 +50,18 @@ _CONFIG = {
 def _counted():
     with (
         mock.patch.object(nemotron_family, "replayed_projection", wraps=nemotron_family.replayed_projection) as mamba,
-        # The autograd function, not the kernel launcher, whose compile cache hangs off its own name.
-        mock.patch.object(fa4_interface.FlashAttnFunc, "apply", wraps=fa4_interface.FlashAttnFunc.apply) as attention,
+        # The autograd functions, not the kernel launcher, whose compile cache hangs off its own name.
+        mock.patch.object(fa4_interface.FlashAttnFunc, "apply", wraps=fa4_interface.FlashAttnFunc.apply) as dense,
+        mock.patch.object(
+            fa4_interface.FlashAttnVarlenFunc, "apply", wraps=fa4_interface.FlashAttnVarlenFunc.apply
+        ) as varlen,
     ):
-        yield {"mamba_replays": mamba, "attention_forwards": attention}
+        yield {"mamba_replays": mamba, "dense_forwards": dense, "varlen_forwards": varlen}
 
 
-def _arm(device: torch.device, keeping: tuple[int, ...]) -> dict:
-    """A warm step, then a counted one with the layers ``keeping`` keeping: its loss, gradients and counts."""
+def _arm(device: torch.device, keeping: tuple[int, ...], varlen: bool = False) -> dict:
+    """A warm step, then a counted one with the layers ``keeping`` keeping: its loss, gradients and counts. ``varlen``
+    passes the one-document lengths a batch-1 row carries, which take FA4's varlen entry point."""
     config = NemotronHConfig(**_CONFIG)
     config._attn_implementation = "flash_attention_4"
     torch.manual_seed(_SEED)
@@ -69,12 +74,14 @@ def _arm(device: torch.device, keeping: tuple[int, ...]) -> dict:
         layer_recompute(layer).keeps = index in keeping
     generator = torch.Generator(device=device).manual_seed(_SEED)
     ids = torch.randint(0, config.vocab_size, (_BATCH, _LENGTH), device=device, generator=generator)
+    lengths = torch.tensor([0, _LENGTH], dtype=torch.int32, device=device)
+    row = {"cu_seq_lens_q": lengths, "cu_seq_lens_k": lengths, "max_length_q": _LENGTH, "max_length_k": _LENGTH}
     with _counted() as counts:
         for _ in range(2):
             model.zero_grad(set_to_none=True)
             for counter in counts.values():
                 counter.reset_mock()
-            loss = model(input_ids=ids, labels=ids).loss
+            loss = model(input_ids=ids, labels=ids, **(row if varlen else {})).loss
             loss.backward()
         result = {
             "loss": loss.detach(),
@@ -109,19 +116,33 @@ def run(ctx):
     again = _arm(ctx.device, ())
     mamba = _arm(ctx.device, (0,))
     both = _arm(ctx.device, (0, 1))
-    arms = (("again", again), ("mamba", mamba), ("both", both))
-    worst = {name: _worst(arm["grads"], full["grads"]) for name, arm in arms}
+    full_varlen = _arm(ctx.device, (), varlen=True)
+    again_varlen = _arm(ctx.device, (), varlen=True)
+    both_varlen = _arm(ctx.device, (0, 1), varlen=True)
+    arms = (("again", again, full), ("mamba", mamba, full), ("both", both, full))
+    arms += (("again_varlen", again_varlen, full_varlen), ("both_varlen", both_varlen, full_varlen))
+    worst = {name: _worst(arm["grads"], reference["grads"]) for name, arm, reference in arms}
     log(
-        f"counts full {full['counts']} mamba {mamba['counts']} both {both['counts']}; loss full "
-        f"{full['loss'].item():.6f} both {both['loss'].item():.6f}; worst grad diff against full {worst}"
+        f"counts full {full['counts']} mamba {mamba['counts']} both {both['counts']} full varlen "
+        f"{full_varlen['counts']} both varlen {both_varlen['counts']}; loss full {full['loss'].item():.6f} both "
+        f"{both['loss'].item():.6f} varlen {full_varlen['loss'].item():.6f} / {both_varlen['loss'].item():.6f}; worst "
+        f"grad diff against the full recompute {worst}"
     )
+    dense = {"mamba_replays": 0, "dense_forwards": 2, "varlen_forwards": 0}
     checks = {
-        "the_full_recompute_runs_the_forward_twice": full["counts"] == {"mamba_replays": 0, "attention_forwards": 2},
-        "the_mamba_keep_replays_its_projection": mamba["counts"] == {"mamba_replays": 1, "attention_forwards": 2},
-        "the_attention_keep_skips_the_fa4_forward": both["counts"] == {"mamba_replays": 1, "attention_forwards": 1},
+        "the_full_recompute_runs_the_forward_twice": full["counts"] == dense,
+        "the_mamba_keep_replays_its_projection": mamba["counts"] == {**dense, "mamba_replays": 1},
+        "the_attention_keep_skips_the_fa4_forward": both["counts"]
+        == {**dense, "mamba_replays": 1, "dense_forwards": 1},
         "the_full_recompute_is_finite_and_repeatable": bool(torch.isfinite(full["loss"])) and _same(again, full),
         "the_mamba_keep_is_bit_for_bit": _same(mamba, full),
         "both_keeps_are_bit_for_bit": _same(both, full),
+        "a_batch_1_row_takes_the_varlen_entry_point": full_varlen["counts"]
+        == {"mamba_replays": 0, "dense_forwards": 0, "varlen_forwards": 2},
+        "the_varlen_attention_keep_skips_the_fa4_forward": both_varlen["counts"]
+        == {"mamba_replays": 1, "dense_forwards": 0, "varlen_forwards": 1},
+        "the_varlen_full_recompute_is_repeatable": _same(again_varlen, full_varlen),
+        "the_varlen_keeps_are_bit_for_bit": _same(both_varlen, full_varlen),
     }
     return {"checks": checks, "metrics": {f"worst_{name}": value for name, value in worst.items()}}
 
