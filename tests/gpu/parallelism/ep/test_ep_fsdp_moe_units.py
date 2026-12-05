@@ -99,8 +99,7 @@ def _arm(ctx, base: str, tokenizer, *, moe_units: bool, tag: str):
         parallelism_config=parallelism,
     )
     units = [
-        sorted(type(module).__name__ for module in group.modules)
-        for group in fsdp.fsdp2_param_groups(trainer.model)
+        sorted(type(module).__name__ for module in group.modules) for group in fsdp.fsdp2_param_groups(trainer.model)
     ]
     record = _Record(trainer.model)
     trainer.add_callback(record)
