@@ -20,6 +20,7 @@ import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_non_negative_int
+from halo.kernels import gpu_fallback
 from halo.log import warn_once
 from halo.runtime.ranks import is_global_main_process
 
@@ -309,7 +310,7 @@ class _CapturedLayer:
 
     def _capture(self, output: torch.Tensor, gradients: tuple, pool: tuple, *, collective: bool) -> bool:
         """Capture both graphs; whether they captured. A layer running collectives reports a capture that raised, for
-        its ranks to agree on; any other layer is refused, and keeps its eager checkpoint."""
+        its ranks to agree on; any other layer raises, or under ``FALL_BACK`` is refused and keeps its eager checkpoint."""
         # Outputs stay out of the shared pool, which then holds only what each graph is done with by its end: a later
         # capture's output placed in an earlier graph's temporaries would be overwritten by that graph's next replay,
         # and the backward graphs replay in the reverse of their capture.
@@ -330,6 +331,8 @@ class _CapturedLayer:
                     torch._foreach_copy_([buffer for buffer in self.gradients if buffer is not None], computed)
         except RuntimeError as error:
             if not collective:
+                if not gpu_fallback.FALL_BACK:
+                    raise
                 raise _Refused(f"its capture raised {error}") from error
             logger.warning(f"Capturing a layer that runs collectives raised {error}; every rank keeps it eager.")
             return False

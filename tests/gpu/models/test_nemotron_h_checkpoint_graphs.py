@@ -7,6 +7,7 @@ refused call runs the eager checkpoint, and a cyclic collection due inside a cap
 import functools
 import gc
 import os
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,7 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     mixed_precision_policy,
 )
+from halo.kernels import gpu_fallback
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.harness import gpu_test_main, record_check
@@ -220,13 +222,11 @@ def test_collection_waits_for_the_capture(device: torch.device) -> None:
     assert node() == "_GraphedCheckpointBackward", "replays after the dropped graph is freed"
 
 
-def test_a_capture_that_raises_keeps_the_eager_checkpoint(device: torch.device) -> None:
-    """An op that fails only under capture refuses the block, which keeps its eager checkpoint instead of failing."""
+def _block_failing_under_capture(device: torch.device):
     model, _ = _model(device, fsdp=False)
     block = next(
         layer for layer in model.model.layers if isinstance(layer.mixer, nemotron_modeling.NemotronHMamba2Mixer)
     )
-    hidden = torch.randn(1, _TOKENS, _CONFIG["hidden_size"], device=device, dtype=torch.bfloat16, requires_grad=True)
     in_proj = block.mixer.in_proj.forward
 
     def in_proj_failing_under_capture(states: torch.Tensor) -> torch.Tensor:
@@ -235,11 +235,28 @@ def test_a_capture_that_raises_keeps_the_eager_checkpoint(device: torch.device) 
         return in_proj(states)
 
     block.mixer.in_proj.forward = in_proj_failing_under_capture
+    return block
+
+
+def test_a_capture_that_raises_keeps_the_eager_checkpoint(device: torch.device) -> None:
+    """An op that fails only under capture refuses the block under ``FALL_BACK``, which keeps its eager checkpoint
+    instead of failing; off, the default while kernels are tuned, the capture's error ends the step."""
+    hidden = torch.randn(1, _TOKENS, _CONFIG["hidden_size"], device=device, dtype=torch.bfloat16, requires_grad=True)
+    strict = _block_failing_under_capture(device)
+    strict(hidden).float().sum().backward()
+    try:
+        strict(hidden)
+    except RuntimeError as error:
+        assert "stream is capturing" in str(error), error
+    else:
+        raise AssertionError("a strict capture that raised did not fail the call")
+    block = _block_failing_under_capture(device)
     nodes = []
-    for _ in range(3):
-        output = block(hidden)
-        output.float().sum().backward()
-        nodes.append(type(output.grad_fn).__name__)
+    with mock.patch.object(gpu_fallback, "FALL_BACK", True):
+        for _ in range(3):
+            output = block(hidden)
+            output.float().sum().backward()
+            nodes.append(type(output.grad_fn).__name__)
     assert nodes == ["CheckpointFunctionBackward"] * 3, nodes
     assert hidden.grad.isfinite().all()
 

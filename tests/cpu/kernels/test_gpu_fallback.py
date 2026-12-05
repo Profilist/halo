@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""A warm-up that raises, as a kernel a GPU cannot build does, turns its family off with one warning and reports it;
-the Gluon switch and the quack expert FFN's gate then refuse every device."""
+"""A warm-up that raises, as a kernel a GPU cannot build does, turns its family off with one warning and reports it
+where ``FALL_BACK`` is on, and raises with the family left on where it is off (the default while kernels are tuned); the
+Gluon switch and the quack expert FFN's gate then refuse every device."""
 
 import logging
 
@@ -17,7 +18,8 @@ def _fails():
 
 
 @pytest.mark.cpu
-def test_a_warm_up_that_raises_turns_its_kernels_off_with_one_warning(caplog):
+def test_a_warm_up_that_raises_turns_its_kernels_off_with_one_warning(monkeypatch, caplog):
+    monkeypatch.setattr(gpu_fallback, "FALL_BACK", True)
     disabled = []
     with caplog.at_level(logging.WARNING, logger=gpu_fallback.__name__):
         assert warm_or_fall_back(lambda: None, lambda: disabled.append(True), "the passing kernels")
@@ -25,6 +27,15 @@ def test_a_warm_up_that_raises_turns_its_kernels_off_with_one_warning(caplog):
         assert not warm_or_fall_back(_fails, lambda: disabled.append(True), "the Gluon kernels")
     assert disabled == [True]
     assert len(caplog.records) == 1 and "the Gluon kernels" in caplog.text and "sm_103a" in caplog.text
+
+
+@pytest.mark.cpu
+def test_strict_mode_raises_and_leaves_the_kernels_on(monkeypatch):
+    monkeypatch.setattr(gpu_fallback, "FALL_BACK", False)
+    disabled = []
+    with pytest.raises(RuntimeError, match="sm_103a"):
+        warm_or_fall_back(_fails, lambda: disabled.append(True), "the Gluon kernels")
+    assert not disabled, "strict mode turned the kernels off"
 
 
 @pytest.mark.cpu

@@ -9,6 +9,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# Off while the kernels are tuned, so a fallback never hides a regression in a measurement: a warm-up or block capture
+# that raises then fails the run. On for the submission.
+FALL_BACK = False
+
 # Holds one entry once a warm-up turned the Gluon kernels off.
 _gluon_disabled: list[bool] = []
 
@@ -29,12 +33,14 @@ def disable_gluon_kernels() -> None:
 
 
 def warm_or_fall_back(warm: Callable[[], None], disable: Callable[[], None], kernels: str) -> bool:
-    """Run ``warm``; whether it passed. One that raises, as a kernel this GPU cannot build or launch does, logs once,
-    calls ``disable`` to turn ``kernels`` off for the process and returns False. A launch that faulted poisons the CUDA
-    context, so the probe below raises instead of falling back."""
+    """Run ``warm``; whether it passed. One that raises, as a kernel this GPU cannot build or launch does, re-raises
+    unless :data:`FALL_BACK`; with it, logs once, calls ``disable`` to turn ``kernels`` off for the process and returns
+    False. A launch that faulted poisons the CUDA context, so the probe below raises instead of falling back."""
     try:
         warm()
     except Exception as error:  # any compiler stack's build error; a faulted launch raises in the probe
+        if not FALL_BACK:
+            raise
         if torch.cuda.is_initialized():
             torch.cuda.synchronize()
         logger.warning(
