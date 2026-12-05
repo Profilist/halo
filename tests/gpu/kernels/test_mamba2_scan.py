@@ -279,6 +279,7 @@ def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk
         with (
             patch.object(mamba2_state_walk, "_GRADIENT_ENABLED", enabled),
             patch.object(mamba2_chunk_group, "_FUSED_ENABLED", False),
+            patch.object(mamba2_chunk_group, "_CHUNK_DECAY_ENABLED", False),
             patch.object(mamba2_scan, "walk_state_gradients", spy),
         ):
             runs[enabled] = _run(_kernel, inputs, weights, final_weights, chunk)
@@ -452,6 +453,72 @@ def test_the_persistent_forward_keeps_every_bit(device, geometry, batch, length,
         assert torch.equal(final, base_final)
         for name, grad in grads.items():
             assert torch.equal(grad, base_grads[name]), f"the persistent forward moved d{name}"
+
+
+def test_the_persistent_dc_db_keeps_every_bit(device, geometry, batch, length, initial: bool, dtype=torch.bfloat16):
+    """On SM100/SM103 the backward's dC and dB take the persistent warp-specialized kernel, and every gradient equals
+    that of the per-tile dC/dB kernel bit for bit, at any number of persistent programs: one walking every tile, a few
+    wrapping each barrier's phase many times, or one per SM."""
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        return
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    runs = []
+    for enabled, programs in ((False, sms), (True, sms), (True, 1), (True, 3)):
+        with (
+            patch.object(mamba2_chunk_group, "_PERSISTENT_DC_DB_ENABLED", enabled),
+            patch.object(mamba2_chunk_group, "_CHUNK_DECAY_ENABLED", False),
+            patch.object(mamba2_chunk_group, "_multiprocessors", lambda _, programs=programs: programs),
+        ):
+            runs.append(_run(_kernel, inputs, weights, final_weights, 128))
+    (_, _, base), *rest = runs
+    for _, _, grads in rest:
+        for name, grad in grads.items():
+            assert torch.equal(grad, base[name]), f"the persistent dC/dB moved d{name}"
+
+
+def test_the_chunk_decay_moves_to_dc_db(device, geometry, batch, length, initial: bool, dtype=torch.bfloat16):
+    """On SM100/SM103 the persistent dC/dB kernel takes each chunk's ``cs_last`` gradient through the state passing,
+    exp(cs_last)·Σ dS∘H, and the gradient walk reads no entering state: the output, the final state and every gradient
+    but the time step's, A's and dt_bias's equal those of the walk's sums bit for bit; those three, whose dot now reads
+    the state gradient rounded to the inputs' dtype, move by at most 5e-3 rel L2 (dt_bias's, a sum over every step
+    that nearly cancels, by up to 2.6e-3), and any number of persistent programs gives the same bits."""
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        return
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    stock = mamba2_scan.walk_state_gradients
+    runs = []
+    for enabled, programs in ((False, sms), (True, sms), (True, 1), (True, 3)):
+        walk_decays = []
+
+        def spy(*arguments):
+            walk_decays.append(arguments[-1])
+            return stock(*arguments)
+
+        with (
+            patch.object(mamba2_chunk_group, "_CHUNK_DECAY_ENABLED", enabled),
+            patch.object(mamba2_chunk_group, "_multiprocessors", lambda _, programs=programs: programs),
+            patch.object(mamba2_scan, "walk_state_gradients", spy),
+        ):
+            runs.append(_run(_kernel, inputs, weights, final_weights, 128))
+        assert walk_decays == [not enabled], f"chunk decay in dC/dB on={enabled}: the walk took {walk_decays}"
+    (base_output, base_final, base), (output, final, grads), *rest = runs
+    assert torch.equal(output, base_output) and torch.equal(final, base_final), "the chunk decay moved the output"
+    for name, grad in grads.items():
+        if name in ("dt", "A", "dt_bias"):
+            moved = fro_rel_err(grad, base[name])
+            log(f"chunk decay in dC/dB: d{name} moved {moved:.3e} rel L2")
+            assert moved <= 5e-3, f"d{name}: {moved:.2e}"
+        else:
+            assert torch.equal(grad, base[name]), f"the chunk decay moved d{name}"
+    for _, _, other in rest:
+        for name, grad in other.items():
+            assert torch.equal(grad, grads[name]), f"the program count moved d{name}"
 
 
 def test_the_state_walk_reads_any_layout(device) -> None:
@@ -726,6 +793,20 @@ def run(ctx):
             functools.partial(
                 test_the_persistent_forward_keeps_every_bit, device, geometry, batch, length, initial, dtype
             ),
+        )
+    for name, geometry, batch, length, initial, dtype in persistent_cases:
+        record_check(
+            checks,
+            f"the_persistent_dc_db_keeps_every_bit[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(
+                test_the_persistent_dc_db_keeps_every_bit, device, geometry, batch, length, initial, dtype
+            ),
+        )
+    for name, geometry, batch, length, initial, dtype in persistent_cases:
+        record_check(
+            checks,
+            f"the_chunk_decay_moves_to_dc_db[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(test_the_chunk_decay_moves_to_dc_db, device, geometry, batch, length, initial, dtype),
         )
     record_check(checks, "the_state_walk_reads_any_layout", lambda: test_the_state_walk_reads_any_layout(device))
     record_check(
