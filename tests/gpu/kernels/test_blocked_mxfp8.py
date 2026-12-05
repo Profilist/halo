@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """blocked_mxfp8's operands against quack's own: values as quack's ``to_mx`` (rceil) rounds them, and every
-scale a block-scaled GEMM reads at the place quack's builders put it, gathered or not, with relu², at Lightning's widths
+scale a block-scaled GEMM reads at the place quack's builders put it, gathered or not, at Lightning's widths
 (K 2688, and 1856 with a padded atom column) over groups that are empty, short and longer than a tile; a padded receive
 reads none of the rows past its count; both weight orientations. Then the quack expert FFN on those operands against
-fp64 within fp8's error and further off than bf16, the same gradients without its output, and the control: a scale
-layout off by one tile fails."""
+fp64 within fp8's error and further off than bf16 (its up projection and activation gradient quantizing their outputs
+in their epilogues), the same gradients without its output, and the control: a scale layout off by one tile fails."""
 
 import functools
 import sys
@@ -61,7 +61,7 @@ def _reference_scales(scales_2d, cu, groups, valid_cols):
     return blocked[0], blocked[1].bool(), blocked[2].bool()
 
 
-def test_rows_match_quack(device, width: int, gather: bool, relu_sq: bool) -> None:
+def test_rows_match_quack(device, width: int, gather: bool) -> None:
     generator = torch.Generator(device=device).manual_seed(_SEED + width)
     total = sum(_GROUPS)
     cu = _cu(_GROUPS, device)
@@ -69,10 +69,8 @@ def test_rows_match_quack(device, width: int, gather: bool, relu_sq: bool) -> No
     source[:, :8] *= 64  # outlier channels, as the residual stream has
     source = source.to(torch.bfloat16)
     rows = torch.randperm(total + 50, generator=generator, device=device)[:total].to(torch.int32) if gather else None
-    q, scales = quantize_rows(source if gather else source[:total], rows=rows, cu_seqlens=cu, relu_sq=relu_sq)
+    q, scales = quantize_rows(source if gather else source[:total], rows=rows, cu_seqlens=cu)
     picked = (source[rows.long()] if gather else source[:total]).float()
-    if relu_sq:
-        picked = torch.relu(picked).square()
     q_ref, s_ref = to_mx(picked.contiguous(), 32, "rceil")
     assert _differ(q, q_ref) <= _MISMATCH_MAX, f"values differ from to_mx: {_differ(q, q_ref):.2e}"
     ref, read, pad = _reference_scales(s_ref, cu, _GROUPS, width // 32)
@@ -180,11 +178,11 @@ def run(ctx):
     device = ctx.device
     checks: dict[str, bool] = {}
     for width in (2688, 1856):
-        for gather, relu_sq in ((True, False), (False, True), (False, False)):
+        for gather in (True, False):
             record_check(
                 checks,
-                f"rows_match_quack[{width},gather={gather},relu_sq={relu_sq}]",
-                functools.partial(test_rows_match_quack, device, width, gather, relu_sq),
+                f"rows_match_quack[{width},gather={gather}]",
+                functools.partial(test_rows_match_quack, device, width, gather),
             )
     record_check(
         checks, "a_padded_receive_reads_no_padding", functools.partial(test_a_padded_receive_reads_no_padding, device)

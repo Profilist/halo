@@ -28,6 +28,7 @@ halo/kernels/moe_gate_scale.py
 halo/kernels/row_pad.py
 halo/kernels/deferred_weight_grads.py
 halo/kernels/quack_if_rewrite.py
+halo/kernels/quack_blockscaled_varlen.py
 halo/models/gradient_checkpointing.py
 halo/models/checkpoint_graphs.py
 halo/models/moe/**

@@ -74,13 +74,12 @@ def _mxfp8_rows_kernel(
     GROUPS_P2: tl.constexpr,
     VARLEN: tl.constexpr,
     GATHER: tl.constexpr,
-    RELU_SQ: tl.constexpr,
     BLOCK_M: tl.constexpr,
     FMAX: tl.constexpr,
 ):
     """One program: ``BLOCK_M`` output rows by one 128-column atom column. Output row ``s`` reads ``x[rows[s]]`` (or
-    ``x[s]``), optionally takes relu², and lands in its group's tiles: varlen (``cu``) or ``group_rows`` rows a group
-    at ``group_tiles`` tiles a group. Varlen rows at or past ``cu[GROUPS]`` are padding and left unwritten."""
+    ``x[s]``) and lands in its group's tiles: varlen (``cu``) or ``group_rows`` rows a group at ``group_tiles`` tiles a
+    group. Varlen rows at or past ``cu[GROUPS]`` are padding and left unwritten."""
     pid_k = tl.program_id(1)
     s = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     limit = S
@@ -92,9 +91,6 @@ def _mxfp8_rows_kernel(
     src = tl.load(rows_ptr + s, mask=valid, other=0).to(tl.int64) if GATHER else s
     x = tl.load(x_ptr + src[:, None] * x_stride + cols[None, :], mask=valid[:, None] & col_ok[None, :], other=0.0)
     x = x.to(tl.float32)
-    if RELU_SQ:
-        x = tl.maximum(x, 0.0)
-        x = x * x
     blocks = tl.reshape(x, (BLOCK_M, 4, 32))
     biased = _e8m0_biased(tl.max(tl.abs(blocks), axis=2), FMAX)
     q = tl.reshape(_e4m3(blocks, biased[:, :, None], FMAX), (BLOCK_M, 128))
@@ -152,23 +148,28 @@ def _scale_buffer(lead: int, tiles: int, k: int, device: torch.device) -> torch.
     return torch.empty(shape, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
 
 
+def varlen_scales(rows: int, groups: int, k: int, device: torch.device) -> torch.Tensor:
+    """An unwritten varlen-M scale buffer for ``rows`` rows of ``k`` in ``groups`` groups, as :func:`quantize_rows`
+    fills it, for a GEMM epilogue that writes the scales itself."""
+    return _scale_buffer(1, varlen_scale_tiles(rows, groups), k, device)
+
+
 def quantize_rows(
     x: torch.Tensor,
     *,
     rows: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
-    relu_sq: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """MXFP8 rows along ``x``'s last axis, for a GEMM operand that contracts over it: ``(q [S, K] e4m3, scales)``.
     ``rows`` (int32 ``[S]``) gathers ``x[rows]``; ``cu_seqlens`` (int32 ``[G + 1]``) lays the scales out as a varlen-M
     GEMM's one padded ``(1, tiles, rk, 32, 4, 4)`` buffer, where rows past ``cu_seqlens[-1]`` stay unwritten; without
-    it, one dense group. ``relu_sq`` quantizes ``relu(x)²``. ``x``: ``[R, K]``, unit last stride, ``K % 32 == 0``."""
+    it, one dense group. ``x``: ``[R, K]``, unit last stride, ``K % 32 == 0``."""
     if x.stride(-1) != 1 or x.shape[-1] % MX_BLOCK:
         raise ValueError(f"quantize_rows takes [R, K] rows with a unit last stride and K % 32 == 0, got {x.shape}.")
     total, width = (rows.shape[0] if rows is not None else x.shape[0]), x.shape[-1]
     groups = 1 if cu_seqlens is None else cu_seqlens.shape[0] - 1
     q = torch.empty((total, width), dtype=torch.float8_e4m3fn, device=x.device)
-    scales = _scale_buffer(1, varlen_scale_tiles(total, groups), width, x.device)
+    scales = varlen_scales(total, groups, width, x.device)
     if total:
         grid = (triton.cdiv(total, _ROWS_PER_PROGRAM), triton.cdiv(width, 128))
         _mxfp8_rows_kernel[grid](
@@ -187,7 +188,6 @@ def quantize_rows(
             GROUPS_P2=triton.next_power_of_2(groups),
             VARLEN=cu_seqlens is not None,
             GATHER=rows is not None,
-            RELU_SQ=relu_sq,
             BLOCK_M=_ROWS_PER_PROGRAM,
             FMAX=E4M3_MAX,
             num_warps=_NUM_WARPS,
@@ -225,7 +225,6 @@ def quantize_weights(w: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Ten
             GROUPS_P2=1,
             VARLEN=False,
             GATHER=False,
-            RELU_SQ=False,
             BLOCK_M=_ROWS_PER_PROGRAM,
             FMAX=E4M3_MAX,
             num_warps=_NUM_WARPS,
