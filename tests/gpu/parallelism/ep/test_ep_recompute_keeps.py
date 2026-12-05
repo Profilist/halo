@@ -2,8 +2,10 @@
 """The recompute plan's keeps on 2 GPUs, a tiny Nemotron-H under EP=2 on the quack expert FFN, reentrant
 checkpointing, CUDA graphs off. Model level: with every layer keeping, the recompute skips the expert up projection
 (counted), a measured step records every layer's tokens and each MoE layer's keep, and the loss and every gradient are
-bit for bit the full recompute's. Trainer level: SFT with the plan's callback plans every MoE layer from step 3 and
-trains to the same loss at every step as without it. The tiny Mamba layers run upstream's mixer, which offers no keep:
+bit for bit the full recompute's; with every layer's checkpointing off they are bit for bit the never checkpointed
+model's. Trainer level: SFT with the plan's callback keeps every MoE layer from step 3 and trains to the same loss at
+every step as without it, and with unchecked layers on leaves every layer unchecked and trains within bf16 rounding of
+it. The tiny Mamba layers run upstream's mixer, which offers no keep:
 the Mamba and FA4 keeps are checked at Lightning's widths in models/test_nemotron_h_recompute_keeps.py.
 
 Usage:
@@ -45,6 +47,9 @@ SEED = 42
 BATCH, SEQ = 2, 256
 STEPS = 6
 LEARNING_RATE = 1e-4
+# An unchecked MoE layer computes its output where the recompute skips it, which moves where bf16 rounds the routing
+# weight, so its steps drift from the full recompute's by a few rounding steps.
+LOSS_REL_TOL = 1e-2
 LIGHTNING_REVISION = "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"
 ATTENTION = "sdpa"
 
@@ -75,18 +80,22 @@ def _counted():
         yield {"expert_up_projections": up}
 
 
-def _model_arm(ctx, keeps: bool) -> dict:
-    """A warm step (measured), then a counted step: its loss, gradients and counts."""
+def _model_arm(ctx, keeps: bool = False, checkpointing: str = "on") -> dict:
+    """A warm step (measured), then a counted step: its loss, gradients and counts. ``checkpointing`` is ``on``,
+    ``unchecked`` (the scoped checkpoint installed, every layer's then off) or ``never``."""
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"]).to(ctx.device, torch.bfloat16)
     model.config._attn_implementation = ATTENTION
     apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
-    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    if checkpointing != "never":
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     model.train()
     layers = plan_layers(model)
     for layer in layers:
         layer_recompute(layer).keeps = keeps
         layer_recompute(layer).reading = RecomputeReading()
+        if checkpointing == "unchecked":
+            layer.gradient_checkpointing = False
     ids, labels = random_token_batch(model.get_input_embeddings().num_embeddings, BATCH, SEQ, ctx.device, SEED)
     with _eager_quack_layers(), _counted() as counts:
         for counted in (False, True):
@@ -121,7 +130,7 @@ class _Losses(TrainerCallback):
             self.losses.append(logs["loss"])
 
 
-def _trainer_arm(ctx, base: str, tokenizer, planned: bool) -> dict:
+def _trainer_arm(ctx, base: str, tokenizer, planned: bool, unchecked: bool = False) -> dict:
     parallelism = ParallelismConfig(ep_size=ctx.world_size, ep_rows_per_device=BATCH, ep_declared_max_length=SEQ)
     model, _ = load_distributed_model(
         base,
@@ -132,7 +141,9 @@ def _trainer_arm(ctx, base: str, tokenizer, planned: bool) -> dict:
         use_liger_kernel=False,
     )
     config = SFTConfig(
-        output_dir=os.path.join(shared_output_dir(ctx), "planned" if planned else "full"),
+        output_dir=os.path.join(
+            shared_output_dir(ctx), "unchecked" if unchecked else "planned" if planned else "full"
+        ),
         max_steps=STEPS,
         per_device_train_batch_size=BATCH,
         learning_rate=LEARNING_RATE,
@@ -153,6 +164,7 @@ def _trainer_arm(ctx, base: str, tokenizer, planned: bool) -> dict:
     rows = tokenized_rows(vocab_size, STEPS * BATCH * ctx.world_size, seed=SEED, length=SEQ, prompt=SEQ // 8)
     # Built before the trainer, as the scripts build it: the trainer takes checkpointing off its arguments.
     plan = build_recompute_plan_callback(config, model, parallelism, DistributedSFTTrainer) if planned else None
+    os.environ["HALO_RECOMPUTE_PLAN_UNCHECKED"] = "1" if unchecked else "0"
     with _eager_quack_layers(), _counted() as counts:
         trainer = DistributedSFTTrainer(
             model=model,
@@ -170,6 +182,7 @@ def _trainer_arm(ctx, base: str, tokenizer, planned: bool) -> dict:
         result = {
             "losses": losses.losses,
             "kept": None if plan is None else plan.kept,
+            "unchecked": None if plan is None else plan.unchecked,
             "layers": len(plan_layers(trainer.model)),
             "up_projections": counts["expert_up_projections"].call_count,
             "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
@@ -184,8 +197,10 @@ def run(ctx):
     enable_full_determinism(SEED)
     checks, metrics = {}, {}
 
-    full = _model_arm(ctx, keeps=False)
+    full = _model_arm(ctx)
     kept = _model_arm(ctx, keeps=True)
+    never = _model_arm(ctx, checkpointing="never")
+    unchecked = _model_arm(ctx, checkpointing="unchecked")
     kinds = kept["kinds"]
     moe = kinds.count("moe")
     keeping = [index for index, kind in enumerate(kinds) if kind == "moe"]
@@ -206,6 +221,10 @@ def run(ctx):
     checks["the_loss_is_the_same"] = torch.equal(kept["loss"], full["loss"])
     checks["every_gradient_is_the_same"] = same_grads
     metrics["worst_grad_abs_diff"] = worst
+    checks["unchecked_layers_run_each_up_projection_once"] = unchecked["counts"] == {"expert_up_projections": moe}
+    checks["unchecked_layers_are_bit_for_bit_the_never_checkpointed_model"] = torch.equal(
+        unchecked["loss"], never["loss"]
+    ) and all(torch.equal(unchecked["grads"][name], grad) for name, grad in never["grads"].items())
 
     tokenizer = try_cached_tokenizer(QWEN3_0_6B) or load_cached_tokenizer(
         NEMOTRON_3_5_LIGHTNING, revision=LIGHTNING_REVISION
@@ -216,6 +235,7 @@ def run(ctx):
     barrier()
     trained_full = _trainer_arm(ctx, base, tokenizer, planned=False)
     trained_kept = _trainer_arm(ctx, base, tokenizer, planned=True)
+    trained_unchecked = _trainer_arm(ctx, base, tokenizer, planned=True, unchecked=True)
     log(
         f"trainer level: kept {trained_kept['kept']} of {trained_kept['layers']} layers, up projections "
         f"{trained_full['up_projections']} / {trained_kept['up_projections']}, losses full {trained_full['losses']} "
@@ -230,7 +250,20 @@ def run(ctx):
     checks["every_step_loss_is_the_same"] = (
         len(trained_full["losses"]) == STEPS and trained_kept["losses"] == trained_full["losses"]
     )
+    gaps = [abs(a - b) / abs(b) for a, b in zip(trained_unchecked["losses"], trained_full["losses"], strict=True)]
+    log(f"unchecked: {trained_unchecked['unchecked']} unchecked, losses {trained_unchecked['losses']}")
+    checks["the_plan_leaves_every_layer_of_a_roomy_run_unchecked"] = trained_unchecked["unchecked"] == list(
+        range(trained_unchecked["layers"])
+    )
+    # From step 3 the unchecked steps run no recompute, and leave the expert output's rounding where it was.
+    checks["the_unchecked_steps_run_no_recompute"] = trained_full["up_projections"] - trained_unchecked[
+        "up_projections"
+    ] == ((STEPS - 2) * moe)
+    checks["every_unchecked_step_loss_stays_close"] = (
+        trained_unchecked["losses"][:2] == trained_full["losses"][:2] and max(gaps) <= LOSS_REL_TOL
+    )
     metrics["losses"] = trained_kept["losses"]
+    metrics["unchecked_loss_gap"] = max(gaps)
     return {"checks": checks, "metrics": metrics}
 
 

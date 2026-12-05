@@ -1,6 +1,6 @@
 """The recompute plan's callback: measure step :data:`MEASURE_STEP` under the full recompute, agree across the world
-which decoder layers keep their keep sites' tensors for the recompute, apply that from the next step, and turn it off
-on every rank at the first later step that reserves into the margin."""
+which decoder layers keep their keep sites' tensors for the recompute and which leave checkpointing off, apply that
+from the next step, and turn it off on every rank at the first later step that reserves into the margin."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.loops import is_looped
 from halo.models.recompute_plan import (
     LayerKeepReading,
+    LayerUncheckReading,
     StepMemoryPeaks,
     is_over_check_headroom,
     resolve_allowed_allocated_bytes,
@@ -26,6 +27,8 @@ from halo.models.recompute_plan import (
     resolve_kept_layers,
     resolve_plan_margin,
     resolve_predicted_peak_bytes,
+    resolve_unchecked_layers,
+    uses_unchecked_layers,
 )
 from halo.runtime.consensus import DeferredRankFailure, rank_max, rank_min, reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process
@@ -37,9 +40,9 @@ _GIB = 2**30
 
 class RecomputePlanCallback(TrainerCallback):
     """Measures this process's step :data:`MEASURE_STEP`, where every checkpointed decoder layer's scope records its
-    first passes' tokens and what its keep sites offer, then plans from the next step on, and checks every step the
-    plan runs. Plans only where each layer's largest measured first pass took ``expected_tokens``, the largest
-    micro-batch the run can hold."""
+    first passes' tokens, what its keep sites offer and what its recompute left allocated in what time, then plans from
+    the next step on, and checks every step the plan runs. Plans only where each layer's largest measured first pass
+    took ``expected_tokens``, the largest micro-batch the run can hold."""
 
     def __init__(self, *, expected_tokens: int, total_device_bytes: int, margin: float, reader: MemoryReader):
         self.expected_tokens = expected_tokens
@@ -47,9 +50,11 @@ class RecomputePlanCallback(TrainerCallback):
         self.margin = margin
         self.reader = reader
         self.kept: list[int] = []
+        self.unchecked: list[int] = []
         self._steps_begun = 0
         self._backward_peak: int | None = None
         self._layers: list = []
+        self._checkpointed: list[bool] = []
         self._checked = False
         # The world's largest reserved and allocated bytes over the planned steps, for the train-end line.
         self._planned_peaks = (0, 0)
@@ -68,14 +73,15 @@ class RecomputePlanCallback(TrainerCallback):
     def on_step_end(self, args, state, control, **kwargs):
         if self._steps_begun == MEASURE_STEP:
             self._plan(state.global_step)
-        elif self.kept:
+        elif self.kept or self.unchecked:
             self._check(state.global_step)
 
     def on_train_end(self, args, state, control, **kwargs):
         if self._checked and is_global_main_process():
             reserved, allocated = self._planned_peaks
             logger.info(
-                f"Recompute plan over the run: {len(self.kept)} layers keeping at the end, largest step under the plan "
+                f"Recompute plan over the run: {len(self.kept)} layers keeping and {len(self.unchecked)} unchecked at "
+                f"the end, largest step under the plan "
                 f"{allocated / _GIB:.2f} GiB allocated and {reserved / _GIB:.2f} GiB reserved of "
                 f"{self.total_device_bytes / _GIB:.2f} GiB."
             )
@@ -90,9 +96,17 @@ class RecomputePlanCallback(TrainerCallback):
         ratio = -(-self.reader.reserved_peak() * RESERVED_RATIO_SCALE // max(peak, 1))
         read = [reading for reading in readings if reading.tokens]
         off_shape = any(reading.tokens != self.expected_tokens for reading in read)
+        if torch.cuda.is_available() and any(reading.recompute_events for reading in readings):
+            # Once, at the measured step's end, so each recompute's events can be read.
+            torch.cuda.synchronize()
         local = [peak, backward_peak, ratio, self.reader.non_torch(), int(off_shape), int(not read)]
         for reading in readings:
-            local += [reading.keep_bytes, reading.keep_flops]
+            local += [
+                reading.keep_bytes,
+                reading.keep_flops,
+                reading.recompute_bytes,
+                reading.recompute_microseconds(),
+            ]
         world = rank_max(local)
         peak, backward_peak, ratio, non_torch, off_shape, unread = world[:6]
         if unread or off_shape:
@@ -111,24 +125,35 @@ class RecomputePlanCallback(TrainerCallback):
             backward_peak=backward_peak,
             reserved_peak=-(-peak * ratio // RESERVED_RATIO_SCALE),
         )
-        layers = [
-            LayerKeepReading(index, world[6 + 2 * index], world[7 + 2 * index]) for index in range(len(self._layers))
-        ]
+        fields = [world[6 + 4 * index : 10 + 4 * index] for index in range(len(self._layers))]
+        layers = [LayerKeepReading(index, keep, flops) for index, (keep, flops, _, _) in enumerate(fields)]
         budget = resolve_keep_budget_bytes(peaks, self.margin)
-        self.kept = resolve_kept_layers(layers, budget)
+        kept = resolve_kept_layers(layers, budget)
+        unchecked = []
+        if uses_unchecked_layers():
+            held = {index: layers[index].nbytes for index in kept}
+            left = budget - sum(held.values())
+            recomputes = [LayerUncheckReading(index, nbytes, us) for index, (_, _, nbytes, us) in enumerate(fields)]
+            unchecked = resolve_unchecked_layers(recomputes, held, left)
+        self.kept = [index for index in kept if index not in unchecked]
+        self.unchecked = unchecked
         reject_divergent_settings(
-            {"kept_layers": self.kept},
+            {"kept_layers": self.kept, "unchecked_layers": self.unchecked},
             "The recompute plan",
             "Set HALO_RECOMPUTE_PLAN=0 to recompute every layer in full.",
         )
-        self._apply(self.kept)
+        self._checkpointed = [layer.gradient_checkpointing for layer in self._layers]
+        self._apply(self.kept, self.unchecked)
         if is_global_main_process():
             kept_bytes = sum(layers[index].nbytes for index in self.kept)
+            unchecked_bytes = sum(fields[index][2] for index in self.unchecked)
             offered = [reading for reading in layers if reading.nbytes]
+            predicted = resolve_predicted_peak_bytes(peaks, kept_bytes + unchecked_bytes)
             logger.info(
                 f"Recompute plan at step {step}: {len(self.kept)} of {len(offered)} layers keep "
                 f"{kept_bytes / _GIB:.2f} of {sum(r.nbytes for r in offered) / _GIB:.2f} GiB for their recompute "
-                f"(layers {self.kept}); predicted peak {resolve_predicted_peak_bytes(peaks, kept_bytes) / _GIB:.2f} "
+                f"(layers {self.kept}), {len(self.unchecked)} leave checkpointing off for "
+                f"{unchecked_bytes / _GIB:.2f} GiB (layers {self.unchecked}); predicted peak {predicted / _GIB:.2f} "
                 f"GiB allocated against {resolve_allowed_allocated_bytes(peaks, self.margin) / _GIB:.2f} GiB allowed "
                 f"(measured: "
                 f"peak {peak / _GIB:.2f}, before the optimizer {backward_peak / _GIB:.2f}, reserved "
@@ -154,13 +179,15 @@ class RecomputePlanCallback(TrainerCallback):
             )
         self._checked = True
         if over:
-            self.kept = []
-            self._apply(self.kept)
+            self.kept, self.unchecked = [], []
+            self._apply(self.kept, self.unchecked)
 
-    def _apply(self, kept: list[int]) -> None:
-        chosen = set(kept)
+    def _apply(self, kept: list[int], unchecked: list[int]) -> None:
+        """Only the flags move, between steps: a layer's keep, and its checkpointing, off where it is unchecked and as
+        the plan found it elsewhere."""
         for index, layer in enumerate(self._layers):
-            layer_recompute(layer).keeps = index in chosen
+            layer_recompute(layer).keeps = index in kept
+            layer.gradient_checkpointing = self._checkpointed[index] and index not in unchecked
 
 
 def resolve_recompute_plan_refusal(
