@@ -276,15 +276,21 @@ DeepEP leaves, so the most it saves is the shorter of the two minus that slowdow
 layer that dispatches at least `HALO_EP_OVERLAP_MIN_TOKENS` tokens per rank (8,192), below which a step is bound by
 the host:
 
-- The shared expert on a side stream (`HALO_EP_SHARED_OVERLAP`), launched before the forward dispatch, whose host
-  wait for the receive counts lets nothing launched after it overlap. Its backward runs on that stream too. In a
-  reentrant recompute the shared expert is built after the routed output, so backward reaches it first and queues its
-  gradient GEMMs beside the combine's backward, the dispatch of the output gradient; the input's gradient then sums
-  in the plain path's order, and the gradients match the path without the overlap bit for bit. Without a checkpoint,
-  or where a branch applies a live dropout (whose draws the recompute must repeat in order), the shared expert is built
+- The shared expert (`HALO_EP_SHARED_OVERLAP`) on the current stream under the combine
+  (`HALO_EP_SHARED_UNDER_COMBINE`, the default): the combine starts asynchronously, the shared expert's forward runs
+  while it transfers, and the stream waits for it before the routed and shared outputs add. The shared expert is built
+  between the expert output and the combine's node, in the first pass, the recompute and an unchecked layer alike, so
+  backward reaches the combine first: its backward, the dispatch of the output gradient, starts asynchronously, the
+  shared expert's backward runs while it transfers, and the expert output's gradient waits for it
+  (`OverlappedCombineFunction`). The input's gradient sums in the plain path's order, and nothing allocates on a second
+  stream. `HALO_EP_SHARED_UNDER_COMBINE=0` runs the shared expert on a side stream instead, launched before the
+  forward dispatch, whose host wait for the receive counts lets nothing launched after it overlap; its backward runs
+  on that stream, and in a reentrant recompute it is built after the routed output so its gradient GEMMs queue beside
+  the combine's backward. Without a checkpoint, or where a branch applies a live dropout, the side stream builds it
   first and its backward follows the routed one. The default is decided on the capacity the dispatch group agreed on
-  (elastic backend), the same on every rank, as the build order sets the order the gradient hooks reduce in. `HALO_EP_SHARED_OVERLAP=1` cost 4.6% on
-  Qwen3.5-122B-A10B `ep8` with activation offload at 64k; set `0` there.
+  (elastic backend), the same on every rank, as the build order sets the order the gradient hooks reduce in.
+  `HALO_EP_SHARED_OVERLAP=1` cost 4.6% on Qwen3.5-122B-A10B `ep8` with activation offload at 64k on the side stream;
+  set `0` there.
 - The routed experts' weight gradients beside the dispatch's backward, the combine of the input gradient
   (`HALO_EP_WGRAD_OVERLAP`). The combine's backward opens a window (`halo/kernels/deferred_weight_grads.py`) in which
   the expert GEMMs' backward (torch's grouped GEMM, the quack expert FFN) computes the input gradient and queues the

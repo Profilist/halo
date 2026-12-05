@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""The elastic backend's dispatch backward with compute under its combine: the current stream waits for the combine
-after that compute, and still waits when the compute raises, as the combine keeps reading and writing its buffers on
-DeepEP's stream."""
+"""The elastic backend's combines with compute under them: the dispatch backward's and the forward combine's current
+stream waits for the combine after that compute, and still waits when the compute raises, as the combine keeps reading
+and writing its buffers on DeepEP's stream; the overlapped combine backward leaves its transfer running and hands the
+wait to its caller."""
 
 from types import SimpleNamespace
 
@@ -25,9 +26,13 @@ class _Buffer:
     def __init__(self, log: list):
         self._log = log
 
-    def combine(self, x, *, handle, topk_weights, num_qps, async_with_compute_stream):
+    def combine(self, x, *, handle, topk_weights, num_qps, async_with_compute_stream, num_sms=0):
         self._log.append(("combine", async_with_compute_stream))
         return x, topk_weights, _Event(self._log)
+
+    def dispatch(self, x, *, handle, num_sms, num_qps, async_with_compute_stream):
+        self._log.append(("dispatch", async_with_compute_stream))
+        return x, None, None, handle, _Event(self._log)
 
 
 def _backend(log: list) -> _ElasticBackend:
@@ -62,6 +67,42 @@ def test_without_compute_the_combine_runs_on_the_stream():
     log = []
     _backend(log).dispatch_backward(torch.ones(2, HIDDEN), None, "handle")
     assert log == [("combine", False)]
+
+
+@pytest.mark.cpu
+def test_the_forward_combine_waits_after_the_compute_under_it():
+    log = []
+    _backend(log).combine_forward_under(torch.ones(2, HIDDEN), None, "handle", lambda: log.append("under"))
+    assert log == [("combine", True), "under", "wait"]
+
+
+@pytest.mark.cpu
+def test_a_raise_under_the_forward_combine_still_waits_for_it():
+    log = []
+
+    def under():
+        log.append("under")
+        raise RuntimeError("shared expert")
+
+    with pytest.raises(RuntimeError, match="shared expert"):
+        _backend(log).combine_forward_under(torch.ones(2, HIDDEN), None, "handle", under)
+    assert log == [("combine", True), "under", "wait"], "the stream went on without waiting for the combine"
+
+
+@pytest.mark.cpu
+def test_the_overlapped_gradient_dispatch_leaves_the_wait_to_its_caller():
+    log = []
+    _, wait = _backend(log).combine_backward_overlapped(torch.ones(2, HIDDEN), "handle")
+    assert log == [("dispatch", True)], "the overlapped dispatch waited before its caller asked"
+    wait()
+    assert log == [("dispatch", True), "wait"]
+
+
+@pytest.mark.cpu
+def test_the_plain_gradient_dispatch_runs_on_the_stream():
+    log = []
+    _backend(log).combine_backward(torch.ones(2, HIDDEN), "handle")
+    assert log == [("dispatch", False)]
 
 
 if __name__ == "__main__":

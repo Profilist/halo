@@ -302,6 +302,19 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    def combine_forward_under(self, x, topk_weights, handle, under: Callable[[], None]):
+        """:meth:`combine_forward` with ``under``, compute that reads neither, launched on the current stream while the
+        combine transfers where the backend runs it asynchronously, else after it."""
+        combined_x = self.combine_forward(x, topk_weights, handle)
+        under()
+        return combined_x
+
+    def combine_backward_overlapped(self, grad_combined_x, handle) -> tuple[torch.Tensor, Callable[[], None] | None]:
+        """:meth:`combine_backward` left transferring where the backend runs it asynchronously → ``(grad_x, wait)``:
+        nothing on the current stream may read ``grad_x`` before ``wait()``, which makes the current stream wait for
+        the transfer. ``wait`` is None where the transfer has already finished on the current stream."""
+        return self.combine_backward(grad_combined_x, handle), None
+
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
         if arena is not None:
@@ -499,12 +512,39 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
-    def combine_backward(self, grad_combined_x, handle):
-        # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
-        grad_x, _, _, _, _ = self.buffer.dispatch(
-            self._pad(grad_combined_x), handle=handle, num_sms=self._combine_grad_num_sms, num_qps=DEEPEP_NUM_QPS
+    def combine_forward_under(self, x, topk_weights, handle, under):
+        # The combine kernels go first on DeepEP's high-priority stream, so `under` fills the SMs they leave.
+        combined_x, _, event = self.buffer.combine(
+            self._pad(x),
+            handle=handle,
+            topk_weights=topk_weights,
+            num_sms=self._combine_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=True,
         )
-        return self._slice(grad_x)
+        try:
+            under()
+        finally:
+            # Even past a raise, the current stream must not reuse what the combine still reads or writes.
+            event.current_stream_wait()
+        return self._slice(combined_x)
+
+    def combine_backward(self, grad_combined_x, handle):
+        return self._combine_backward(grad_combined_x, handle, overlapped=False)[0]
+
+    def combine_backward_overlapped(self, grad_combined_x, handle):
+        return self._combine_backward(grad_combined_x, handle, overlapped=True)
+
+    def _combine_backward(self, grad_combined_x, handle, *, overlapped: bool):
+        # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
+        grad_x, _, _, _, event = self.buffer.dispatch(
+            self._pad(grad_combined_x),
+            handle=handle,
+            num_sms=self._combine_grad_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=overlapped,
+        )
+        return self._slice(grad_x), event.current_stream_wait if overlapped else None
 
     @property
     def wire_width(self) -> int:

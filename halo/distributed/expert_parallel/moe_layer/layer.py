@@ -27,7 +27,7 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_optional_flag
+from halo.env import env_flag, env_optional_flag
 from halo.hardware import current_device
 from halo.log import warn_once
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
@@ -39,9 +39,12 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# The shared-expert FFN on a side stream beside the dispatch all-to-all: forced on or off, else (unset) on for a
-# dispatch of at least HALO_EP_OVERLAP_MIN_TOKENS tokens. One stream per device.
+# The shared-expert FFN overlapped with DeepEP: forced on or off, else (unset) on for a dispatch of at least
+# HALO_EP_OVERLAP_MIN_TOKENS tokens.
 _SHARED_OVERLAP = env_optional_flag("HALO_EP_SHARED_OVERLAP")
+# Where an overlapped shared expert runs: on the current stream under the combine's transfer, its backward under the
+# dispatch of the output gradient (on), or on a side stream beside the dispatch (0). One side stream per device.
+_SHARED_UNDER_COMBINE = env_flag("HALO_EP_SHARED_UNDER_COMBINE", True)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 # Layer classes whose blocks were kept off their graphs by calls differing across ranks, logged once each.
 _graph_divergence_logged: set[str] = set()
@@ -307,13 +310,21 @@ class EPMoELayerBase(
         orig_shape: torch.Size,
         shared_fn: Callable[[], torch.Tensor] | None,
     ) -> torch.Tensor:
-        """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer
-        input and so runs beside the dispatch on a side stream (``HALO_EP_SHARED_OVERLAP``), where its backward runs
-        too."""
+        """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer input and so
+        overlaps DeepEP (``HALO_EP_SHARED_OVERLAP``): on the current stream under the combine's transfer, its backward
+        under the dispatch of the output gradient (``HALO_EP_SHARED_UNDER_COMBINE``), else on a side stream beside the
+        dispatch, where its backward runs too."""
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if flat.is_cuda and self._agree_shared_overlap(flat.shape[0], experts.shape[1]):
+        overlap = flat.is_cuda and self._agree_shared_overlap(flat.shape[0], experts.shape[1])
+        if overlap and _SHARED_UNDER_COMBINE:
+            # Built after the routed experts in every pass, so a recompute draws a live dropout's numbers in the first
+            # pass's order and the gradient hooks reduce in the same order on every rank.
+            routed, shared = self._dispatch_compute_combine(flat, experts, weights, input_dtype, under=shared_fn)
+            return self._routed_plus_shared(routed.view(*orig_shape), shared)
+
+        if overlap:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
@@ -361,10 +372,17 @@ class EPMoELayerBase(
         return output_sum(routed, shared) if self._OUTPUT_IS_RESIDUAL_TERM else routed + shared
 
     def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
-    ) -> torch.Tensor:
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        under: Callable[[], torch.Tensor] | None = None,
+    ):
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
-        inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
+        inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier. With
+        ``under`` → ``(combined, under())``, ``under`` run while the combine transfers
+        (:meth:`DeepEPDispatcher.combine_under`)."""
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
@@ -404,14 +422,19 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
-            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+            if under is None:
+                combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+            else:
+                combined, under_result = self.dispatcher.combine_under(
+                    output, recv_topk_weights, handle, under, owner=self
+                )
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the
             # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
-        return combined
+        return combined if under is None else (combined, under_result)
 
     def collective_graph_hooks(self) -> CollectiveGraphHooks | None:
         """How this layer's block replays its reentrant checkpoint as CUDA graphs (``HALO_EP_CHECKPOINT_GRAPHS``), or

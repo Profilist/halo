@@ -99,10 +99,18 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return self._expert_activation(gate_up)
 
     def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
-    ) -> torch.Tensor:
-        routed = super()._dispatch_compute_combine(self.fc1_latent_proj(flat), experts, weights, input_dtype)
-        return self.fc2_latent_proj(routed)
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        under: Callable[[], torch.Tensor] | None = None,
+    ):
+        latent = self.fc1_latent_proj(flat)
+        if under is None:
+            return self.fc2_latent_proj(super()._dispatch_compute_combine(latent, experts, weights, input_dtype))
+        routed, shared = super()._dispatch_compute_combine(latent, experts, weights, input_dtype, under=under)
+        return self.fc2_latent_proj(routed), shared
 
     def replicated_named_params(self) -> list:
         return super().replicated_named_params() + self._submodule_named_params(

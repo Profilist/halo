@@ -3,7 +3,8 @@
 reentrant checkpoint, whose nested backwards each fire one layer's hooks, every gradient and the loss match one reduce
 per gradient bit for bit, with at most one all-reduce per layer, and inside ``deferred_grad_reductions`` (the trainer's step)
 with one per bucket across the layers, finished as the context exits. With the shared expert on its side stream, whose
-hooks then fire there, and buckets small enough to start and finish inside the backward, they still match.
+hooks then fire there, or under the combine, whose backward hooks fire while the output gradient's dispatch transfers,
+and buckets small enough to start and finish inside the backward, they still match.
 
 The negative control never adds a bucket's average back, which the gradient check must catch.
 """
@@ -42,12 +43,14 @@ def _step(
     buckets: bool,
     deferred: bool,
     side_stream: bool = False,
+    under_combine: bool = False,
     cap_bytes=None,
     control=False,
     delay_side_stream=False,
 ):
     """The loss, every gradient, and the sizes of the all-reduces the backward's hooks ran, on the second of two steps
-    (the first warms the kernels). ``side_stream`` forces the shared expert onto its stream; ``cap_bytes`` sizes the
+    (the first warms the kernels). ``side_stream`` forces the shared expert onto its stream, ``under_combine`` under the
+    combine; ``cap_bytes`` sizes the
     buckets; ``delay_side_stream`` queues a long kernel on any stream but the default one before each hook's take."""
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES[family]).to(ctx.device, torch.bfloat16)
@@ -70,7 +73,10 @@ def _step(
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_BUCKETS", buckets))
-        stack.enter_context(mock.patch.object(ep_layer, "_SHARED_OVERLAP", True if side_stream else None))
+        stack.enter_context(
+            mock.patch.object(ep_layer, "_SHARED_OVERLAP", True if side_stream or under_combine else None)
+        )
+        stack.enter_context(mock.patch.object(ep_layer, "_SHARED_UNDER_COMBINE", under_combine))
         if cap_bytes is not None:
             stack.enter_context(mock.patch.object(grad_reduce, "BUCKET_MAX_BYTES", cap_bytes))
             stack.enter_context(mock.patch.object(grad_reduce, "_last_window_numel", {}))
@@ -151,6 +157,15 @@ def run(ctx):
     log(f"{ARGS.family} side stream delayed: {len(differing)} gradients differ")
     checks["side_stream_delayed_loss_matches_bitwise"] = torch.equal(loss, side_loss)
     checks["side_stream_delayed_grads_match_bitwise"] = not differing
+    # Under the combine the shared expert's hooks fire on the default stream while the gradient's dispatch transfers.
+    loss, grads, reduces, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, under_combine=True, cap_bytes=cap)
+    differing = _differing(grads, side_grads)
+    log(
+        f"{ARGS.family} under the combine, small buckets: {len(reduces)} all-reduces, {len(differing)} gradients differ"
+    )
+    checks["under_combine_small_buckets_start_inside_the_backward"] = len(reduces) > 1
+    checks["under_combine_small_buckets_loss_matches_bitwise"] = torch.equal(loss, side_loss)
+    checks["under_combine_small_buckets_grads_match_bitwise"] = not differing
     _, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, control=True)
     differing = _differing(grads, ref_grads)
     log(f"{ARGS.family} control: {len(differing)} gradients differ")

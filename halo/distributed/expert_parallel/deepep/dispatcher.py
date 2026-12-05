@@ -75,15 +75,53 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
     return grad_x, grad_topk_weights
 
 
-def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
+def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTransfer | None = None) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. It opens the window in which the
-    layer's expert backward defers its weight GEMMs to the dispatch's backward."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    layer's expert backward defers its weight GEMMs to the dispatch's backward. With ``pending`` the dispatch is left
+    transferring and ``pending`` waits for it, so what backward reaches before the expert output's gradient runs under
+    it."""
+    backend = ctx.dispatcher.backend
+    if pending is None:
+        grad_x = backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    else:
+        grad_x, pending.wait = backend.combine_backward_overlapped(grad_combined_x.contiguous(), ctx.handle)
     if EP_WGRAD_OVERLAP and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS:
         open_weight_grad_window()
     if grad_x.dtype != ctx.input_dtype:
+        if pending is not None:
+            pending.finish()  # the cast reads the received rows
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
+
+
+class _PendingTransfer:
+    """The dispatch an overlapped combine's backward left transferring, which the expert output's gradient waits for."""
+
+    __slots__ = ("wait",)
+
+    def __init__(self):
+        self.wait: Callable[[], None] | None = None
+
+    def finish(self) -> None:
+        """Make the current stream wait for the transfer, once."""
+        wait, self.wait = self.wait, None
+        if wait is not None:
+            wait()
+
+
+class _AwaitTransferFunction(torch.autograd.Function):
+    """The identity on an overlapped combine's input; its backward makes the stream wait for the gradient's transfer
+    before the expert backward reads it."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, pending: _PendingTransfer):
+        ctx.pending = pending
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_x):
+        ctx.pending.finish()
+        return grad_x, None
 
 
 class DeepEPDispatchFunction(torch.autograd.Function):
@@ -166,6 +204,24 @@ class ReplayCombineFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_combined_x):
         return _combine_backward(ctx, grad_combined_x), None, None, None, None
+
+
+class OverlappedCombineFunction(torch.autograd.Function):
+    """A combine whose rows already transferred with compute under it, or a recompute's replay of one; its backward is
+    the dispatch of the gradient, left transferring for ``pending``. Built after that compute, so backward reaches it
+    first and the compute's own backward, which sits between it and ``pending``'s wait, runs under the dispatch."""
+
+    @staticmethod
+    def forward(ctx, x, topk_weights, handle, dispatcher, combined_x, pending):
+        ctx.dispatcher = dispatcher
+        ctx.handle = handle
+        ctx.input_dtype = x.dtype
+        ctx.pending = pending
+        return combined_x
+
+    @staticmethod
+    def backward(ctx, grad_combined_x):
+        return _combine_backward(ctx, grad_combined_x, ctx.pending), None, None, None, None, None
 
 
 class DeepEPDispatcher:
@@ -307,6 +363,41 @@ class DeepEPDispatcher:
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot["combined"] = combined.detach()
         return combined
+
+    def combine_under(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        under: Callable[[], torch.Tensor],
+        *,
+        owner: nn.Module,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`combine` with ``under``, compute that reads neither the expert output nor the combined rows (a shared
+        expert), on the current stream while they transfer → ``(combined, under())``. Its backward, reached first as
+        ``under`` is built before the combine's node, starts the dispatch of the gradient asynchronously, so
+        ``under``'s backward runs while it transfers, and the expert output's gradient waits for it. In a recompute
+        the combine replays and ``under`` runs alone, in the same order."""
+        if self._noop:
+            return x, under()
+        pending = _PendingTransfer()
+        x = _AwaitTransferFunction.apply(x, pending)
+        scope = active_recompute_scope()
+        slot = scope.slot(owner, "combine") if scope is not None else None
+        if slot is not None and scope.is_recompute:
+            result = under()
+            return OverlappedCombineFunction.apply(x, topk_weights, handle, self, slot["combined"], pending), result
+        results: list[torch.Tensor] = []
+        combined_x = self.backend.combine_forward_under(
+            self.backend.wire_rows(x.detach()),
+            topk_weights.detach().to(dtype=torch.float32).contiguous(),
+            handle,
+            lambda: results.append(under()),
+        )
+        combined = OverlappedCombineFunction.apply(x, topk_weights, handle, self, combined_x, pending)
+        if slot is not None:
+            slot["combined"] = combined.detach()
+        return combined, results[0]
 
     def is_combine_input_unused(self) -> bool:
         """Whether this pass's combine replays its cached output in a reentrant recompute, whose graph backward walks:
