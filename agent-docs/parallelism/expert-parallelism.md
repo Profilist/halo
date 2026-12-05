@@ -469,9 +469,10 @@ place of the product. The sites:
   [skips the expert output](#the-recompute-skips-the-expert-output) and so runs that GEMM alone; the routing sort the
   recompute replays lays the rows out alike;
 - Nemotron-H's Mamba `in_proj` output ([Mamba layers](../models/nemotron-h.md#mamba-layers));
-- FA4's dense output and log-sum-exp (`halo/models/attention/fa4_output_keep.py`): the first pass asks FA4 for the
-  log-sum-exp, and the recompute runs `FlashAttnFunc`'s own backward on the kept pair in place of the forward kernel.
-  Its context layout is FA4's, so it keeps only on flash-attn-4 4.0.0b37, and only plain softmax attention.
+- FA4's output and log-sum-exp (`halo/models/attention/fa4_output_keep.py`): the first pass asks FA4 for the
+  log-sum-exp, and the recompute runs `FlashAttnFunc`'s or `FlashAttnVarlenFunc`'s own backward on the kept pair in
+  place of the forward kernel; a batch-1 row takes the varlen entry point (`HALO_FA4_VARLEN_OUTPUT_KEEP`). Its
+  context layout is FA4's, so it keeps only on flash-attn-4 4.0.0b37, and only plain softmax attention.
 
 The non-reentrant checkpoint, a `no_grad` forward and a CUDA-graph capture keep nothing, and a layer keeps only where
 the [recompute plan](../training-methods/callbacks.md#recomputeplancallback) marked it from a measured step. The plan
