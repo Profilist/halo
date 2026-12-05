@@ -72,7 +72,9 @@ class _CausalLmLike(nn.Module):
         self.model.layers = nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8)])
 
 
-def _shard_calls(model, *, forward_tokens: int = 0, ignored_params: IdentityParamSet | None = None):
+def _shard_calls(
+    model, *, forward_tokens: int = 0, ignored_params: IdentityParamSet | None = None, moe_layers: tuple = ()
+):
     calls = []
     with (
         patch.object(fsdp, "fully_shard", side_effect=lambda mod, **kw: calls.append(mod)),
@@ -85,6 +87,7 @@ def _shard_calls(model, *, forward_tokens: int = 0, ignored_params: IdentityPara
             reshard_after_forward=False,
             ignored_params=ignored_params or IdentityParamSet(),
             forward_tokens=forward_tokens,
+            moe_layers=moe_layers,
         )
     return count, calls
 
@@ -167,6 +170,53 @@ def test_the_short_forward_units_turn_off(monkeypatch):
     monkeypatch.setattr(fsdp, "SHORT_FORWARD_UNITS", False)
     assert fsdp.layers_per_shard_group(False, fsdp.SHORT_FORWARD_TOKENS, 77 * 10**6, 52) == fsdp.LAYERS_PER_UNIT
     assert fsdp.layers_per_shard_group(True, 1, 2**20, 52) == 1
+
+
+def _moe_units(moe: list[bool], width: int) -> list[list[int]]:
+    layers = [nn.Linear(2, 2) for _ in moe]
+    return fsdp._layer_units(layers, [[] for _ in layers], [IdentityParamSet() for _ in layers], width, None, moe)
+
+
+@pytest.mark.parametrize(
+    "moe,width,expected",
+    [
+        # Nemotron-H's tiny pattern (Mamba, MoE, attention, MoE, Mamba, MoE): a unit opens at each MoE block.
+        ([False, True, False, True, False, True], 2, [[0], [1, 2], [3, 4], [5]]),
+        # Wider units end one short instead of on an MoE block; the trunk's last unit may still end on one.
+        ([False, True, False, True, False, True], 3, [[0, 1, 2], [3, 4], [5]]),
+        # An all-MoE model groups as before: no unit could end on another kind of layer.
+        ([True, True, True, True], 2, [[0, 1], [2, 3]]),
+        # One layer per unit (ZeRO-3) is unchanged.
+        ([False, True, False, True], 1, [[0], [1], [2], [3]]),
+    ],
+)
+def test_no_unit_ends_on_an_moe_block_it_could_end_before(moe, width, expected):
+    assert _moe_units(moe, width) == expected
+    plain = fsdp._layer_units(
+        [nn.Linear(2, 2) for _ in moe], [[] for _ in moe], [IdentityParamSet() for _ in moe], width
+    )
+    assert plain == [list(range(i, min(i + width, len(moe)))) for i in range(0, len(moe), width)]
+
+
+class _HybridMoEDecoder(nn.Module):
+    """Six layers in Nemotron-H's tiny pattern; the MoE blocks' ``mixer`` stands in for the EP layer."""
+
+    def __init__(self):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList(nn.Module() for _ in range(6))
+        for layer in self.model.layers:
+            layer.mixer = nn.Linear(8, 8, bias=False)
+        self.moe = tuple(self.model.layers[index].mixer for index in (1, 3, 5))
+
+
+@pytest.mark.parametrize("on,expected", [(True, [1, 2, 2, 1]), (False, [2, 2, 2])])
+def test_the_wrap_groups_by_moe_blocks_under_its_knob(monkeypatch, on, expected):
+    """``HALO_FSDP_MOE_UNITS=0`` keeps the plain grouping."""
+    monkeypatch.setattr(fsdp, "MOE_UNITS", on)
+    model = _HybridMoEDecoder()
+    _, calls = _shard_calls(model, moe_layers=model.moe)
+    assert [len(call) if isinstance(call, list) else 1 for call in calls[:-2]] == expected
 
 
 def test_a_model_with_no_layers_shards_its_root():
