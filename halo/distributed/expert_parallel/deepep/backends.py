@@ -37,6 +37,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.hardware import current_device
+from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, quantize_rows
 from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -242,6 +243,8 @@ class DeepEPBackend(ABC):
 
     # Whether the dispatch can keep its receive counts on the device (``dispatch_forward(sync_free=True)``).
     SUPPORTS_SYNC_FREE: bool = False
+    # Whether the dispatch can carry MXFP8 rows (``dispatch_forward(mxfp8=True)``).
+    SUPPORTS_MXFP8_DISPATCH: bool = False
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
@@ -268,12 +271,13 @@ class DeepEPBackend(ABC):
         call agrees ``call_digest()`` too (:attr:`call_digest`), where the backend takes one."""
 
     @abstractmethod
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free: bool = False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free: bool = False, mxfp8: bool = False):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1. With
         ``sync_free`` the host waits for nothing: the receive is sized for the most every rank can send at this
         forward's agreed capacity, the rows past :meth:`valid_receive_rows` hold garbage, and ``recv_counts`` is
-        None."""
+        None. With ``mxfp8`` (every rank of the group alike) the rows travel as MXFP8 and ``recv_x`` holds their bf16
+        values, laid out as a bf16 receive is."""
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         """The received row count of a sync-free dispatch, as a one-element int32 CUDA tensor."""
@@ -332,6 +336,7 @@ class _ElasticBackend(DeepEPBackend):
     256 on the wire and sliced back before results re-enter autograd."""
 
     SUPPORTS_SYNC_FREE = True
+    SUPPORTS_MXFP8_DISPATCH = True
 
     _arena: _ElasticArena | None
 
@@ -458,9 +463,13 @@ class _ElasticBackend(DeepEPBackend):
             f"{det_info}"
         )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+        if mxfp8 and sync_free:
+            raise ValueError("The MXFP8 dispatch runs where the receive counts reach the host, not sync-free.")
+        # MXFP8 rows ride unpadded: H e4m3 bytes plus H / 32 scales packed four to an int32 are 16-byte aligned.
+        payload = quantize_rows(x.contiguous(), packed=True) if mxfp8 else self._pad(x)
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
-            self._pad(x),
+            payload,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
@@ -471,6 +480,9 @@ class _ElasticBackend(DeepEPBackend):
             do_cpu_sync=not sync_free,
         )
         recv_counts = None if sync_free else tuple(handle.num_recv_tokens_per_expert_list)
+        if mxfp8:
+            # Widened at the wire width, as a bf16 receive lies, so the rows' consumers see one layout.
+            recv_x = dequantize_rows(*recv_x, width=self._padded_hidden)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     @property
@@ -647,9 +659,9 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
-        if sync_free:
-            raise NotImplementedError("The legacy V1 buffer has no sync-free dispatch")
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+        if sync_free or mxfp8:
+            raise NotImplementedError("The legacy V1 buffer has no sync-free or MXFP8 dispatch")
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )

@@ -2,11 +2,11 @@
 """blocked_mxfp8's operands against quack's own: values as quack's ``to_mx`` (rceil) rounds them, and every
 scale a block-scaled GEMM reads at the place quack's builders put it, gathered or not, at Lightning's widths
 (K 2688, and 1856 with a padded atom column) over groups that are empty, short and longer than a tile; a padded receive
-reads none of the rows past its count; both weight orientations. Then the quack expert FFN on those operands against
-fp64 within fp8's error and further off than bf16 (its up projection quantizing relu² in its epilogue), the same
-gradients without its output, the same bits with every scale buffer allocated as NaN
-(the bytes no kernel writes are never read into a kept output), and the controls: a scale layout off by one tile, and
-one read scale set to NaN, fail."""
+reads none of the rows past its count; rows with packed scales (DeepEP's layout) widen back to the same values, which
+quantize to themselves again; both weight orientations. Then the quack expert FFN on those operands against fp64
+within fp8's error and further off than bf16 (its up projection quantizing relu² in its epilogue), the same gradients
+without its output, the same bits with every scale buffer allocated as NaN (the bytes no kernel writes are never read
+into a kept output), and the controls: a scale layout off by one tile, and one read scale set to NaN, fail."""
 
 import functools
 import sys
@@ -92,6 +92,22 @@ def test_a_padded_receive_reads_no_padding(device) -> None:
     plain, laid = quantize_rows(source, rows=rows, cu_seqlens=cu), quantize_rows(source, rows=padded, cu_seqlens=cu)
     torch.cuda.synchronize()
     assert torch.equal(laid[0][:total].view(torch.uint8), plain[0].view(torch.uint8)), "the rows moved with padding"
+
+
+def test_packed_rows_widen_back_exactly(device) -> None:
+    """Rows quantized with packed scales (DeepEP's layout) and widened back are the to_mx values of the rows, at a wider
+    row width with zeros past the rows', and quantizing those values again gives them back unchanged."""
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    x = (torch.randn(1000, 2688, generator=generator, device=device) * 4).to(torch.bfloat16)
+    q, packs = quantize_rows(x, packed=True)
+    assert packs.dtype == torch.int32 and packs.shape == (1000, 21), f"packs {packs.dtype} {tuple(packs.shape)}"
+    wide = blocked_mxfp8.dequantize_rows(q, packs, width=2816)
+    q_ref, s_ref = to_mx(x.float(), 32, "rceil")
+    values = q_ref.float().view(1000, -1, 32) * torch.exp2(s_ref.view(torch.uint8).float() - 127)[..., None]
+    assert _differ(wide[:, :2688], values.view(1000, 2688).to(torch.bfloat16)) <= _MISMATCH_MAX, "values differ"
+    assert not wide[:, 2688:].any(), "the columns past the rows are not zero"
+    again = blocked_mxfp8.dequantize_rows(*quantize_rows(wide[:, :2688], packed=True))
+    assert torch.equal(again, wide[:, :2688]), "quantizing the widened rows again moved them"
 
 
 def test_weights_match_quack(device, dim: int, shape: tuple[int, int, int]) -> None:
@@ -221,6 +237,9 @@ def run(ctx):
             )
     record_check(
         checks, "a_padded_receive_reads_no_padding", functools.partial(test_a_padded_receive_reads_no_padding, device)
+    )
+    record_check(
+        checks, "packed_rows_widen_back_exactly", functools.partial(test_packed_rows_widen_back_exactly, device)
     )
     for dim, shape in ((-2, (16, 2688, 1856)), (-2, (16, 1856, 2688)), (-1, (16, 2688, 1856)), (-1, (3, 200, 96))):
         record_check(

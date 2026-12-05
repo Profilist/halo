@@ -560,7 +560,7 @@ class _RankZeroOfTwo(DeepEPBackend):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         pass
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
         self._sent = (x.shape[0], topk_weights.shape[1])
         if not self._receives:
             return x[:0].clone(), topk_idx[:0].clone(), topk_weights[:0].clone(), "handle", (0,) * self._local
