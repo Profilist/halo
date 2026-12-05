@@ -35,16 +35,22 @@ def _stack() -> list[RecomputeScope]:
 
 
 class RecomputeReading:
-    """What one layer's checkpoint showed over a measured step: the most tokens its first pass took, and over the
-    first pass that held the most, the bytes its keep sites offered and the FLOPs its recompute spends rebuilding
-    them."""
+    """What one layer's checkpoint showed over a measured step: the most tokens its first pass took; over the first
+    pass that held the most, the bytes its keep sites offered and the FLOPs its recompute spends rebuilding them; the
+    most a recompute left allocated (what the layer would hold unchecked), and each recompute's CUDA events."""
 
-    __slots__ = ("tokens", "keep_bytes", "keep_flops")
+    __slots__ = ("tokens", "keep_bytes", "keep_flops", "recompute_bytes", "recompute_events")
 
     def __init__(self):
         self.tokens = 0
         self.keep_bytes = 0
         self.keep_flops = 0
+        self.recompute_bytes = 0
+        self.recompute_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+
+    def recompute_microseconds(self) -> int:
+        """The longest recompute's GPU time; reads the events, so the step's work must have finished."""
+        return int(1000 * max((start.elapsed_time(end) for start, end in self.recompute_events), default=0.0))
 
 
 class LayerRecompute:
@@ -81,6 +87,7 @@ class RecomputeScope:
         "layer",
         "_keep_bytes",
         "_keep_flops",
+        "_recompute_start",
     )
 
     def __init__(self, layer: LayerRecompute | None = None):
@@ -94,6 +101,7 @@ class RecomputeScope:
         self.layer = layer
         self._keep_bytes = 0
         self._keep_flops = 0
+        self._recompute_start: tuple[int, torch.cuda.Event] | None = None
 
     @property
     def is_recompute(self) -> bool:
@@ -141,6 +149,10 @@ class RecomputeScope:
         self._pass += 1
         if self._pass == 1:
             self._original_pass_grad = torch.is_grad_enabled()
+        elif self._pass == 2 and self._times_recompute():
+            start = torch.cuda.Event(enable_timing=True)
+            start.record()
+            self._recompute_start = (torch.cuda.memory_allocated(), start)
         self._cursors.clear()
         _stack().append(self)
         return self
@@ -150,11 +162,25 @@ class RecomputeScope:
         reading = self.measuring()
         if reading is not None and self._keep_bytes > reading.keep_bytes:
             reading.keep_bytes, reading.keep_flops = self._keep_bytes, self._keep_flops
+        if self._recompute_start is not None:
+            allocated, start = self._recompute_start
+            end = torch.cuda.Event(enable_timing=True)
+            end.record()
+            self.layer.reading.recompute_events.append((start, end))
+            held = torch.cuda.memory_allocated() - allocated
+            self.layer.reading.recompute_bytes = max(self.layer.reading.recompute_bytes, held)
+            self._recompute_start = None
         # The last pass that reads the slots; the reentrant checkpoint keeps this scope until the loss is dropped, and
         # with it every layer's replay cache, DeepEP receive buffers included.
         if self.is_recompute:
             self._slots.clear()
         return False
+
+    def _times_recompute(self) -> bool:
+        """Whether this recompute is a measured step's grad-driven reentrant one on a CUDA device, whose allocation
+        delta and time price leaving its layer unchecked."""
+        layer = self.layer
+        return layer is not None and layer.reading is not None and self.is_reentrant and torch.cuda.is_available()
 
 
 def current_graph_task() -> int:

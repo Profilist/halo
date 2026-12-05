@@ -27,6 +27,7 @@ from halo.models.gradient_checkpointing import (
 )
 from halo.models.recompute_plan import (
     LayerKeepReading,
+    LayerUncheckReading,
     StepMemoryPeaks,
     is_over_check_headroom,
     resolve_allowed_allocated_bytes,
@@ -34,6 +35,7 @@ from halo.models.recompute_plan import (
     resolve_kept_layers,
     resolve_plan_margin,
     resolve_predicted_peak_bytes,
+    resolve_unchecked_layers,
 )
 from tests.common.gloo import run_gloo_ranks
 
@@ -69,6 +71,21 @@ def test_layers_keep_by_flops_per_byte_then_order_filling_what_fits():
     assert resolve_kept_layers(readings, 280) == [0, 2, 4]  # layer 1 no longer fits after 2, 4 and 0
     assert resolve_kept_layers(readings, 179) == [0, 2]  # 4 does not fit beside 2, and a 100-byte layer still does
     assert resolve_kept_layers(readings, 0) == []
+
+
+def test_layers_leave_checkpointing_off_by_recompute_time_per_added_byte():
+    """A kept layer adds only what its recompute leaves beyond its keep; the rest of the budget goes by time a byte."""
+    readings = [
+        LayerUncheckReading(0, 100, 50),  # 0.5 per byte
+        LayerUncheckReading(1, 100, 50),  # kept 80 of it: adds 20, 2.5 per byte
+        LayerUncheckReading(2, 40, 100),  # 2.5 per byte, after layer 1
+        LayerUncheckReading(3, 100, 0),  # no recompute measured
+    ]
+    held = {1: 80}
+    assert resolve_unchecked_layers(readings, held, 1000) == [0, 1, 2]
+    assert resolve_unchecked_layers(readings, held, 60) == [1, 2]
+    assert resolve_unchecked_layers(readings, held, 59) == [1]  # layer 2 no longer fits, nor layer 0
+    assert resolve_unchecked_layers(readings, {}, 0) == []
 
 
 def test_the_check_trips_in_the_last_half_of_the_margin():
@@ -225,8 +242,20 @@ def _reader(peak: int, reserved: int, non_torch: int) -> MemoryReader:
     return MemoryReader(lambda: 0, lambda: peak, lambda: reserved, lambda: None, lambda: non_torch)
 
 
+class _Elapsed:
+    """A recompute's start event as the plan reads it: the milliseconds to its end."""
+
+    def __init__(self, milliseconds: float):
+        self.milliseconds = milliseconds
+
+    def elapsed_time(self, _end) -> float:
+        return self.milliseconds
+
+
 def _callback_worker(rank: int, out_dir: str, case: str):
     layers = [nn.Linear(2, 2) for _ in range(LAYERS)]
+    for layer in layers:
+        layer.gradient_checkpointing = True
     plan_callback.plan_layers = lambda _model: layers
     reader = _reader(peak=40 * GIB, reserved=50 * GIB, non_torch=4 * GIB)
     callback = RecomputePlanCallback(expected_tokens=1024, total_device_bytes=100 * GIB, margin=0.1, reader=reader)
@@ -240,34 +269,46 @@ def _callback_worker(rank: int, out_dir: str, case: str):
                 # Rank 1 routes more rows into layer 1; layer 3 offers the most FLOPs per byte.
                 reading.keep_bytes = (8 + 6 * rank * (index == 1)) * GIB
                 reading.keep_flops = (10 if index == 3 else 1) * reading.keep_bytes
+                if case == "unchecked":
+                    # What each recompute left allocated, and its time; rank 1's layer 1 recompute runs longest.
+                    reading.recompute_bytes = (12, 4, 30, 9)[index] * GIB
+                    microseconds = (1000, 3000 if rank == 1 else 1000, 5000, 100)[index]
+                    reading.recompute_events = [(_Elapsed(microseconds / 1000), None)]
         callback.on_pre_optimizer_step(None, state, None)
         callback.on_step_end(None, state, None)
     planned = [layer_recompute(layer).keeps for layer in layers]
+    checkpointed = [layer.gradient_checkpointing for layer in layers]
     held = []
     # Steps 3 to 5: within the margin's first half, then rank 1's reserve grows into its last half at step 5.
-    for reserved in (70, 80, 92 if case == "check" else 80):
+    for reserved in (70, 80, 80 if case == "plan" else 92):
         callback.reader = _reader(peak=60 * GIB, reserved=(reserved if rank == 1 else 70) * GIB, non_torch=4 * GIB)
         callback.on_step_begin(None, state, None, model=None)
         callback.on_step_end(None, state, None)
         held.append(any(layer_recompute(layer).keeps for layer in layers))
+    after = [layer.gradient_checkpointing for layer in layers]
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
-        json.dump({"planned": planned, "held": held, "kept": callback.kept}, handle)
+        json.dump({"planned": planned, "checkpointed": checkpointed, "held": held, "after": after}, handle)
 
 
-@pytest.mark.parametrize("case", ["plan", "off_shape", "check"])
+@pytest.mark.parametrize("case", ["plan", "off_shape", "check", "unchecked"])
 def test_the_callback_plans_one_set_for_the_world_and_a_later_step_can_turn_it_off(tmp_path, case):
     run_gloo_ranks(_callback_worker, 2, str(tmp_path), case)
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
     assert results[0] == results[1]
-    planned = results[0]["planned"]
+    planned, checkpointed = results[0]["planned"], results[0]["checkpointed"]
     if case == "off_shape":
-        assert planned == [False] * LAYERS
+        assert planned == [False] * LAYERS and checkpointed == [True] * LAYERS
         return
     # Budget (90 - 4) * 40 / 50 - 40 = 28.8 GiB: layer 3 (8 GiB), layer 0 (8), not layer 1 at rank 1's 14, which rank 0
     # alone (8) would have taken, then layer 2 (8).
     assert planned == [True, False, True, True]
-    # Checked every step: the plan holds through step 4 and, under the check, every rank drops it at step 5.
+    # 4.8 GiB left: layer 1's 4 GiB recompute at rank 1's 3 ms goes unchecked, where a lone rank 0 would have taken
+    # layer 0's (4 GiB beyond its keep at 1 ms); no other fits beside it.
+    assert checkpointed == ([True, False, True, True] if case == "unchecked" else [True] * LAYERS)
+    # Checked every step: the plan holds through step 4 and, under the check, every rank drops it at step 5, its
+    # unchecked layers checkpointed again.
     assert results[0]["held"] == ([True, True, True] if case == "plan" else [True, True, False])
+    assert results[0]["after"] == [True] * LAYERS
 
 
 if __name__ == "__main__":

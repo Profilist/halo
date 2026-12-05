@@ -1,6 +1,7 @@
 """The recompute plan: which reentrant-checkpointed decoder layers keep, from their first pass to their recompute, the
-tensors their keep sites offer, chosen from one measured step against the device's memory. A keep hands the recompute
-a value its first pass computed, so losses and gradients match the full recompute's on deterministic kernels."""
+tensors their keep sites offer, and which leave checkpointing off altogether, chosen from one measured step against the
+device's memory. A keep hands the recompute a value its first pass computed, and an unchecked layer runs as without
+checkpointing, so losses and gradients match on deterministic kernels."""
 
 from __future__ import annotations
 
@@ -36,8 +37,22 @@ class LayerKeepReading:
     flops: int
 
 
+@dataclass(frozen=True)
+class LayerUncheckReading:
+    """One decoder layer's recompute, the world's: the bytes it left allocated, which the layer holds from its forward
+    to its backward unchecked, and its GPU time in microseconds, which unchecked it no longer spends."""
+
+    index: int
+    nbytes: int
+    microseconds: int
+
+
 def uses_recompute_plan() -> bool:
     return env_flag("HALO_RECOMPUTE_PLAN", True)
+
+
+def uses_unchecked_layers() -> bool:
+    return env_flag("HALO_RECOMPUTE_PLAN_UNCHECKED", True)
 
 
 def resolve_plan_margin() -> float:
@@ -76,8 +91,30 @@ def resolve_kept_layers(readings: list[LayerKeepReading], budget_bytes: int) -> 
     return sorted(chosen)
 
 
-def resolve_predicted_peak_bytes(peaks: StepMemoryPeaks, kept_bytes: int) -> int:
-    return max(peaks.backward_peak + kept_bytes, peaks.peak)
+def resolve_unchecked_layers(
+    readings: list[LayerUncheckReading], held: dict[int, int], budget_bytes: int
+) -> list[int]:
+    """The layers that leave checkpointing off, in decoder order, from what the keeps left of the budget: each adds what
+    its recompute left allocated beyond the bytes ``held[index]`` it already keeps, taken by recompute time a byte
+    saves, most first, then by layer, while the added bytes fit ``budget_bytes``."""
+
+    def added(reading: LayerUncheckReading) -> int:
+        return max(reading.nbytes - held.get(reading.index, 0), 0)
+
+    candidates = [r for r in readings if r.nbytes > 0 and r.microseconds > 0]
+    order = sorted(candidates, key=lambda r: (-r.microseconds / max(added(r), 1), r.index))
+    chosen, used = [], 0
+    for reading in order:
+        if used + added(reading) <= budget_bytes:
+            chosen.append(reading.index)
+            used += added(reading)
+    return sorted(chosen)
+
+
+def resolve_predicted_peak_bytes(peaks: StepMemoryPeaks, held_bytes: int) -> int:
+    """The measured step's peak with ``held_bytes`` more alive from the forward to the backward: the kept tensors and
+    the unchecked layers' activations."""
+    return max(peaks.backward_peak + held_bytes, peaks.peak)
 
 
 def is_over_check_headroom(reserved_peak: int, non_torch: int, total: int, margin: float) -> bool:
