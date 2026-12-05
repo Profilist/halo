@@ -57,7 +57,7 @@ exports.
 
 ## Environment variables
 
-The DeepEP knobs (`EP_DISABLE_GIN`, `EP_SUPPRESS_NCCL_CHECK`, `CUDA_DEVICE_MAX_CONNECTIONS`,
+The DeepEP knobs (`EP_DISABLE_GIN`, `EP_AVOID_RECORD_STREAM`, `EP_SUPPRESS_NCCL_CHECK`, `CUDA_DEVICE_MAX_CONNECTIONS`,
 `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_COMBINE_NUM_SMS`,
 `HALO_DEEPEP_COMBINE_GRAD_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`, `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`,
 `HALO_EP_SHARED_OVERLAP`, `HALO_EP_CAPACITY_DEDUP`) and their
@@ -298,6 +298,10 @@ the host:
   compute stream and waits for the combine. A queued gradient accumulates into its weight as autograd would, so the
   gradients do not change. Only a hook-free leaf weight that the running backward accumulates into is queued (never
   under `torch.autograd.grad`), and what a window still holds when its backward ends is computed then.
+
+Every asynchronous pass waits for its event before dropping it, so the elastic backend sets `EP_AVOID_RECORD_STREAM=1`
+(unless exported): DeepEP then holds the pass's tensors on the event instead of marking them for its stream, which kept
+freed blocks from reuse until that stream passed them and reserved new ones meanwhile.
 
 `HALO_DEEPEP_NUM_SMS` moves the split between the transfer and the compute beside it; the passes nothing overlaps
 take their own count ([SM control](#sm-control)).

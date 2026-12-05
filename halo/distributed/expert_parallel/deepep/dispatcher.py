@@ -85,6 +85,9 @@ def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTrans
         grad_x = backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
     else:
         grad_x, pending.wait = backend.combine_backward_overlapped(grad_combined_x.contiguous(), ctx.handle)
+        # The wait runs by this backward's end even where nothing reads the gradient: the transfer's tensors (held on
+        # its event, EP_AVOID_RECORD_STREAM) must not return to the allocator while it runs.
+        torch.autograd.Variable._execution_engine.queue_callback(pending.finish)
     if EP_WGRAD_OVERLAP and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS:
         open_weight_grad_window()
     if grad_x.dtype != ctx.input_dtype:

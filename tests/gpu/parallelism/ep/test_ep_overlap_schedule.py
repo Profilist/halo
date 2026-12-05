@@ -74,6 +74,14 @@ class _Trace:
 
         return logged
 
+    def wrap_wait(self, original):
+        def finish(pending):
+            if pending.wait is not None:  # the backward-end callback finds it done
+                self.backward.append("wait")
+            return original(pending)
+
+        return finish
+
     def wrap(self, name: str, original):
         def traced(*args, **kwargs):
             scope = active_recompute_scope()
@@ -136,7 +144,7 @@ def _step(
                         mock.patch.object(
                             dispatcher._PendingTransfer,
                             "finish",
-                            trace.wrap_logged("wait", dispatcher._PendingTransfer.finish),
+                            trace.wrap_wait(dispatcher._PendingTransfer.finish),
                         )
                     )
                     for _, ep in named_ep_layers(model):

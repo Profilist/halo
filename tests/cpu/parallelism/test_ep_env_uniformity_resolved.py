@@ -157,6 +157,19 @@ def test_the_gin_switch_derives_from_the_topology_unless_given_a_value(monkeypat
     assert os.environ["EP_DISABLE_GIN"] == expected
 
 
+@pytest.mark.parametrize(("raw", "expected"), [(None, "1"), ("", "1"), ("0", "0"), ("1", "1")])
+def test_async_passes_hold_their_tensors_on_the_event_unless_given_a_value(monkeypatch, raw, expected):
+    """DeepEP's record_stream on every asynchronous pass's tensors holds freed blocks for its stream."""
+    monkeypatch.setattr(backends_mod, "_deepep_env_configured", False)
+    if raw is None:
+        monkeypatch.delenv("EP_AVOID_RECORD_STREAM", raising=False)
+    else:
+        monkeypatch.setenv("EP_AVOID_RECORD_STREAM", raw)
+    monkeypatch.setenv("EP_DISABLE_GIN", "1")
+    backends_mod._configure_deepep_env(False)
+    assert os.environ["EP_AVOID_RECORD_STREAM"] == expected
+
+
 def test_a_blank_gin_switch_compares_as_unset(monkeypatch):
     monkeypatch.delenv("EP_DISABLE_GIN", raising=False)
     unset = _settings_with(monkeypatch, {})

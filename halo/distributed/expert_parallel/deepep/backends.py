@@ -217,11 +217,17 @@ class _LegacyArena(_Arena):
 
 
 def _configure_deepep_env(spans_domains: bool) -> None:
-    """Set DeepEP's process-global env once: Gin only across NVLink domains unless ``EP_DISABLE_GIN`` is set."""
+    """Set DeepEP's process-global env once: Gin only across NVLink domains unless ``EP_DISABLE_GIN`` is set, and an
+    asynchronous pass's tensors held by its event until the wait unless ``EP_AVOID_RECORD_STREAM`` is set."""
     global _deepep_env_configured
     if _deepep_env_configured:
         return
     _deepep_env_configured = True
+    # V2 otherwise marks every tensor of an asynchronous pass for DeepEP's stream (record_stream), so the allocator holds
+    # each freed block until that stream passes it, and new blocks are reserved meanwhile. Every asynchronous pass here
+    # waits for its event before dropping it, so the blocks are safe to reuse once freed.
+    if not os.environ.get("EP_AVOID_RECORD_STREAM", "").strip():
+        os.environ["EP_AVOID_RECORD_STREAM"] = "1"
     if not os.environ.get("EP_DISABLE_GIN", "").strip():
         os.environ["EP_DISABLE_GIN"] = "0" if spans_domains else "1"
     elif is_global_main_process():
