@@ -101,7 +101,8 @@ def run(ctx):
         same = [k for k in grads if k not in up and torch.equal(grads[k], ref_grads[k])]
         up_errors = {k: fro_rel_err(grads[k], ref_grads[k]) for k in up}
         log(
-            f"{label}: {layers} EP layers, payloads {sorted(set(wire.payloads))} vs {sorted(set(ref_wire.payloads))}, "
+            f"{label}: {layers} EP layers, payloads {sorted({str(p) for p in wire.payloads})} vs "
+            f"{sorted({str(p) for p in ref_wire.payloads})}, "
             f"loss {loss.item():.6f} vs {ref_loss.item():.6f}, up wgrad errors {max(up_errors.values(), default=0):.3e}"
         )
         checks[f"{label}_layers_run_mxfp8_experts"] = layers > 0 and mxfp8_experts
