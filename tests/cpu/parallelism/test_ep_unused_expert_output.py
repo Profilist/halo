@@ -24,6 +24,8 @@ ROWS_PER_EXPERT = 24
 # fp32 end to end: the two paths differ by where the routing weight multiplies, a few fp32 roundings.
 GRAD_REL_TOL = 1e-5
 FAMILIES = (*GEMM_FAMILIES, "nemotron_h")
+# GptOss adds each expert bias past its down projection's input, which a routing weight moved ahead of it would not scale.
+SKIPPABLE = tuple(family for family in FAMILIES if family != "gpt_oss")
 
 
 def _layer(family: str, layout: str, variant: str) -> nn.Module:
@@ -41,6 +43,12 @@ def _layer(family: str, layout: str, variant: str) -> nn.Module:
     # lora_B starts at zero, which would leave every lora_A gradient zero on both paths.
     randomize_adapters(layer, std=0.05)
     return layer.float() if variant != "mxfp8" else layer
+
+
+def _opted_in(monkeypatch, layer: nn.Module) -> nn.Module:
+    """``layer`` with its family opted in to the skip, as Nemotron-H is."""
+    monkeypatch.setattr(type(layer), "_RECOMPUTE_SKIPS_UNUSED_OUTPUT", True)
+    return layer
 
 
 class _GroupedGemmCount:
@@ -82,20 +90,18 @@ def _rel_err(got: torch.Tensor, want: torch.Tensor) -> float:
 
 @pytest.mark.parametrize("family", FAMILIES)
 def test_only_the_families_that_opt_in_skip_by_default(monkeypatch, family):
-    """Unset, Nemotron-H skips the unused output and every other family keeps the computed path, bit for bit the
-    no-checkpoint step's; ``HALO_EP_RECOMPUTE_OUTPUT_SKIP=1`` turns it on for all of them."""
+    """Nemotron-H skips the unused output and every other family keeps the computed path, bit for bit the
+    no-checkpoint step's; ``HALO_EP_RECOMPUTE_OUTPUT_SKIP=0`` turns Nemotron-H's skip off."""
     layer = _layer(family, "ep2", "defaults")
-    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", None)
     assert layer._supports_output_skip == (family == "nemotron_h"), family
-    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", True)
-    assert layer._supports_output_skip
+    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", False)
+    assert not layer._supports_output_skip
 
 
 @pytest.mark.parametrize("variant", ("defaults", "expert_lora"))
-@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize("family", SKIPPABLE)
 def test_an_unused_output_keeps_every_gradient_and_skips_the_down_projection(monkeypatch, family, variant):
-    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", True)
-    layer = _layer(family, "ep2", variant)
+    layer = _opted_in(monkeypatch, _layer(family, "ep2", variant))
     computed_gemms, computed = _run(layer, output_unused=False, dtype=torch.float32)
     skipped_gemms, skipped = _run(layer, output_unused=True, dtype=torch.float32)
     errors = {name: _rel_err(skipped[name], computed[name]) for name in computed}
@@ -106,11 +112,9 @@ def test_an_unused_output_keeps_every_gradient_and_skips_the_down_projection(mon
 
 
 @pytest.mark.parametrize(("layout", "variant"), (("ep1", "defaults"), ("ep2", "mxfp8")))
-@pytest.mark.parametrize("family", ("qwen3_moe", "gpt_oss"))
-def test_off_a_dispatch_group_or_under_low_precision_the_output_is_computed(monkeypatch, family, layout, variant):
+def test_off_a_dispatch_group_or_under_low_precision_the_output_is_computed(monkeypatch, layout, variant):
     """No replayed combine at ``ep_size`` 1; a quantized down projection would round the moved weight into its input."""
-    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", True)
-    layer = _layer(family, layout, variant)
+    layer = _opted_in(monkeypatch, _layer("qwen3_moe", layout, variant))
     dtype = torch.bfloat16 if variant == "mxfp8" else torch.float32
     computed_gemms, computed = _run(layer, output_unused=False, dtype=dtype)
     unused_gemms, unused = _run(layer, output_unused=True, dtype=dtype)
@@ -123,7 +127,7 @@ def test_off_a_dispatch_group_or_under_low_precision_the_output_is_computed(monk
 def test_the_skip_turns_off(monkeypatch, family):
     """``HALO_EP_RECOMPUTE_OUTPUT_SKIP=0``: an unused output is computed, and every gradient is the computed path's."""
     monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", False)
-    layer = _layer(family, "ep2", "defaults")
+    layer = _opted_in(monkeypatch, _layer(family, "ep2", "defaults"))
     computed_gemms, computed = _run(layer, output_unused=False, dtype=torch.float32)
     unused_gemms, unused = _run(layer, output_unused=True, dtype=torch.float32)
     assert unused_gemms == computed_gemms
@@ -131,20 +135,9 @@ def test_the_skip_turns_off(monkeypatch, family):
         assert torch.equal(unused[name], grad), name
 
 
-def test_an_fp32_expert_bias_leaves_the_unused_output_at_the_run_dtype(monkeypatch):
-    """GptOss under fp32_experts keeps fp32 bias masters, which would widen the output; the combine's gradient takes its
-    dtype, and with it the unpermute's backward would launch a binary the warm-up never built."""
-    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", True)
-    layer = gemm_layer("gpt_oss", "ep2", "fp32_experts")
-    tokens, experts, weights, counts = routed_receive(layer, ROWS_PER_EXPERT)
-    out = layer._compute_experts(tokens, experts, weights, torch.bfloat16, recv_counts=counts, output_unused=True)
-    assert out.dtype == torch.bfloat16
-
-
 def test_the_gradient_check_fails_without_the_routing_weight_gradient(monkeypatch):
     """The negative control: a routing weight detached from the moved scaling loses its gradient."""
-    monkeypatch.setattr(compute, "RECOMPUTE_OUTPUT_SKIP", True)
-    layer = _layer("qwen3_moe", "ep2", "defaults")
+    layer = _opted_in(monkeypatch, _layer("qwen3_moe", "ep2", "defaults"))
     _, computed = _run(layer, output_unused=False, dtype=torch.float32)
     real = compute.gate_scaled
     with mock.patch.object(compute, "gate_scaled", lambda h, w, **kw: real(h, w.detach(), **kw)):
