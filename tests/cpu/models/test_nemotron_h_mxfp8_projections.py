@@ -1,14 +1,19 @@
 #!/usr/bin/env python
 """Which Mamba mixers multiply their projections on MXFP8: only under HALO_MAMBA_MXFP8_PROJECTIONS, on forwards of at
 least HALO_MAMBA_MXFP8_MIN_TOKENS tokens, off the model's first and last HALO_MAMBA_MXFP8_EDGE_LAYERS Mamba layers, and
-where both projections are plain ones the kernels take."""
+where both projections are plain ones the kernels take; the MLP's and attention's under their own knobs."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
+import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
+from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
+from halo.kernels.lowp.mxfp8_linear import LinearKernels
 from halo.models.families import nemotron_h
+from tests.common.nemotron_h import tiny_lightning_config
 
 _TYPES = ["mamba", "moe", "mamba", "attention", "mamba", "moe", "mamba", "mamba"]  # Mamba at 0, 2, 4, 6, 7
 
@@ -42,6 +47,68 @@ def test_mxfp8_projections_gate(monkeypatch, knob, tokens, layer_idx, edges, tak
     hidden = torch.zeros(1, tokens, 32)
     kernels = nemotron_h._projection_kernels(_mixer(layer_idx), hidden)
     assert (kernels is nemotron_h.MXFP8_LINEAR) is multiplies
+
+
+@pytest.mark.parametrize(
+    ("on", "tokens", "takes", "multiplies"),
+    [(True, 4096, True, True), (True, 4080, True, False), (False, 4096, True, False), (True, 4096, False, False)],
+)
+def test_the_dense_projections_gate(monkeypatch, on, tokens, takes, multiplies):
+    """The MLP's and attention's projections: under their knob, at 4,096 tokens or more, where every projection is one
+    the kernels take."""
+    monkeypatch.setattr(nemotron_h, "is_plain_projection", lambda linear, x: True)
+    monkeypatch.setattr(nemotron_h, "supports_mxfp8_linear", lambda x, weight: takes or weight.shape[0] != 256)
+    linears = [SimpleNamespace(weight=torch.zeros(rows, 32)) for rows in (4096, 256, 256)]
+    kernels = nemotron_h._mxfp8_kernels(on, torch.zeros(1, tokens, 32), nemotron_h._DENSE_MXFP8_MIN_TOKENS, *linears)
+    assert (kernels is nemotron_h.MXFP8_LINEAR) is multiplies
+
+
+def test_the_warm_up_takes_attentions_stacked_product(monkeypatch):
+    monkeypatch.setattr(nemotron_h, "ATTENTION_MXFP8_PROJECTIONS", True)
+    attention = object.__new__(nemotron_h.nemotron_modeling.NemotronHAttention)
+    attention.__dict__.update(q_proj="q", k_proj="k", v_proj="v", o_proj="o")
+    assert nemotron_h._mxfp8_products(attention) == (("q", "k", "v"), ("o",))
+    monkeypatch.setattr(nemotron_h, "ATTENTION_MXFP8_PROJECTIONS", False)
+    assert nemotron_h._mxfp8_products(attention) == ()
+
+
+@pytest.mark.parametrize("kind", ["shared_expert", "attention"])
+def test_the_dense_paths_match_upstream_on_a_plain_product(monkeypatch, kind):
+    """With a plain product in the kernels' place, the MLP's and attention's MXFP8 paths (Q, K and V stacked into one
+    product) give upstream's output and every gradient."""
+    nemotron_h.apply_nemotron_h_patches()
+    config = NemotronHConfig(**tiny_lightning_config())
+    torch.manual_seed(0)
+    if kind == "shared_expert":
+        module = nemotron_modeling.NemotronHMLP(config, intermediate_size=config.moe_shared_expert_intermediate_size)
+        call = module
+    else:
+        module = nemotron_modeling.NemotronHAttention(config, layer_idx=0)
+        call = lambda h: module(h)[0]  # noqa: E731
+    hidden = torch.randn(1, 64, config.hidden_size)
+
+    def step():
+        x = hidden.clone().requires_grad_(True)
+        output = call(x)
+        return output, torch.autograd.grad(output.square().sum(), (x, *module.parameters()))
+
+    reference = step()
+    products = []
+    plain = LinearKernels(lambda x, weight: products.append(tuple(weight.shape)) or F.linear(x, weight), torch.mm)
+    monkeypatch.setattr(nemotron_h, "MLP_MXFP8_PROJECTIONS", True)
+    monkeypatch.setattr(nemotron_h, "ATTENTION_MXFP8_PROJECTIONS", True)
+    monkeypatch.setattr(nemotron_h, "_DENSE_MXFP8_MIN_TOKENS", 0)
+    monkeypatch.setattr(nemotron_h, "supports_mxfp8_linear", lambda x, weight: True)
+    monkeypatch.setattr(nemotron_h, "MXFP8_LINEAR", plain)
+    output, grads = step()
+    if kind == "attention":
+        stacked = sum(linear.out_features for linear in (module.q_proj, module.k_proj, module.v_proj))
+        assert products == [(stacked, config.hidden_size), tuple(module.o_proj.weight.shape)]
+    else:
+        assert products == [tuple(module.up_proj.weight.shape), tuple(module.down_proj.weight.shape)]
+    torch.testing.assert_close(output, reference[0])
+    for grad, expected in zip(grads, reference[1], strict=True):
+        torch.testing.assert_close(grad, expected)
 
 
 if __name__ == "__main__":
