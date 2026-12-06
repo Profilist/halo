@@ -536,23 +536,26 @@ def apply_fsdp2_per_layer(
             param_group = output_head._get_fsdp_state()._fsdp_param_group
             param_group._register_post_backward_hook = lambda *inputs: inputs
 
-            def _unshard_output_head(*_, _head=output_head, _group=param_group, _early=EARLY_LM_HEAD_REDUCE and head is None):
+            # Early only for a head whose one parameter is its trainable weight: an adapter's or a bias's gradient can
+            # accumulate while the head's backward still reads the weight, which the reduce reshards.
+            early = (
+                EARLY_LM_HEAD_REDUCE and head is None and [p.requires_grad for p in output_head.parameters()] == [True]
+            )
+
+            def _unshard_output_head(*_, _head=output_head, _group=param_group, _early=early):
                 _head.unshard()
                 if not (_early and torch.is_grad_enabled()):
                     return
                 # Under fused Liger CE the head module's forward is bypassed, so arm a one-shot post-accumulate hook
                 # on its unsharded weight to fire its idempotent post_backward() right after the head backward.
-                for param in _head.parameters():
-                    if param.requires_grad:
-                        handle_box: list = []
+                handle_box: list = []
 
-                        def _reduce_early(_p, _g=_group, _box=handle_box):
-                            if _box:
-                                _box.pop().remove()
-                            _g.post_backward()
+                def _reduce_early(_p, _g=_group, _box=handle_box):
+                    if _box:
+                        _box.pop().remove()
+                    _g.post_backward()
 
-                        handle_box.append(param.register_post_accumulate_grad_hook(_reduce_early))
-                        break
+                handle_box.append(next(_head.parameters()).register_post_accumulate_grad_hook(_reduce_early))
 
             # Ahead of the backbone's other hooks, as an MTP head's reads the output head's weight.
             embed_backbone.register_forward_hook(_unshard_output_head, prepend=True)

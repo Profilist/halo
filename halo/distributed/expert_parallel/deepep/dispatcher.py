@@ -404,9 +404,7 @@ class DeepEPDispatcher:
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
             cached = (
-                _unused_combined_placeholder(slot["combined_spec"])
-                if "combined_spec" in slot
-                else slot["combined"]
+                _unused_combined_placeholder(slot["combined_spec"]) if "combined_spec" in slot else slot["combined"]
             )
             return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
@@ -440,9 +438,7 @@ class DeepEPDispatcher:
         if slot is not None and scope.is_recompute:
             result = under()
             cached = (
-                _unused_combined_placeholder(slot["combined_spec"])
-                if "combined_spec" in slot
-                else slot["combined"]
+                _unused_combined_placeholder(slot["combined_spec"]) if "combined_spec" in slot else slot["combined"]
             )
             return OverlappedCombineFunction.apply(x, topk_weights, handle, self, cached, pending), result
         results: list[torch.Tensor] = []

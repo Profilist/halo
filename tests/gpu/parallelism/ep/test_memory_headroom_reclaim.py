@@ -104,7 +104,9 @@ def run(ctx):
     graph_ok = torch.allclose(c, a @ b)
 
     bit_exact = torch.equal(g_deferred, g_early)
-    log(f"early_lm_head_reduce: early_on={early_on}, early_off={early_off}, bit_exact={bit_exact}, graph_ok={graph_ok}")
+    log(
+        f"early_lm_head_reduce: early_on={early_on}, early_off={early_off}, bit_exact={bit_exact}, graph_ok={graph_ok}"
+    )
     checks = {
         "reduced_early_when_on": early_on,
         "deferred_when_off": not early_off,

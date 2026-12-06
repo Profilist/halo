@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.deepep import dispatcher as disp_mod
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.entrypoints import script as script_mod
 from halo.models.gradient_checkpointing import RecomputeScope, output_sum
 
@@ -88,3 +89,14 @@ def test_configure_cuda_allocator_respects_env_and_off_switch():
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
         script_mod._configure_cuda_allocator()
         mock_setter.assert_not_called()
+
+
+def test_a_latent_keeps_the_combines_cache():
+    """A Nemotron-H latent's fc2_latent_proj reads the combined rows for its weight gradient, so the recompute needs
+    them; without a latent (Lightning) fc2 is an Identity and the drop applies."""
+    layer = object.__new__(EPNemotronHMoELayer)
+    nn.Module.__init__(layer)
+    layer.fc2_latent_proj = nn.Identity()
+    assert not layer._combined_value_read_in_recompute()
+    layer.fc2_latent_proj = nn.Linear(4, 8, bias=False)
+    assert layer._combined_value_read_in_recompute()
