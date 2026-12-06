@@ -19,6 +19,7 @@ from torch.autograd.function import once_differentiable
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.kernels.lowp.mxfp8_linear import LinearKernels
 from halo.kernels.row_sum import row_sum, uses_row_sum
 from halo.models.checkpoint_graphs import admits_checkpoint_graphs, graphed_checkpoint_func
 
@@ -323,10 +324,15 @@ def recompute_keep(owner: object, unit: str | None = None) -> RecomputeKeep:
 
 
 def _linear_backward(ctx, grad):
-    """A bias-free linear's input and weight gradients, as autograd's matmul backward computes them."""
+    """A bias-free linear's input and weight gradients, as autograd's matmul backward computes them; the input gradient
+    through ``ctx.input_grad`` where the product ran on other kernels (:class:`LinearKernels`)."""
     hidden_states, weight = ctx.saved_tensors
     grad = grad.reshape(-1, grad.shape[-1])
-    grad_input = grad.mm(weight).view(hidden_states.shape) if ctx.needs_input_grad[0] else None
+    grad_input = None
+    if ctx.needs_input_grad[0]:
+        grad_input = (grad.mm(weight) if ctx.input_grad is None else ctx.input_grad(grad.contiguous(), weight)).view(
+            hidden_states.shape
+        )
     grad_weight = grad.t().mm(hidden_states.reshape(-1, hidden_states.shape[-1])) if ctx.needs_input_grad[1] else None
     return grad_input, grad_weight
 
@@ -335,29 +341,31 @@ class _GraphOnlyLinear(torch.autograd.Function):
     """A bias-free linear's backward under an unwritten tensor standing in for its output."""
 
     @staticmethod
-    def forward(ctx, hidden_states, weight):
+    def forward(ctx, hidden_states, weight, input_grad):
         ctx.save_for_backward(hidden_states, weight)
+        ctx.input_grad = input_grad
         # Uninitialized, as nothing reads it, and dense, so the residual add consuming it takes its vectorized kernel.
         return hidden_states.new_empty(*hidden_states.shape[:-1], weight.shape[0])
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        return _linear_backward(ctx, grad)
+        return *_linear_backward(ctx, grad), None
 
 
 class _ReplayedLinear(torch.autograd.Function):
     """A bias-free linear's backward under the output its first pass computed."""
 
     @staticmethod
-    def forward(ctx, hidden_states, weight, output):
+    def forward(ctx, hidden_states, weight, output, input_grad):
         ctx.save_for_backward(hidden_states, weight)
+        ctx.input_grad = input_grad
         return output
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        return *_linear_backward(ctx, grad), None
+        return *_linear_backward(ctx, grad), None, None
 
 
 class _GraphOnlySum(torch.autograd.Function):
@@ -391,29 +399,42 @@ def is_plain_projection(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
     )
 
 
-def replayed_projection(linear: nn.Linear, hidden_states: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+def replayed_projection(
+    linear: nn.Linear, hidden_states: torch.Tensor, output: torch.Tensor, kernels: LinearKernels | None = None
+) -> torch.Tensor:
     """``output``, a first pass's ``linear(hidden_states)`` for a :func:`is_plain_projection` linear, carrying the
-    product's backward in a recompute that keeps it."""
-    return _ReplayedLinear.apply(hidden_states, linear.weight, output)
+    product's backward in a recompute that keeps it; ``kernels``, those the first pass multiplied on."""
+    return _ReplayedLinear.apply(hidden_states, linear.weight, output, None if kernels is None else kernels.input_grad)
+
+
+def plain_product(
+    linear: nn.Module, hidden_states: torch.Tensor, kernels: LinearKernels | None = None
+) -> torch.Tensor:
+    """``linear(hidden_states)``, or on ``kernels`` for a :func:`is_plain_projection` linear (the caller checks)."""
+    return linear(hidden_states) if kernels is None else kernels.product(hidden_states, linear.weight)
 
 
 def _projects_graph_only(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
     return _in_reentrant_recompute() and is_plain_projection(linear, hidden_states)
 
 
-def output_projection(linear: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+def output_projection(
+    linear: nn.Module, hidden_states: torch.Tensor, kernels: LinearKernels | None = None
+) -> torch.Tensor:
     """``linear(hidden_states)`` for a checkpointed layer's last projection, whose output reaches the checkpoint's output
     through value-free ops only (a residual add). In the recompute of a reentrant checkpoint the backward reads that
     output's graph and never its value, so a bias-free, hook-free ``nn.Linear`` there returns an unwritten tensor
-    carrying its backward, and the product is not computed."""
+    carrying its backward, and the product is not computed. ``kernels`` multiply a :func:`is_plain_projection`
+    linear (the caller checks), both ways."""
     if _projects_graph_only(linear, hidden_states):
-        return _GraphOnlyLinear.apply(hidden_states, linear.weight)
-    return linear(hidden_states)
+        input_grad = None if kernels is None else kernels.input_grad
+        return _GraphOnlyLinear.apply(hidden_states, linear.weight, input_grad)
+    return plain_product(linear, hidden_states, kernels)
 
 
 def _output_projection_forward(linear: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
     if _projects_graph_only(linear, hidden_states):
-        return _GraphOnlyLinear.apply(hidden_states, linear.weight)
+        return _GraphOnlyLinear.apply(hidden_states, linear.weight, None)
     return nn.Linear.forward(linear, hidden_states)
 
 

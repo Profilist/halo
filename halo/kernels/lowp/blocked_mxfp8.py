@@ -135,10 +135,13 @@ def _mxfp8_dequant_kernel(q_ptr, packs_ptr, out_ptr, out_stride, S, K, rk, BLOCK
 
 
 @triton.jit(do_not_specialize=["rn", "rk"])
-def _mxfp8_columns_kernel(w_ptr, q_ptr, sf_ptr, A, B, rn, rk, BLOCK_N: tl.constexpr, FMAX: tl.constexpr):
+def _mxfp8_columns_kernel(
+    w_ptr, q_ptr, sf_ptr, A, B, rn, rk, BLOCK_N: tl.constexpr, TRANSPOSED: tl.constexpr, FMAX: tl.constexpr
+):
     """One program: one group's 128 rows of the strided axis ``A`` by ``BLOCK_N`` columns of ``[G, A, B]`` (``B``
     contiguous), scales blocked along ``A``: scale row ``n``, scale column ``a // 32`` of a ``[G, rn, rk, …]`` buffer.
-    The four 32-row blocks go one at a time, so each block's amax is a plain column reduction."""
+    The four 32-row blocks go one at a time, so each block's amax is a plain column reduction. ``TRANSPOSED`` stores
+    the values as ``[G, B, A]``, contiguous along the quantized axis."""
     group = tl.program_id(0).to(tl.int64)
     pid_a = tl.program_id(1)
     n = tl.program_id(2).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -150,7 +153,10 @@ def _mxfp8_columns_kernel(w_ptr, q_ptr, sf_ptr, A, B, rn, rk, BLOCK_N: tl.conste
         offs = group * A * B + a[:, None].to(tl.int64) * B + n[None, :]
         x = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         biased = _e8m0_biased(tl.max(tl.abs(x), axis=0), FMAX)
-        tl.store(q_ptr + offs, _e4m3(x, biased[None, :], FMAX), mask=mask)
+        q_offs = offs
+        if TRANSPOSED:
+            q_offs = group * A * B + n[None, :] * A + a[:, None].to(tl.int64)
+        tl.store(q_ptr + q_offs, _e4m3(x, biased[None, :], FMAX), mask=mask)
         # A scale column at or past A / 32 is a K tail's pad: 127 (2^0), never a NaN code.
         packed |= tl.where(pid_a * 128 + t * 32 < A, biased, 127) << (8 * t)
     words = _atom_word(group * rn + n // 128, rk, pid_a, n)
@@ -244,15 +250,19 @@ def dequantize_rows(q: torch.Tensor, packs: torch.Tensor, width: int | None = No
     return out
 
 
-def quantize_weights(w: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_weights(w: torch.Tensor, dim: int, *, transposed: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """MXFP8 copy of a ``[G, A, B]`` bank along ``dim`` (-1: ``B``, contiguous; -2: ``A``), in ``w``'s layout, with
     per-group blocked scales ``(G, rows, rk, 32, 4, 4)`` whose rows run over the other axis: the B operand of a GEMM
     contracting over ``dim``, ``(q, scales)`` for ``q`` as ``[G, K, N]`` with ``K`` the quantized axis (``q.mT`` for
-    ``dim=-1``). ``w`` contiguous; the quantized axis a multiple of 32."""
+    ``dim=-1``). ``transposed`` (``dim=-2`` only) lays ``q`` out ``[G, B, A]``, contiguous along the quantized axis, as
+    cuBLASLt's block-scaled GEMMs take every operand. ``w`` contiguous; the quantized axis a multiple of 32."""
     groups, rows_a, cols_b = w.shape
     if not w.is_contiguous() or w.shape[dim] % MX_BLOCK:
         raise ValueError(f"quantize_weights takes a contiguous [G, A, B] bank with shape[{dim}] % 32 == 0.")
-    q = torch.empty_like(w, dtype=torch.float8_e4m3fn)
+    if transposed and dim != -2:
+        raise ValueError("quantize_weights transposes a bank it quantizes along dim -2 only.")
+    shape = (groups, cols_b, rows_a) if transposed else w.shape
+    q = torch.empty(shape, dtype=torch.float8_e4m3fn, device=w.device)
     if dim == -1:
         tiles = _atoms(rows_a, _ATOM_ROWS)
         scales = _scale_buffer(groups, tiles, cols_b, w.device)
@@ -293,6 +303,7 @@ def quantize_weights(w: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Ten
         scales.shape[1],
         scales.shape[2],
         BLOCK_N=_COLS_PER_PROGRAM,
+        TRANSPOSED=transposed,
         FMAX=E4M3_MAX,
         num_warps=_NUM_WARPS,
     )

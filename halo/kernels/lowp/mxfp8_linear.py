@@ -1,0 +1,89 @@
+"""Bias-free linear layers on MXFP8 operands through cuBLASLt's block-scaled ``torch._scaled_mm``: the product and the
+input gradient quantize both operands along their contraction axis (:mod:`halo.kernels.lowp.blocked_mxfp8`, whose
+blocked scales are cuBLASLt's swizzled layout), the weight gradient stays bf16, and the weight is quantized from its
+bf16 copy at each use."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import NamedTuple
+
+import torch
+
+from halo.kernels.lowp.blocked_mxfp8 import MX_BLOCK, quantize_rows, quantize_weights
+
+# cuBLASLt's FP8 GEMMs take operand extents in multiples of 16; MX blocks take the contraction axes in 32.
+_ROW_MULTIPLE = 16
+
+
+def mxfp8_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``x @ weight.T`` for ``x`` ``[M, K]`` and ``weight`` ``[N, K]``, both quantized along ``K``, in ``x``'s dtype."""
+    rows, rows_scales = quantize_rows(x)
+    w, w_scales = quantize_rows(weight)
+    return torch._scaled_mm(rows, w.t(), rows_scales.view(-1), w_scales.view(-1), out_dtype=x.dtype)
+
+
+def mxfp8_input_grad(grad: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``grad @ weight`` for ``grad`` ``[M, N]`` and ``weight`` ``[N, K]``, both quantized along ``N``, in ``grad``'s
+    dtype: the input gradient of ``x @ weight.T``."""
+    rows, rows_scales = quantize_rows(grad)
+    w, w_scales = quantize_weights(weight.unsqueeze(0), dim=-2, transposed=True)
+    return torch._scaled_mm(rows, w[0].t(), rows_scales.view(-1), w_scales.view(-1), out_dtype=grad.dtype)
+
+
+class _MXFP8Linear(torch.autograd.Function):
+    """``x @ weight.T`` on MXFP8 operands; its input gradient on MXFP8 operands, its weight gradient in ``x``'s dtype."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        out = mxfp8_matmul(x.reshape(-1, x.shape[-1]), weight)
+        return out.view(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, weight = ctx.saved_tensors
+        grad = grad.reshape(-1, grad.shape[-1]).contiguous()
+        grad_x = mxfp8_input_grad(grad, weight).view(x.shape) if ctx.needs_input_grad[0] else None
+        grad_weight = grad.t().mm(x.reshape(-1, x.shape[-1])) if ctx.needs_input_grad[1] else None
+        return grad_x, grad_weight
+
+
+def mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``x @ weight.T`` over ``x``'s last axis (:class:`_MXFP8Linear`)."""
+    return _MXFP8Linear.apply(x, weight)
+
+
+class LinearKernels(NamedTuple):
+    """How a bias-free projection multiplies: ``product(x, weight)``, differentiable, and ``input_grad(grad, weight)``
+    for a backward that rebuilds the product's gradient itself (a replayed or graph-only projection)."""
+
+    product: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    input_grad: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+
+
+MXFP8_LINEAR = LinearKernels(mxfp8_linear, mxfp8_input_grad)
+
+
+def supports_mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether :data:`MXFP8_LINEAR` takes ``x @ weight.T`` here: bf16 operands on an SM100/SM103 GPU, every extent a
+    multiple of cuBLASLt's 16 and both contraction axes (``K``, and ``N`` for the input gradient) of the MX block's 32."""
+    rows = x.numel() // max(x.shape[-1], 1)
+    return (
+        x.is_cuda
+        and x.dtype == weight.dtype == torch.bfloat16
+        and torch.cuda.get_device_capability(x.device)[0] == 10
+        and rows % _ROW_MULTIPLE == 0
+        and weight.shape[0] % MX_BLOCK == 0
+        and weight.shape[1] % MX_BLOCK == 0
+    )
+
+
+def warm_mxfp8_linear(device: torch.device, shapes: set[tuple[int, int]]) -> None:
+    """Compile the quantize kernels :data:`MXFP8_LINEAR` launches and load cuBLASLt's block-scaled GEMMs for each
+    ``(out_features, in_features)`` of ``shapes``, forward and backward, so no step compiles one. Call with grad on."""
+    for out_features, in_features in sorted(shapes):
+        x = torch.zeros(_ROW_MULTIPLE * 8, in_features, device=device, dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.zeros(out_features, in_features, device=device, dtype=torch.bfloat16, requires_grad=True)
+        out = mxfp8_linear(x, weight)
+        torch.autograd.grad(out, (x, weight), torch.zeros_like(out))
