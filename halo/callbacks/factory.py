@@ -6,7 +6,7 @@ import logging
 
 from transformers import TrainerCallback
 
-from halo.callbacks.balancing import BalancingBiasCallback
+from halo.callbacks.balancing import DEFERRED_READS, BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
@@ -80,13 +80,16 @@ def build_run_callbacks(
             )
 
     if balancing_mode in BIAS_UPDATE_MODES:
-        callbacks.append(
+        # Ahead of the efficiency callback's step-end read under HALO_BALANCING_DEFERRED_READS.
+        efficiency = [index for index, callback in enumerate(callbacks) if isinstance(callback, EfficiencyCallback)]
+        callbacks.insert(
+            efficiency[0] if efficiency and DEFERRED_READS else len(callbacks),
             BalancingBiasCallback(
                 update_rate=args.router_balancing_rate,
                 exclude_last_slot=routing.exclude_last_slot,
                 top_k=routing.top_k,
                 log_every_n_steps=_metric_log_period(training_config),
-            )
+            ),
         )
 
     if args.enable_torch_profiler:

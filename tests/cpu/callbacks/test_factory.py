@@ -66,8 +66,12 @@ def test_the_roster_order(balancing_mode, balancing_callback):
     assert _roster(balancing_mode) == [
         "ParameterStatsCallback",
         "_GenerateStandIn",
-        "EfficiencyCallback",
-        balancing_callback,
+        # The bias update runs ahead of the efficiency callback's step-end read (HALO_BALANCING_DEFERRED_READS).
+        *(
+            [balancing_callback, "EfficiencyCallback"]
+            if balancing_callback == "BalancingBiasCallback"
+            else ["EfficiencyCallback", balancing_callback]
+        ),
         "TorchProfilerCallback",
     ]
 
