@@ -13,6 +13,7 @@ from halo.diagnostics.phase_timers import BoundaryMark, mark_boundary, seconds_b
 from halo.diagnostics.profiling import read_cuda_memory
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.hardware import PEAK_KEY_BY_DTYPE, detect_gpu_model, get_gpu_peak_flops, peak_precision_key
 from halo.kernels.lowp.spec import LOWP_RECIPES
 from halo.model_loading.dtype import resolve_training_dtype
@@ -21,6 +22,10 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+# Trim per-step callback host overhead: skip attention-FLOP GPU reductions when MFU diagnostics are off and avoid
+# dataclasses.asdict reflection on flat metric containers. 0 restores the un-trimmed path.
+STEP_HOST_TRIM = env_flag("HALO_STEP_HOST_TRIM", True)
 
 _ESTIMATE_FILL_FRACTION = 0.8
 # Fallback when nothing declares a bound. Not a real upper bound, so callers must not clamp to it.
@@ -306,19 +311,22 @@ class EfficiencyCallback(transformers.TrainerCallback):
         if self._is_warmup_step(state):
             return
         self._record_pending_steps()
-        logs.update(asdict(self.time))
-        logs.update(asdict(self.tps))
-        logs.update(asdict(self.data_wait))
-        logs.update(asdict(self.memory))
+        to_dict = vars if STEP_HOST_TRIM else asdict
+        logs.update(to_dict(self.time))
+        logs.update(to_dict(self.tps))
+        logs.update(to_dict(self.data_wait))
+        logs.update(to_dict(self.memory))
         if self._report_mfu_diagnostics:
-            logs.update(asdict(self.mfu))
+            logs.update(to_dict(self.mfu))
             if self.flops_model is not None and self.flops_model.sparsity_factor < 1.0:
-                logs.update(asdict(self.smfu))
+                logs.update(to_dict(self.smfu))
 
     def bind_attention_work_source(self, source) -> AttentionLayout | None:
         """Take the trainer as the per-step supplier of measured attention work and hand it the layout to cost batches
         with; ``None`` keeps its accumulator off and this callback on the config term."""
         self._attention_source = weakref.ref(source)
+        if STEP_HOST_TRIM and not self._report_mfu_diagnostics:
+            return None
         return self.flops_model.attention_layout if self.flops_model is not None else None
 
     @property
