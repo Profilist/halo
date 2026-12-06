@@ -415,16 +415,17 @@ def test_an_hsdp_mesh_agrees_across_both_dims(tmp_path, reshard):
     [
         ("qwen3", 2, [2], {}, 0),
         ("qwen3_moe", 2, [2], {}, 0),
-        ("qwen3_vl", 2, [2], {}, 2),
-        ("qwen3_vl", 4, [2, 2], {}, 4),
-        ("qwen3_vl", 2, [2], {"steps": 2, "window": True}, 2),
+        ("qwen3_vl", 2, [2], {}, 1),
+        ("qwen3_vl", 4, [2, 2], {}, 2),
+        ("qwen3_vl", 2, [2], {"steps": 2, "window": True}, 1),
         ("qwen3_vl", 2, [2], {"freeze_outside_layers": True}, 0),
     ],
     ids=["dense", "moe", "composite", "composite_hsdp", "window", "nothing_trainable"],
 )
 def test_only_a_composite_pays_for_the_agreement(tmp_path, family, world, mesh, extra, agreements):
-    """One all-reduce per group and reducing backward on a composite's two groups, one more per group under HSDP; none
-    on a group with nothing trainable, as an adapter's embedding and root are."""
+    """One all-reduce per group and reducing backward on a composite's backbone group (its root holds nothing once the
+    head takes a group of its own, whose gradient every rank has), one more under HSDP; none on a group with nothing
+    trainable, as an adapter's embedding and root are."""
     for result in _run(tmp_path, world, **{**_CASE, "family": family, "image_ranks": [], "mesh": mesh, **extra}):
         assert result["agreements"] == agreements, result
 
