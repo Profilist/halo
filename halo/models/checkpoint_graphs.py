@@ -314,19 +314,32 @@ class _CapturedLayer:
         self.live_parameters: list[torch.Tensor] = []
         self.hidden = torch.empty_like(call.hidden, memory_format=torch.contiguous_format)
         self.keyword_buffers = [torch.empty_like(tensor) for _, tensor in call.keyword_tensors]
-        pinned = (hooks.pinned if hooks is not None else frozenset()) | _pinned_ids(call.parameters)
-        self.pinned = [index for index, parameter in enumerate(call.parameters) if id(parameter) in pinned]
-        # Where each pinned parameter's storage was at capture: a replay reads it there.
+        layer_pinned = hooks.pinned if hooks is not None else frozenset()
+        registered = _pinned_ids(call.parameters)
+        self.pinned = [
+            index for index, parameter in enumerate(call.parameters) if id(parameter) in layer_pinned | registered
+        ]
+        # Each pinned parameter, and where its storage was at capture: a replay reads it there.
+        self.pinned_sources = [call.parameters[index] for index in self.pinned]
         self.pinned_storage = [call.parameters[index].data_ptr() for index in self.pinned]
-        # A pinned parameter is read in place; every other one through a static copy the first pass refreshes.
+        # A layer's own pinned parameter is read in place. A registered one (FSDP2's kept storage) is read through a
+        # leaf of its own over the same storage: the live parameter's gradient node, made on the step's stream, would
+        # sync that stream inside the backward capture. Every other parameter goes through a static copy the first pass
+        # refreshes.
         self.parameters = [
             parameter
-            if id(parameter) in pinned
+            if id(parameter) in layer_pinned
+            else parameter.detach().requires_grad_(parameter.requires_grad)
+            if id(parameter) in registered
             else torch.empty_like(parameter).requires_grad_(parameter.requires_grad)
             for parameter in call.parameters
         ]
-        self.copied = [index for index, parameter in enumerate(call.parameters) if id(parameter) not in pinned]
-        self.slots = [slots[index] for index in self.copied]
+        self.copied = [index for index in range(len(call.parameters)) if index not in self.pinned]
+        swapped = self.copied + [
+            index for index, parameter in enumerate(call.parameters) if id(parameter) in registered
+        ]
+        self.slots = [slots[index] for index in swapped]
+        self.swapped = [self.parameters[index] for index in swapped]
         self.trainable = [index for index, parameter in enumerate(call.parameters) if parameter.requires_grad]
         self.new_scope = hooks.scope if hooks is not None else contextlib.nullcontext
         self.scope: contextlib.AbstractContextManager = contextlib.nullcontext()
@@ -432,31 +445,29 @@ class _CapturedLayer:
             return False
         return True
 
-    def _copies(self) -> list[torch.Tensor]:
-        return [self.parameters[index] for index in self.copied]
-
     def _load(self, call: _Call) -> None:
         with torch.no_grad():
+            copies = [self.parameters[index] for index in self.copied]
             live = [call.parameters[index] for index in self.copied]
-            torch._foreach_copy_([self.hidden, *self._copies()], [call.hidden, *live])
+            torch._foreach_copy_([self.hidden, *copies], [call.hidden, *live])
             for buffer, (_, tensor) in zip(self.keyword_buffers, call.keyword_tensors, strict=True):
                 buffer.copy_(tensor)
 
     def _first_pass(self) -> torch.Tensor:
         # Opened under the call's grad mode, which the scope reads to tell the reentrant passes apart.
         self.scope = self.new_scope()
-        with torch.no_grad(), _parameters_swapped(self.slots, self._copies()), self.scope:
+        with torch.no_grad(), _parameters_swapped(self.slots, self.swapped), self.scope:
             return self.function(self.hidden)
 
     def _recompute_backward(self) -> tuple[torch.Tensor | None, ...]:
         hidden = self.hidden.detach().requires_grad_(self.input_needs_grad)
-        with torch.enable_grad(), _parameters_swapped(self.slots, self._copies()), self.scope:
+        with torch.enable_grad(), _parameters_swapped(self.slots, self.swapped), self.scope:
             output = self.function(hidden)
         return self._gradients(output, hidden, retain_graph=False)
 
     def _forward(self) -> torch.Tensor:
         """The forward with grad, as the layer runs unchecked: no recompute scope, so it keeps nothing for one."""
-        with torch.enable_grad(), _parameters_swapped(self.slots, self._copies()):
+        with torch.enable_grad(), _parameters_swapped(self.slots, self.swapped):
             return self.function(self.hidden)
 
     def _backward(self, output: torch.Tensor, *, retain_graph: bool = True) -> tuple[torch.Tensor | None, ...]:
@@ -473,8 +484,8 @@ class _CapturedLayer:
     def reads_parameters_of(self, call: _Call) -> bool:
         """Whether the pinned parameters the graphs read in place are still the call's, where they were at capture."""
         return all(
-            call.parameters[index] is self.parameters[index] and call.parameters[index].data_ptr() == storage
-            for index, storage in zip(self.pinned, self.pinned_storage, strict=True)
+            call.parameters[index] is source and call.parameters[index].data_ptr() == storage
+            for index, source, storage in zip(self.pinned, self.pinned_sources, self.pinned_storage, strict=True)
         )
 
     def replay_first_pass(self, call: _Call) -> torch.Tensor:
