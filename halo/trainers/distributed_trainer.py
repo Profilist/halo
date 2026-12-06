@@ -626,9 +626,16 @@ class DistributedTrainerMixin(
             and self.parallelism_config.pp_size <= 1
         ):
             labels = inputs.get("labels")
-            if isinstance(labels, torch.Tensor) and labels.device.type == "cpu" and labels.ndim == 2 and labels.shape[1] > 1:
-                shifted = labels[:, 1:]
-                set_pending_labelled_count(shifted.numel(), int((shifted != LABEL_IGNORE_INDEX).sum()))
+            if (
+                isinstance(labels, torch.Tensor)
+                and labels.device.type == "cpu"
+                and labels.ndim == 2
+                and labels.shape[1] > 1
+                and inputs.get("shift_labels") is None
+            ):
+                # Liger pads the labels by one ignored column before its shift, so its target holds B x S entries.
+                count = int((labels[:, 1:] != LABEL_IGNORE_INDEX).sum())
+                set_pending_labelled_count(labels.numel(), count)
         return super()._prepare_inputs(inputs)
 
     def training_step(self, model, inputs, num_items_in_batch=None):

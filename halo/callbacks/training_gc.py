@@ -13,7 +13,9 @@ _SYNC_COLLECT_INTERVAL = 100
 
 
 class TrainingGCCallback(TrainerCallback):
-    """Freeze cyclic GC after warmup step 2, run a synchronized Gen-1 collect every 100 steps, and restore on exit."""
+    """Freeze cyclic GC after warmup step 2, run a full collection every 100 steps (the same step on every rank, so no
+    rank stalls a collective alone; a Gen-1 collect would leave cyclic garbage promoted past it, GPU tensors included,
+    for good), and restore on exit."""
 
     def __init__(self, *, freeze_step: int = _WARMUP_FREEZE_STEP, collect_interval: int = _SYNC_COLLECT_INTERVAL):
         self._freeze_step = freeze_step
@@ -32,7 +34,7 @@ class TrainingGCCallback(TrainerCallback):
             gc.disable()
             self._disabled_by_us = True
         elif self._disabled_by_us and self._collect_interval > 0 and step % self._collect_interval == 0:
-            gc.collect(1)
+            gc.collect()
 
     def on_train_end(self, args, state, control, **kwargs):
         self._restore()

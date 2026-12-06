@@ -52,6 +52,7 @@ def test_pending_labelled_count_consumed_once_and_validates_numel():
 def test_efficiency_callback_skips_attention_layout_when_mfu_off():
     cb = EfficiencyCallback(parallelism_config=ParallelismConfig(), report_mfu_diagnostics=False)
     cb.flops_model = SimpleNamespace(attention_layout="dummy-layout")
+
     class _Dummy:
         pass
 
@@ -77,7 +78,9 @@ def test_recompute_check_interval_skips_steady_state_steps():
         def peak(self):
             return 80
 
-    cb = rp_mod.RecomputePlanCallback(expected_tokens=1024, total_device_bytes=10**10, margin=0.2, reader=_FakeReader())
+    cb = rp_mod.RecomputePlanCallback(
+        expected_tokens=1024, total_device_bytes=10**10, margin=0.2, reader=_FakeReader()
+    )
     cb._checked = True
     cb._first_round = None
     rp_mod.RECOMPUTE_CHECK_INTERVAL = 8
@@ -94,3 +97,34 @@ def test_single_row_varlen_kwargs_matches_shape():
     assert out["max_length_q"] == 1024
     assert out["max_length_k"] == 1024
     assert torch.equal(out["cu_seq_lens_q"], torch.tensor([0, 1024], dtype=torch.int32))
+
+
+def test_a_skipped_check_leaves_its_steps_peak_to_the_next_check():
+    """The plan resets the peak memory statistics only after a step whose peak a check read, so the kill switch sees
+    the steps between checks too."""
+    resets = []
+
+    class _Reader:
+        def reserved_peak(self):
+            return 100
+
+        def non_torch(self):
+            return 10
+
+        def peak(self):
+            return 80
+
+        def reset_peak(self):
+            resets.append(True)
+
+    cb = rp_mod.RecomputePlanCallback(expected_tokens=1024, total_device_bytes=10**10, margin=0.2, reader=_Reader())
+    cb._checked, cb._first_round, cb.kept, cb._steps_begun = True, None, [0], 10
+    rp_mod.RECOMPUTE_CHECK_INTERVAL = 8
+    cb.on_step_begin(None, None, None)
+    assert len(resets) == 1
+    cb._check(9)
+    cb.on_step_begin(None, None, None)
+    assert len(resets) == 1, "a skipped check's step had its peak reset before any check read it"
+    cb._check(16)
+    cb.on_step_begin(None, None, None)
+    assert len(resets) == 2

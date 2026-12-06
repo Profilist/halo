@@ -78,6 +78,7 @@ class RecomputePlanCallback(TrainerCallback):
         self._planned_peaks = (0, 0)
         # What the second round reads, from the first: its readings and the measured step's reserved bytes.
         self._first_round: dict | None = None
+        self._peak_read = True
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
@@ -85,8 +86,9 @@ class RecomputePlanCallback(TrainerCallback):
             self._layers = plan_layers(model)
             for layer in self._layers:
                 layer_recompute(layer).reading = RecomputeReading()
-        if self._steps_begun == MEASURE_STEP or self.kept or self.unchecked:
+        if self._steps_begun == MEASURE_STEP or ((self.kept or self.unchecked) and self._peak_read):
             self.reader.reset_peak()
+            self._peak_read = False
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
         if self._steps_begun == MEASURE_STEP:
@@ -95,6 +97,7 @@ class RecomputePlanCallback(TrainerCallback):
     def on_step_end(self, args, state, control, **kwargs):
         if self._steps_begun == MEASURE_STEP:
             self._plan(state.global_step)
+            self._peak_read = True
         elif self.kept or self.unchecked:
             self._check(state.global_step)
 
@@ -271,6 +274,8 @@ class RecomputePlanCallback(TrainerCallback):
         :data:`RECOMPUTE_CHECK_INTERVAL` steps so cuMemGetInfo and NCCL all-reduce stay off the critical path."""
         if self._checked and self._first_round is None and step > 5 and step % RECOMPUTE_CHECK_INTERVAL != 0:
             return
+        # The peaks since the last check: a skipped step's stay in them, as the next step begins without a reset.
+        self._peak_read = True
         reserved, non_torch, allocated = rank_max(
             [self.reader.reserved_peak(), self.reader.non_torch(), self.reader.peak()]
         )

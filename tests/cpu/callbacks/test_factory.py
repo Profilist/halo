@@ -65,6 +65,7 @@ def _roster(balancing_mode: str) -> list[str]:
 def test_the_roster_order(balancing_mode, balancing_callback):
     assert _roster(balancing_mode) == [
         "ParameterStatsCallback",
+        "TrainingGCCallback",
         "_GenerateStandIn",
         # The bias update runs ahead of the efficiency callback's step-end read (HALO_BALANCING_DEFERRED_READS).
         *(

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import halo.callbacks.efficiency as efficiency
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.model_flops import RankFlopsModel
 from halo.diagnostics import phase_timers
@@ -21,6 +22,13 @@ MAX_SEQ_LEN = 4096
 PEAK_FLOPS = 1.0e15
 # Short enough that the attention term moves the step's TFLOP/s by many of its reported hundredths.
 STEP_SECONDS = 1.0e-3
+
+
+@pytest.fixture(autouse=True)
+def _measured_attention(monkeypatch):
+    """The measured path, which HALO_STEP_HOST_TRIM leaves off while MFU is not reported."""
+    monkeypatch.setattr(efficiency, "STEP_HOST_TRIM", False)
+
 
 LAYOUT = AttentionLayout((LayerAttention("full", 1024.0), LayerAttention("window", 1024.0, keys=128)))
 

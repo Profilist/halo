@@ -589,7 +589,7 @@ def test_the_wired_length_bound_spans_the_training_config_and_the_script_args(cl
     )
     model = torch.nn.Linear(2, 2)
     model.config = None
-    _, callback = factory.build_run_callbacks(
+    *_, callback = factory.build_run_callbacks(
         script_args, training_config, model, _NO_PARALLELISM, balancing_mode="none"
     )
     callback.on_init_end(training_config, MockTrainerState(), None)

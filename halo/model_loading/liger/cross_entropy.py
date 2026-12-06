@@ -57,6 +57,8 @@ def _take_pending_labelled_count(expected_numel: int) -> int | None:
         return None
     numel, count = _pending_labelled_count.pop()
     return count if numel == expected_numel else None
+
+
 # The labelled rows round up to a multiple of this many, unlabelled rows filling the rest, so the head GEMMs take one of
 # the few row counts the load-time warm-up ran: a new count each step makes cuBLAS choose, and at some counts load
 # (~0.35 s once on one B200), a kernel mid-run.
