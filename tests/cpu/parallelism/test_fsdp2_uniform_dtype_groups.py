@@ -161,7 +161,8 @@ def test_fp32_router_trains_as_its_own_group(access, single_rank_mesh):
 
     layers = list(model.model.layers)
     units = [m for m in model.modules() if isinstance(m, FSDPModule)]
-    assert units == [model, model.model, *(u for layer in layers for u in (layer, layer.mlp.gate))]
+    # The untied head takes a group of its own under ZeRO-2 (HALO_FSDP_FORWARD_PREFETCH).
+    assert units == [model, model.model, *(u for layer in layers for u in (layer, layer.mlp.gate)), model.lm_head]
     for layer in layers:
         weight = layer.mlp.gate.weight
         assert isinstance(weight, DTensor) and weight.dtype == FP32
@@ -181,7 +182,7 @@ def test_uniform_model_takes_no_extra_group(single_rank_mesh):
     reference, _ = _moe_pair("called")
     _wrap(reference, single_rank_mesh)
     units = [m for m in reference.modules() if isinstance(m, FSDPModule)]
-    assert units == [reference, reference.model, *reference.model.layers]
+    assert units == [reference, reference.model, *reference.model.layers, reference.lm_head]
 
 
 def test_premise_fsdp2_refuses_the_unsplit_layer(single_rank_mesh):

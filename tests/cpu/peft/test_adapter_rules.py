@@ -131,7 +131,9 @@ _ADAPTERS = {
     "tokens": (_TOKENS, {}),
     "tied_tokens": (_TOKENS, {"tie_word_embeddings": True}),
 }
-_IN_THE_ROOT_GROUP = {"head_copy", "head_lora", "tied_tokens"}
+# An untied head takes a group of its own inside the PeftModel under ZeRO-2 (HALO_FSDP_FORWARD_PREFETCH), which PEFT
+# reshards, so only a tied token adapter is left in the root's group.
+_IN_THE_ROOT_GROUP = {"tied_tokens"}
 
 
 @pytest.fixture
@@ -232,8 +234,13 @@ class _ConstructionHost(DistributedTrainerMixin):
 
 @pytest.mark.parametrize(
     ("adapters", "zero3", "refused"),
-    [("head_copy", False, True), ("attention", False, False), ("head_copy", True, False)],
-    ids=["head_copy-zero2", "attention-zero2", "head_copy-zero3"],
+    [
+        ("tied_tokens", False, True),
+        ("head_copy", False, False),
+        ("attention", False, False),
+        ("head_copy", True, False),
+    ],
+    ids=["tied_tokens-zero2", "head_copy-zero2", "attention-zero2", "head_copy-zero3"],
 )
 def test_trainer_construction_runs_the_below_root_refusal_after_the_wrap(one_gloo_rank, adapters, zero3, refused):
     root, _ = _lora_qwen3(adapters, below_root=True)
