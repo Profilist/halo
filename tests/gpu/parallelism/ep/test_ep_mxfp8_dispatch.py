@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""Nemotron-H's EP layers on the MXFP8 expert FFN, their tokens dispatched as MXFP8 rows (HALO_EP_MXFP8_DISPATCH): the
-wire carries e4m3 rows with packed scales instead of bf16 rows, and since the up projection quantizes the received rows
-alike either way, the loss and every gradient but the up projection's weight (whose GEMM reads the rounded rows) are
-the same bits as with a bf16 dispatch, without checkpointing and under a reentrant one. The up weight's gradient stays
-within fp8's error of the bf16 dispatch's. Widths are multiples of 128, as the MXFP8 path quantizes in atoms of 128."""
+"""Nemotron-H's EP layers on the MXFP8 expert FFN, their tokens dispatched as MXFP8 rows (HALO_EP_MXFP8_DISPATCH): each
+layer's forward dispatch carries e4m3 rows with packed scales instead of bf16 rows (the output gradient's dispatch stays
+bf16), and since the up projection quantizes the received rows alike either way, the loss and every gradient but the
+up projection's weight (whose GEMM reads the rounded rows) are the same bits as with a bf16 dispatch, without
+checkpointing and under a reentrant one. The up weight's gradient stays within fp8's error of the bf16 dispatch's.
+Widths are multiples of 128, as the MXFP8 path quantizes in atoms of 128."""
 
 import contextlib
 from unittest import mock
@@ -106,9 +107,13 @@ def run(ctx):
             f"loss {loss.item():.6f} vs {ref_loss.item():.6f}, up wgrad errors {max(up_errors.values(), default=0):.3e}"
         )
         checks[f"{label}_layers_run_mxfp8_experts"] = layers > 0 and mxfp8_experts
-        checks[f"{label}_the_wire_carries_mxfp8_rows"] = bool(wire.payloads) and all(
-            p == (torch.float8_e4m3fn, torch.int32) for p in wire.payloads
+        # Each layer's forward dispatch carries MXFP8 rows; the output gradient's dispatch (the combine's backward)
+        # stays bf16, as on the bf16 arm.
+        mxfp8_rows = sum(p == (torch.float8_e4m3fn, torch.int32) for p in wire.payloads)
+        checks[f"{label}_each_forward_dispatch_carries_mxfp8_rows"] = mxfp8_rows == layers and all(
+            p in ((torch.float8_e4m3fn, torch.int32), (torch.bfloat16,)) for p in wire.payloads
         )
+        checks[f"{label}_the_gradient_dispatch_stays_bf16"] = len(wire.payloads) - mxfp8_rows == layers
         checks[f"{label}_the_bf16_dispatch_carries_bf16"] = all(p == (torch.bfloat16,) for p in ref_wire.payloads)
         checks[f"{label}_the_loss_is_the_same"] = torch.equal(loss, ref_loss)
         checks[f"{label}_every_other_gradient_is_the_same"] = grads.keys() == ref_grads.keys() and len(same) == len(
