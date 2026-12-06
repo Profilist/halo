@@ -44,9 +44,14 @@ class _Wire:
         self.payloads: list[tuple] = []
         self._dispatch = buffer_dispatch
 
-    def dispatch(self, buffer, x, *args, **kwargs):
-        self.payloads.append(tuple(t.dtype for t in x) if isinstance(x, tuple) else (x.dtype,))
-        return self._dispatch(buffer, x, *args, **kwargs)
+    def method(self):
+        """A stand-in for the buffer class's ``dispatch`` that records each payload and calls the stock one."""
+
+        def dispatch(buffer, x, *args, **kwargs):
+            self.payloads.append(tuple(t.dtype for t in x) if isinstance(x, tuple) else (x.dtype,))
+            return self._dispatch(buffer, x, *args, **kwargs)
+
+        return dispatch
 
 
 def _step(ctx, mxfp8_dispatch: bool, reentrant: bool | None):
@@ -76,7 +81,7 @@ def _step(ctx, mxfp8_dispatch: bool, reentrant: bool | None):
                 if recorded:
                     buffer_type = type(layers[0][1].dispatcher.backend.buffer)
                     wire = _Wire(buffer_type.dispatch)
-                    recording.enter_context(mock.patch.object(buffer_type, "dispatch", wire.dispatch))
+                    recording.enter_context(mock.patch.object(buffer_type, "dispatch", wire.method()))
                 loss = model(input_ids=ids, labels=labels).loss
                 loss.backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
