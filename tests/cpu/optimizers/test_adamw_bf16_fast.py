@@ -1,0 +1,100 @@
+#!/usr/bin/env python
+"""CPU tests for ``HALO_ADAMW_FAST_KERNEL``, step-only skip rollback, and coalesced FSDP+EP grad-norm all-reduce."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.nn as nn
+
+from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
+
+pytestmark = pytest.mark.cpu
+
+
+def test_step_only_skip_rollback_restores_first_and_subsequent_steps():
+    p = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    opt = AdamWBF16([("p", p)], lr=1e-3, use_triton=False)
+
+    # First step skipped: state entry should be popped cleanly.
+    p.grad = torch.ones_like(p)
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    assert opt.state[p]["step"] == 1
+    opt.settle_step(True)
+    assert p not in opt.state
+
+    # Real step 1, then skipped step 2: step count rolls back from 2 -> 1 without losing state tensors.
+    p.grad = torch.ones_like(p)
+    opt.skip_next_step_if(torch.tensor(False))
+    opt.step()
+    opt.settle_step(False)
+    ea_before = opt.state[p]["exp_avg"].clone()
+    assert opt.state[p]["step"] == 1
+
+    p.grad = torch.ones_like(p)
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    assert opt.state[p]["step"] == 2
+    opt.settle_step(True)
+    assert opt.state[p]["step"] == 1
+    assert torch.equal(opt.state[p]["exp_avg"], ea_before)
+
+
+class _FakeClipTrainer(GradientClippingMixin):
+    def __init__(self, fsdp_group, ep_group):
+        self._device_mesh = None
+        self._fsdp_wrapped = True
+        self._pp_chain_group = None
+        self._ep_config = SimpleNamespace(expert_tp_size=1, expert_tp_group=None, dispatch_ep_group=ep_group)
+        self._fsdp_group_obj = fsdp_group
+        self._param_id_caches = {}
+
+    def _memoized_param_ids(self, key, fn):
+        return fn()
+
+    def _fsdp_norm_group(self):
+        return self._fsdp_group_obj
+
+    def _bucket_grad_shards(self, params):
+        return {
+            "other": [params[0].grad],
+            "fsdp_full": [params[1].grad],
+            "expert": [params[2].grad],
+            "tp1d": [],
+            "tp2d": [],
+            "dp": [],
+        }
+
+
+def test_coalesced_fsdp_ep_grad_norm_uses_single_all_reduce_when_groups_match():
+    shared_group = object()
+    other_group = object()
+    params = [nn.Parameter(torch.ones(4)) for _ in range(3)]
+    params[0].grad = torch.tensor([1.0, 0.0, 0.0, 0.0])  # other: sq=1
+    params[1].grad = torch.tensor([2.0, 0.0, 0.0, 0.0])  # fsdp: sq=4
+    params[2].grad = torch.tensor([8.0, 0.0, 0.0, 0.0])  # expert/4: sq=64/16=4
+
+    calls_same = []
+    calls_diff = []
+
+    def fake_ar(calls):
+        def _ar(tensor, op=None, group=None):
+            calls.append(group)
+            tensor.mul_(2.0)  # simulate 2 identical ranks
+
+        return _ar
+
+    with patch("halo.trainers.parallelism.grad_clipping.current_device", return_value=torch.device("cpu")):
+        with patch("halo.trainers.parallelism.grad_clipping.dist.all_reduce", side_effect=fake_ar(calls_same)):
+            norm_same = _FakeClipTrainer(shared_group, shared_group)._compute_global_grad_norm(
+                params, expert_divisor=4
+            )
+        with patch("halo.trainers.parallelism.grad_clipping.dist.all_reduce", side_effect=fake_ar(calls_diff)):
+            norm_diff = _FakeClipTrainer(shared_group, other_group)._compute_global_grad_norm(params, expert_divisor=4)
+
+    assert len(calls_same) == 1, f"expected 1 coalesced all_reduce, got {len(calls_same)}"
+    assert len(calls_diff) == 2, f"expected 2 all_reduces for distinct groups, got {len(calls_diff)}"
+    assert torch.allclose(norm_same, norm_diff)

@@ -201,32 +201,49 @@ class GradientClippingMixin:
         shards = self._bucket_grad_shards(params)
         # A bucket this layout does not reduce never joins the total, so it is not normed.
         total_norm_sq = local_grad_norm_sq(shards["other"], device=device)
+        ep_cfg = self._ep_config
+        fsdp_group = None
+        fsdp_norm_sq = None
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 *(local_grad_norm_sq(shards[name], device=device) for name in ("tp1d", "tp2d", "dp"))
             )
         elif self._fsdp_wrapped:
             fsdp_norm_sq = local_grad_norm_sq(shards["fsdp_full"], device=device)
-            group = (
+            fsdp_group = (
                 self._memoized_param_ids("fsdp_norm_group", self._fsdp_norm_group)
                 if EP_CLIP_HOST_CACHE
                 else self._fsdp_norm_group()
             )
-            dist.all_reduce(fsdp_norm_sq, op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + fsdp_norm_sq
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
+        coalesced_fsdp_ep = (
+            fsdp_norm_sq is not None
+            and ep_cfg is not None
+            and ep_cfg.expert_tp_size <= 1
+            and ep_cfg.dispatch_ep_group is not None
+            and fsdp_group is ep_cfg.dispatch_ep_group
+        )
+        if fsdp_norm_sq is not None and not coalesced_fsdp_ep:
+            dist.all_reduce(fsdp_norm_sq, op=dist.ReduceOp.SUM, group=fsdp_group)
+            total_norm_sq = total_norm_sq + fsdp_norm_sq
+
         if ep_cfg is not None:
             expert_norm_sq = local_grad_norm_sq(shards["expert"], device=device)
             if expert_divisor > 1:
                 # A power-of-two scale is exact, so this is the squared norm of the divided grads in the normal range.
                 expert_norm_sq = expert_norm_sq / expert_divisor**2
-            if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
-            if ep_cfg.dispatch_ep_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-            total_norm_sq = total_norm_sq + expert_norm_sq
+            if coalesced_fsdp_ep:
+                # Same process group tiles both buckets: sum locally first to issue one all-reduce instead of two.
+                combined = fsdp_norm_sq + expert_norm_sq
+                dist.all_reduce(combined, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                total_norm_sq = total_norm_sq + combined
+            else:
+                if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+                if ep_cfg.dispatch_ep_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                total_norm_sq = total_norm_sq + expert_norm_sq
 
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)

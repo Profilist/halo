@@ -15,9 +15,10 @@ def write_unless_skipped(dst: Tensor, value: Tensor, skip: Tensor | None) -> Non
 class DeviceStepSkipMixin:
     """The subclass's step calls :meth:`_take_step_skip` once, before any state, and hands the flag to every write."""
 
+    _STEP_SKIP_STEP_ONLY: bool = False
     _armed_skip: Tensor | None = None
-    # Shallow copies, None where a parameter had no entry.
-    _state_before_step: list[tuple[Tensor, dict | None]] | None = None
+    # Shallow copies, None where a parameter had no entry; or int step counts when _STEP_SKIP_STEP_ONLY holds.
+    _state_before_step: list[tuple[Tensor, dict | int | None]] | None = None
 
     def skip_next_step_if(self, flag: Tensor) -> None:
         """``flag`` is a 0-dim bool on the parameters' device."""
@@ -37,19 +38,26 @@ class DeviceStepSkipMixin:
         for p, before in before_step:
             if before is None:
                 self.state.pop(p, None)
+            elif isinstance(before, int):
+                self.state[p]["step"] = before
             else:
                 self.state[p] = before
 
     def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None
-        self._state_before_step = (
-            None
-            if flag is None
-            else [
+        if flag is None:
+            self._state_before_step = None
+        elif self._STEP_SKIP_STEP_ONLY:
+            self._state_before_step = [
+                (p, self.state[p]["step"] if p in self.state and "step" in self.state[p] else None)
+                for group in param_groups
+                for p in group["params"]
+            ]
+        else:
+            self._state_before_step = [
                 (p, dict(self.state[p]) if p in self.state else None)
                 for group in param_groups
                 for p in group["params"]
             ]
-        )
         return flag
