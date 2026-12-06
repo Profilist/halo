@@ -18,6 +18,13 @@ DEEPEP_NUM_SMS = env_non_negative_int("HALO_DEEPEP_NUM_SMS", 0)
 # automatic count the dispatch and the dispatch's backward keep, which compute shares. 0 takes the dispatch's count.
 DEEPEP_COMBINE_NUM_SMS = env_non_negative_int("HALO_DEEPEP_COMBINE_NUM_SMS", 64)
 DEEPEP_COMBINE_GRAD_NUM_SMS = env_non_negative_int("HALO_DEEPEP_COMBINE_GRAD_NUM_SMS", 64)
+# SMs of the forward dispatch, which nothing runs beside since the shared expert moved under the combine, as above; its
+# backward (the input gradient's combine, under the expert weight gradients) keeps the automatic count.
+DEEPEP_DISPATCH_NUM_SMS = env_non_negative_int("HALO_DEEPEP_DISPATCH_NUM_SMS", 64)
+# The forward dispatch and the output gradient's dispatch send rows at the hidden width rather than zero-padded to the
+# 256-column multiple only the combine kernels assert (the dispatch kernel takes its row bytes from the tensor): no pad
+# pass and fewer bytes on the wire. Off until a GPU run shows DeepEP's host side takes the narrower rows.
+EP_UNPADDED_DISPATCH = env_flag("HALO_EP_UNPADDED_DISPATCH", False)
 # RDMA queue-pair count (0 = auto); more QPs help the latency-bound all-to-all on EFA Gin. The
 # elastic backend only: V1 takes no per-call QP count, so the legacy backend warns instead.
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
