@@ -71,7 +71,6 @@ def _train(ctx, mode: str, *, shape_by_step=None, no_grad_before=None, control: 
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", mode == "graphs"))
         stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", mode != "synced"))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.expert_path == "quack"))
-        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         # The received rows of every quack expert FFN call: the padded receive is ep_size x the agreed capacity.
         quack_rows = []
         expert_ffn = compute.expert_ffn

@@ -24,7 +24,6 @@ from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_expert_ffn import (
     EXPERT_FFN_ENABLED,
-    EXPERT_FFN_MIN_ROWS_PER_GROUP,
     EXPERT_FFN_MXFP8,
     EXPERT_FFN_MXFP8_MIN_ROWS,
     disable_quack_expert_ffn,
@@ -383,7 +382,7 @@ class EPExpertComputeMixin:
         so the FFN casts its weights to ``output_dtype``. With the output unused the routing weight scales the
         activation instead, as ``(w·a)·W = w·(a·W)``: the backward then reads neither the down projection's output nor
         the unpermute's, so neither is computed."""
-        if self._runs_quack_expert_ffn(tokens, experts, output_dtype, recv_counts, valid_rows):
+        if self._runs_quack_expert_ffn(tokens, output_dtype):
             return self._compute_experts_quack(
                 tokens,
                 experts,
@@ -425,28 +424,14 @@ class EPExpertComputeMixin:
             rows,
         )
 
-    def _runs_quack_expert_ffn(
-        self,
-        tokens: torch.Tensor,
-        experts: torch.Tensor,
-        output_dtype: torch.dtype,
-        recv_counts: tuple[int, ...] | None,
-        valid_rows: torch.Tensor | None = None,
-    ) -> bool:
-        """Read per call: adapters toggle (a reference forward runs them off), the precision is set after load, and the
-        receive sizes the work. Ranks may differ, as both paths are local to the rank. A receive padded for its device
-        row count is sized ``ep_size`` times the agreed capacity, so it is judged by that capacity's slots, the same on
-        every call of a forward, a first pass and the recompute replaying it alike."""
-        if not (
+    def _runs_quack_expert_ffn(self, tokens: torch.Tensor, output_dtype: torch.dtype) -> bool:
+        """Read per call: adapters toggle (a reference forward runs them off) and the precision is set after load.
+        Ranks may differ, as both paths are local to the rank."""
+        return (
             self._quack_expert_ffn
             and not (self._expert_adapters_enabled and self._expert_lora_attrs)
             and (self._lowp is None or not self._lowp.enabled)
             and tokens.dtype == output_dtype == torch.bfloat16
-        ):
-            return False
-        return (
-            self._expert_slots(experts, recv_counts, valid_rows)
-            >= EXPERT_FFN_MIN_ROWS_PER_GROUP * self.experts_per_rank
         )
 
     def _expert_slots(

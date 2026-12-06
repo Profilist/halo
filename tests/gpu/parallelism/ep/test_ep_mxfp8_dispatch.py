@@ -69,7 +69,6 @@ def _step(ctx, mxfp8_dispatch: bool, reentrant: bool | None):
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", False))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", True))
-        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MXFP8", True))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MXFP8_MIN_ROWS", 0))
         stack.enter_context(mock.patch.object(ep_dispatcher, "EP_MXFP8_DISPATCH", mxfp8_dispatch))
