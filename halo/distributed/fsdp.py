@@ -62,6 +62,11 @@ SHORT_FORWARD_UNITS = env_flag("HALO_FSDP_SHORT_FORWARD_UNITS", True)
 # compute of the Mamba or attention block before it; at two layers per unit, a unit opens at each MoE block that follows
 # another kind of layer. 0 keeps the plain grouping.
 MOE_UNITS = env_flag("HALO_FSDP_MOE_UNITS", True)
+# FSDP2 issues each group's all-gather at that group's own forward and waits on it at once. On, a ZeRO-2 wrap's
+# outermost group queues every group's all-gather in forward order as its forward starts, and an untied output head
+# takes a group of its own, gathered last (and unsharded as the backbone's forward returns, since a fused loss reads its
+# weight without calling it) instead of first with the root's. 0 keeps each gather at its group's forward.
+FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 
 
 class IdentityParamSet:
@@ -427,6 +432,8 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
+    prefetch = FORWARD_PREFETCH and not reshard_after_forward and layers is not None
+    groups: list[nn.Module] = []
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -463,6 +470,7 @@ def apply_fsdp2_per_layer(
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
             _shard(*unit_layers, reserved=root_reserved)
+            groups.append(unit_layers[0])
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
@@ -477,10 +485,25 @@ def apply_fsdp2_per_layer(
                 f"dtype per group: {sorted(set(split_off))}"
             )
 
+    output_head = getattr(model, "get_output_embeddings", lambda: None)() if model is not embed_backbone else None
+    head_params = list(output_head.parameters()) if prefetch and isinstance(output_head, nn.Module) else []
+    if any(p not in ignored_params for p in head_params) and not any(p in root_reserved for p in head_params):
+        _shard(output_head, reserved=IdentityParamSet())
+        sharded += 1
+        if isinstance(output_head, FSDPModule):
+            # Reduced by the root's final callback once every call's gradient is in, as in the root's group: FSDP2's
+            # own hook would reduce a head called twice a forward (with an MTP head's logits) after its first backward.
+            output_head._get_fsdp_state()._fsdp_param_group._register_post_backward_hook = lambda *inputs: inputs
+            # Ahead of the backbone's other hooks, as an MTP head's reads the output head's weight.
+            embed_backbone.register_forward_hook(lambda *_: output_head.unshard(), prepend=True)
+            groups.append(output_head)
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+    outermost = embed_backbone if model is embed_backbone else model
+    if prefetch and isinstance(outermost, FSDPModule):
+        outermost.set_modules_to_forward_prefetch(([] if model is embed_backbone else [embed_backbone]) + groups)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
