@@ -15,7 +15,6 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fs
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
-from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.mtp.head import frozen_trunk_params
 from halo.runtime.collectives import nccl_safe_broadcast
@@ -26,9 +25,7 @@ from halo.trainers.construction.trainer_rules import (
     reject_ep_layers_under_accelerate,
     reject_fsdp_knobs_under_qlora,
 )
-from halo.trainers.parallelism import replicated_spine
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.replicated_spine import replicate_spine, spine_extra_bytes, spine_replication_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -61,16 +58,15 @@ def require_ulysses_model(model: nn.Module) -> UlyssesModel:
 
 
 def reject_unsynced_trainable_params(
-    model: nn.Module, candidates: Iterable[nn.Parameter], ep_layers, ep_config, covered_ids: set[int] = frozenset()
+    model: nn.Module, candidates: Iterable[nn.Parameter], ep_layers, ep_config
 ) -> None:
     """COLLECTIVE. Raise on every rank if a trainable parameter the FSDP2 wraps leave out has no gradient sync; it
-    would drift across DP ranks while every loss stays finite. ``covered_ids``: parameters synced by hooks of the
-    trainer's own (a replicated spine's)."""
+    would drift across DP ranks while every loss stays finite."""
     candidate_set = IdentityParamSet(candidates)
     # The deferred sweep averages every trainable non-DTensor parameter, and a parameter outside the
     # shard groups is never a DTensor.
     deferred = ep_config is not None and ep_config.sweep_reduces_across_replicas
-    covered: set[int] = set(covered_ids)
+    covered: set[int] = set()
     for layer in ep_layers:
         if not layer.ep_config.experts_fsdp_managed:
             covered |= layer.synced_trainable_param_ids()
@@ -105,10 +101,6 @@ def reject_unsynced_trainable_params(
 
 
 class ModeSetupMixin:
-    # Under HALO_EP_REPLICATE_SPINE, the ids of the spine parameters left replicated and their gradient hooks.
-    _replicated_spine_ids: frozenset[int] | set[int] = frozenset()
-    _spine_hooks: tuple | list = ()
-
     def _wrap_for_parallel_mode(self) -> None:
         """PP, EP+TP, EP+CP, CP, TP, EP, an accelerate-managed launch, or plain DP. TP and CP precede the EP branch,
         which ``needs_ep_layers`` (on by default) would otherwise take for a dense TP-only model."""
@@ -211,13 +203,10 @@ class ModeSetupMixin:
         )
 
     def _apply_ep_fsdp2(self) -> None:
-        """FSDP2 for the EP (and EP+CP) gradient sync: experts FSDP-ignored, everything else sharded, or under
-        ``HALO_EP_REPLICATE_SPINE`` on a short forward everything else replicated."""
+        """FSDP2 for the EP (and EP+CP) gradient sync: experts FSDP-ignored, everything else sharded."""
         config = self.parallelism_config
         # Rank-block width, not the global world (identical without PP).
         if config.stage_world_size <= 1:
-            return
-        if self._replicate_spine_if_eligible():
             return
         self._apply_ep_aware_dp_fsdp2(
             self.model,
@@ -225,36 +214,6 @@ class ModeSetupMixin:
             fallback_dp_size=config.stage_world_size,
             dp_replicate_size=config.dp_replicate_size,
         )
-
-    def _spine_params(self) -> list[nn.Parameter]:
-        """What the EP FSDP2 wrap would shard: every parameter it does not leave out, in module order."""
-        excluded = IdentityParamSet(self._fsdp_excluded_params())
-        return [param for param in self.model.parameters() if param not in excluded]
-
-    def _replicate_spine_if_eligible(self) -> bool:
-        """COLLECTIVE when it replicates. Replicate the spine instead of wrapping it where the run qualifies
-        (:func:`spine_replication_refusal`), logging the verdict once."""
-        spine = self._spine_params()
-        refusal = spine_replication_refusal(
-            self.parallelism_config,
-            require_ep_config(self._ep_config),
-            spine,
-            multimodal=config_declares_multimodality(getattr(self._top_level_model(), "config", None)),
-            quantized_base=has_packed_quantized_params(self.model),
-        )
-        if refusal is not None:
-            if replicated_spine.REPLICATE_SPINE and is_global_main_process():
-                logger.info(f"EP spine stays under FSDP2: {refusal}")
-            return False
-        self._spine_hooks = replicate_spine(spine, require_ep_config(self._ep_config))
-        self._replicated_spine_ids = {id(param) for param in spine}
-        if is_global_main_process():
-            extra = spine_extra_bytes(spine, self.parallelism_config.stage_world_size) / 2**30
-            logger.info(
-                f"✓ EP spine replicated, not FSDP2-sharded: {sum(p.numel() for p in spine) / 1e9:.2f}B parameters, "
-                f"{len(self._spine_hooks)} DP-average gradient hooks, ~{extra:.1f} GiB more per rank"
-            )
-        return True
 
     def _apply_ep_tp_fsdp2(self) -> None:
         """The EP+TP DP leg: the 2D (dp, tp) mesh with EP modules left out. Through the TP entry point, so it runs the

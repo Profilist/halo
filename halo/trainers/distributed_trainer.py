@@ -433,14 +433,7 @@ class DistributedTrainerMixin(
             self._install_ep_layer_hooks()
         # Every run and never gated on the model: under PP a stage may hold no EP layer and the check is
         # collective, and a model can carry EP layers its config does not declare.
-        spine = [param for param in self.model.parameters() if id(param) in self._replicated_spine_ids]
-        reject_unsynced_trainable_params(
-            self.model,
-            [*self._fsdp_excluded_params(), *spine],
-            self._ep_layers(),
-            self._ep_config,
-            covered_ids={id(param) for param in spine if param.requires_grad and param._post_accumulate_grad_hooks},
-        )
+        reject_unsynced_trainable_params(self.model, self._fsdp_excluded_params(), self._ep_layers(), self._ep_config)
         reject_unrealized_expert_lora(self._top_level_model(), config.expert_lora)
         # After the wrap and after TRL's dropout disabling, so they read what the run will actually use.
         reject_expert_lora_peft_conflicts(self._top_level_model(), config.expert_lora)
