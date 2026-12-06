@@ -13,7 +13,6 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
-from halo.env import env_flag
 from halo.kernels.gpu_fallback import supports_gluon
 
 # Taps the kernels hold: a narrower conv takes zero taps on the left.
@@ -28,7 +27,6 @@ _BWD_WARPS = 4
 # The Gluon kernels on the GPUs they were measured on. A thread owns one 16-byte copy of a row, 8 channels of a
 # 2-byte dtype, and one warp a block; each ring holds 16 rows (a power of two, so a slot is a mask) and a loop step
 # takes 4. The forward walks strips of 128 rows, the backward the Triton backward's strips.
-_GLUON = env_flag("HALO_GLUON_CAUSAL_CONV", True)
 _GLUON_VEC = 8
 _GLUON_FWD_RING = 16
 _GLUON_FWD_STEP = 4
@@ -424,8 +422,7 @@ def _uses_gluon(*rows: torch.Tensor) -> bool:
     multiples of 16, which Triton's specialization tells the compiler, so each thread's copy is one 16-byte transfer."""
     head = rows[0]
     return (
-        _GLUON
-        and head.is_cuda
+        head.is_cuda
         and all(t.element_size() == 2 and t.data_ptr() % 16 == 0 and t.stride(1) % 16 == 0 for t in rows)
         and head.shape[-1] % 16 == 0
         and supports_gluon(head.device)

@@ -5,8 +5,6 @@ partials, its rows streamed through cp.async rings. No atomic, so a run is repea
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
@@ -15,7 +13,6 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
-from halo.env import env_flag
 from halo.kernels.gpu_fallback import supports_gluon
 
 # Rows one forward program normalizes per group. A backward program takes ``_BWD_ROWS`` rows a step for
@@ -27,11 +24,8 @@ _BWD_ROWS = 2
 _BWD_STEPS = 16
 _BWD_WARPS = 2
 # The Gluon backward on the GPUs it was measured on: one program per Triton block of _BWD_STEPS steps, the next step's
-# rows in flight beside the step's own (a ring of 2), and its rstd two steps ahead; an int bounds the programs per SM,
-# each then walking several blocks.
-_GLUON_BWD = env_flag("HALO_GLUON_GATED_NORM", True)
+# rows in flight beside the step's own (a ring of 2), and its rstd two steps ahead.
 _GLUON_BWD_RING = 2
-_GLUON_BWD_PROGRAMS_PER_SM: int | None = None
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -226,17 +220,11 @@ def _gluon_gated_norm_bwd_kernel(
     async_copy.wait_group(0)
 
 
-@functools.cache
-def _multiprocessors(device: torch.device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 def _uses_gluon_backward(dout: torch.Tensor, x: torch.Tensor, gate: torch.Tensor, group: int) -> bool:
     """SM100/SM103, 2-byte rows starting on 16 bytes with row strides that are multiples of 16, groups of whole 16-byte
     copies at least as wide as the Triton backward's tile (8 features by 32 lanes by 2 warps), which it then shares."""
     return (
-        _GLUON_BWD
-        and x.is_cuda
+        x.is_cuda
         and group % 8 == 0
         and triton.next_power_of_2(group) >= 8 * 32 * _BWD_WARPS
         and all(t.element_size() == 2 and t.data_ptr() % 16 == 0 and t.stride(0) % 16 == 0 for t in (dout, x, gate))
@@ -280,10 +268,7 @@ class _GatedRMSNorm(torch.autograd.Function):
         dweight = torch.empty(programs, hidden, device=dout.device, dtype=torch.float32)
         groups = hidden // group
         if _uses_gluon_backward(dout, x_rows, gate_rows, group):
-            launched = programs
-            if _GLUON_BWD_PROGRAMS_PER_SM is not None:
-                launched = max(1, min(programs, _GLUON_BWD_PROGRAMS_PER_SM * _multiprocessors(dout.device) // groups))
-            _gluon_gated_norm_bwd_kernel[(launched, groups)](
+            _gluon_gated_norm_bwd_kernel[(programs, groups)](
                 dout, x_rows, gate_rows, weight, rstd, dx, dgate, dweight, rows, programs, dout.stride(0),
                 x_rows.stride(0), gate_rows.stride(0), HIDDEN=hidden, GROUP=group,
                 BLOCK=triton.next_power_of_2(group), ROWS=_BWD_ROWS, STEPS=_BWD_STEPS, RING=_GLUON_BWD_RING,

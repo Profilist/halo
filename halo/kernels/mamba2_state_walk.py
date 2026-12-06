@@ -1,12 +1,11 @@
 """Mamba-2's state recurrence on Blackwell as warp-specialized Gluon walks, one per sequence slice: forward, the state
-entering each chunk (the scan's chunk-state and state-passing kernels' bits, stored in fp32 or the inputs' dtype);
+entering each chunk (the scan's chunk-state and state-passing kernels' bits, stored in the inputs' dtype);
 backward, last chunk first, the gradient of the state each chunk adds. A TMA warp, a scale warpgroup and an MMA warp
 run each chunk's contribution a few chunks ahead into tensor memory; the state warpgroup keeps the running state in
 fp32 registers, its one multiply-add per chunk the only serial step."""
 
 from __future__ import annotations
 
-import functools
 import itertools
 
 import torch
@@ -22,18 +21,16 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     tcgen05_mma,
     tma,
 )
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from halo.env import env_flag
+from halo.hardware import multiprocessor_count
 from halo.kernels.gpu_fallback import supports_gluon
+from halo.kernels.tma_descriptors import build_row_descriptor, shared_layout, tma_rows
 
 # The CTA barrier: ``thread_barrier`` in upstream Triton 3.6, ``barrier`` in the NVIDIA build of the Blackwell image.
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
-_ENABLED = env_flag("HALO_MAMBA2_STATE_WALK", True)
-_GRADIENT_ENABLED = env_flag("HALO_MAMBA2_STATE_GRADIENT_WALK", True)
-_COMPACT_STATES = env_flag("HALO_MAMBA2_COMPACT_STATES", True)
-# The MMA's M is the state (tensor memory's 128 lanes); a slice is 16 to 64 state rows.
+# The MMA's M is the state (tensor memory's 128 lanes); a slice is 16 to 64 state rows. The chunk-and-group kernels,
+# whose shared buffers are sized for the same state and head widths, take the walk's layers.
 _STATE = 128
 _HEAD_DIMS = (32, 64)
 _MIN_SLICE = 16
@@ -48,8 +45,6 @@ _SCALES = 2
 _ACCUMULATORS = {16: 4, 32: 4, 64: 3}
 # Registers per thread of the scale warpgroup; the state warpgroup takes the rest.
 _SCALE_REGS = 128
-# TMA's alignment of a tensor's base and of its strides, in bytes.
-_TMA_ALIGN = 16
 
 
 @gluon.jit
@@ -336,16 +331,6 @@ def _gradient_walk_kernel(
     _invalidate_walk_barriers(ready, slot_free, xs_ready, xs_free, acc_ready, acc_free, BUFFERS, SCALES, ACCUMULATORS)
 
 
-@functools.cache
-def _multiprocessors(device: int | None) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
-@functools.cache
-def _shared_layout(shape: tuple[int, ...], dtype: torch.dtype) -> gl.NVMMASharedLayout:
-    return gl.NVMMASharedLayout.get_default_for(list(shape), gl.bfloat16 if dtype == torch.bfloat16 else gl.float16)
-
-
 def supports_state_walk(device: torch.device, dtype: torch.dtype, head_dim: int, state: int) -> bool:
     """Whether the walk takes a layer: SM100/SM103 Blackwell, a 16-bit dtype, state 128 and head width 32 or 64."""
     return (
@@ -357,74 +342,33 @@ def supports_state_walk(device: torch.device, dtype: torch.dtype, head_dim: int,
 
 
 def uses_state_walk(x: torch.Tensor, B: torch.Tensor) -> bool:
-    """Whether the scan's forward takes the walk for its chunk states: ``HALO_MAMBA2_STATE_WALK`` on (the default), a
-    non-empty batch and a layer :func:`supports_state_walk` takes; any layout of x and B, as the walk copies one TMA
-    cannot read."""
-    return _ENABLED and x.numel() > 0 and supports_state_walk(x.device, x.dtype, x.shape[3], B.shape[3])
-
-
-def uses_gradient_walk(dy: torch.Tensor, C: torch.Tensor) -> bool:
-    """Whether the scan's backward takes the walk for its state gradients: ``HALO_MAMBA2_STATE_GRADIENT_WALK`` on (the
-    default), a non-empty batch and a layer :func:`supports_state_walk` takes."""
-    return _GRADIENT_ENABLED and dy.numel() > 0 and supports_state_walk(dy.device, dy.dtype, dy.shape[3], C.shape[3])
-
-
-def _tma_rows(tensor: torch.Tensor) -> torch.Tensor:
-    """``tensor [batch, length, a, b]`` itself where TMA reads it as ``[batch, length, a * b]``: contiguous inner axes,
-    and base and strides on TMA's 16 bytes; else a contiguous copy."""
-    size = tensor.element_size()
-    batch_stride_ok = tensor.shape[0] == 1 or (tensor.stride(0) * size) % _TMA_ALIGN == 0
-    if (
-        tensor.stride(3) == 1
-        and tensor.stride(2) == tensor.shape[3]
-        and tensor.data_ptr() % _TMA_ALIGN == 0
-        and (tensor.stride(1) * size) % _TMA_ALIGN == 0
-        and batch_stride_ok
-    ):
-        return tensor
-    return tensor.contiguous()
-
-
-def _descriptor(tensor: torch.Tensor, chunk: int, columns: int) -> TensorDescriptor:
-    """The ``[batch, length, a * b]`` descriptor of a :func:`_tma_rows` tensor, ``[1, chunk, columns]`` a box, so each
-    batch row bounds its own reads."""
-    batch, length = tensor.shape[:2]
-    # A batch of one takes any batch stride; TMA wants a multiple of 16 bytes even there.
-    batch_stride = tensor.stride(0) if batch > 1 else length * tensor.stride(1)
-    width = tensor.shape[2] * tensor.shape[3]
-    block = (1, chunk, columns)
-    return TensorDescriptor(
-        tensor, [batch, length, width], [batch_stride, tensor.stride(1), 1], list(block),
-        _shared_layout(block, tensor.dtype),
-    )  # fmt: skip
-
-
-def _states_dtype(dtype: torch.dtype) -> torch.dtype:
-    return dtype if _COMPACT_STATES else torch.float32
+    """Whether the scan takes the walks for its chunk states and their gradients: a non-empty batch and a layer
+    :func:`supports_state_walk` takes; any layout of x (or dy) and B (or C), as the walks copy one TMA cannot read."""
+    return x.numel() > 0 and supports_state_walk(x.device, x.dtype, x.shape[3], B.shape[3])
 
 
 def _launch(x, B, state_scale, cumsum, initial_states, chunk, parts):
-    x, B = _tma_rows(x), _tma_rows(B)
+    x, B = tma_rows(x), tma_rows(B)
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
     slice_ = head_dim // parts
     fp32 = {"device": x.device, "dtype": torch.float32}
     # Every forward reader rounds the entering states to x's dtype before its dot, so storing them rounded keeps its bits.
-    states = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=_states_dtype(x.dtype))
+    states = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=x.dtype)
     final = torch.empty(batch, heads, head_dim, state, **fp32)
     _state_walk_kernel[(parts, heads, batch)](
-        _descriptor(B, chunk, state), _descriptor(x, chunk, slice_), state_scale, cumsum, initial_states, states,
-        final, length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
-        SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_INITIAL=initial_states is not None,
-        XS_LAYOUT=_shared_layout((chunk, slice_), x.dtype), SCALES=_SCALES, ACCUMULATORS=_ACCUMULATORS[slice_],
+        build_row_descriptor(B, chunk), build_row_descriptor(x, chunk, slice_), state_scale, cumsum, initial_states,
+        states, final, length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim,
+        STATE=state, SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_INITIAL=initial_states is not None,
+        XS_LAYOUT=shared_layout((chunk, slice_), x.dtype), SCALES=_SCALES, ACCUMULATORS=_ACCUMULATORS[slice_],
         SCALE_REGS=_SCALE_REGS, num_warps=_WARPS,
     )  # fmt: skip
     return states, final
 
 
 def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts, chunk_decay):
-    dy, C = _tma_rows(dy), _tma_rows(C)
+    dy, C = tma_rows(dy), tma_rows(C)
     batch, length, heads, head_dim = dy.shape
     groups, state = C.shape[2:]
     chunks = triton.cdiv(length, chunk)
@@ -435,10 +379,10 @@ def _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts, c
     dlast = torch.empty(batch, heads, chunks, parts, state, **fp32) if chunk_decay else None
     dinitial = torch.empty(batch, heads, head_dim, state, **fp32) if has_initial else None
     _gradient_walk_kernel[(parts, heads, batch)](
-        _descriptor(C, chunk, state), _descriptor(dy, chunk, slice_), cumsum, states, dfinal, dstates, dlast, dinitial,
-        length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
-        SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_DFINAL=dfinal is not None, HAS_DINITIAL=has_initial,
-        CHUNK_DECAY=chunk_decay, XS_LAYOUT=_shared_layout((chunk, slice_), dy.dtype), SCALES=_SCALES,
+        build_row_descriptor(C, chunk), build_row_descriptor(dy, chunk, slice_), cumsum, states, dfinal, dstates,
+        dlast, dinitial, length, chunks, heads, HEADS_PER_GROUP=heads // groups, CHUNK=chunk, HEAD_DIM=head_dim,
+        STATE=state, SLICE=slice_, BUFFERS=_BUFFERS[slice_], HAS_DFINAL=dfinal is not None, HAS_DINITIAL=has_initial,
+        CHUNK_DECAY=chunk_decay, XS_LAYOUT=shared_layout((chunk, slice_), dy.dtype), SCALES=_SCALES,
         ACCUMULATORS=_ACCUMULATORS[slice_], SCALE_REGS=_SCALE_REGS, num_warps=_GRADIENT_WARPS[slice_],
     )  # fmt: skip
     return dstates, None if dlast is None else dlast.view(batch, heads, chunks, parts * state), dinitial
@@ -450,7 +394,7 @@ def _slice_counts(head_dim: int) -> tuple[int, ...]:
 
 def _parts(batch: int, heads: int, head_dim: int, device: torch.device) -> int:
     """Two slices per head where twice the programs still fit the GPU at one per SM: a walk's chunks run in series."""
-    sms = _multiprocessors(device.index)
+    sms = multiprocessor_count(device)
     return max(p for p in _slice_counts(head_dim) if p == 1 or p * batch * heads <= sms)
 
 
@@ -462,11 +406,10 @@ def walk_chunk_states(
     initial_states: torch.Tensor | None,
     chunk: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The state entering each chunk ``[batch, chunks, heads, head_dim, state]``, in x's dtype under
-    ``HALO_MAMBA2_COMPACT_STATES`` (the default) and fp32 otherwise, and the fp32 state past the last ``[batch, heads,
-    head_dim, state]``, from ``x [batch, length, heads, head_dim]``, ``B [batch, length, groups, state]``, the
-    time-step kernel's ``state_scale`` and ``cumsum [batch, heads, padded]`` and an optional fp32 entering state, where
-    :func:`uses_state_walk` holds."""
+    """The state entering each chunk ``[batch, chunks, heads, head_dim, state]`` in x's dtype and the fp32 state past
+    the last ``[batch, heads, head_dim, state]``, from ``x [batch, length, heads, head_dim]``, ``B [batch, length,
+    groups, state]``, the time-step kernel's ``state_scale`` and ``cumsum [batch, heads, padded]`` and an optional fp32
+    entering state, where :func:`uses_state_walk` holds."""
     batch, _, heads, head_dim = x.shape
     return _launch(x, B, state_scale, cumsum, initial_states, chunk, _parts(batch, heads, head_dim, x.device))
 
@@ -486,7 +429,7 @@ def walk_state_gradients(
     state each chunk adds ``[batch, chunks, heads, head_dim, state]`` in dy's dtype, where ``chunk_decay`` each chunk's
     ``cs_last`` gradient in parts per slice and state row ``[batch, heads, chunks, parts * state]`` (else None, and the
     states go unread) and, where ``has_initial``, the entering state's gradient, both fp32, where
-    :func:`uses_gradient_walk` holds."""
+    :func:`uses_state_walk` holds."""
     batch, _, heads, head_dim = dy.shape
     parts = _parts(batch, heads, head_dim, dy.device)
     return _gradient_launch(dy, C, cumsum, states, dfinal, has_initial, chunk, parts, chunk_decay)
@@ -496,21 +439,17 @@ def warm_state_walk(
     device: torch.device, dtype: torch.dtype, heads: int, head_dim: int, groups: int, state: int, chunk: int
 ) -> None:
     """Compile both walks for every slice count, entering-state and final-gradient option a layer of this geometry can
-    take, so no step compiles one; a no-op where neither walk is on or takes the layer. Rank-local."""
-    if not ((_ENABLED or _GRADIENT_ENABLED) and supports_state_walk(device, dtype, head_dim, state)):
+    take, so no step compiles one; a no-op where the walks do not take the layer. Rank-local."""
+    if not supports_state_walk(device, dtype, head_dim, state):
         return
     length = chunk + chunk // 2 + 1
     x = torch.zeros(1, length, heads, head_dim, device=device, dtype=dtype)
     B = torch.zeros(1, length, groups, state, device=device, dtype=dtype)
     vectors = torch.zeros(1, heads, 2 * chunk, device=device)
     entering = torch.zeros(1, heads, head_dim, state, device=device)
-    # The entering states as the forward hands them to the gradient walk.
-    states_dtype = _states_dtype(dtype) if _ENABLED else torch.float32
-    states = torch.zeros(1, 2, heads, head_dim, state, device=device, dtype=states_dtype)
+    states = torch.zeros(1, 2, heads, head_dim, state, device=device, dtype=dtype)
     for parts in _slice_counts(head_dim):
         for initial in (None, entering):
-            if _ENABLED:
-                _launch(x, B, vectors, vectors, initial, chunk, parts)
-            if _GRADIENT_ENABLED:
-                for dfinal, chunk_decay in itertools.product((None, entering), (True, False)):
-                    _gradient_launch(x, B, vectors, states, dfinal, initial is not None, chunk, parts, chunk_decay)
+            _launch(x, B, vectors, vectors, initial, chunk, parts)
+            for dfinal, chunk_decay in itertools.product((None, entering), (True, False)):
+                _gradient_launch(x, B, vectors, states, dfinal, initial is not None, chunk, parts, chunk_decay)

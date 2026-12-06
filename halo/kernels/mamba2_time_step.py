@@ -11,12 +11,10 @@ from triton.experimental.gluon.language.extra import libdevice
 from triton.experimental.gluon.language.nvidia.blackwell import fence_async_shared, tma
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from halo.env import env_flag
 from halo.kernels.gpu_fallback import supports_gluon
 
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
-_ENABLED = env_flag("HALO_MAMBA2_GLUON_TIME_STEP", True)
 # torch's ``F.softplus`` threshold, above which it returns its input.
 SOFTPLUS_THRESHOLD = gl.constexpr(20.0)
 _CHUNK = 128
@@ -30,12 +28,7 @@ _TABLE_LAYOUT = gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=32
 
 
 @gluon.jit
-def _add(left, right):
-    return left + right
-
-
-@gluon.jit
-def _exclusive_sum(before_left, last_left, before_right, last_right):
+def exclusive_sum(before_left, last_left, before_right, last_right):
     """Scan step over runs held as (sum of all but the last value, last value): each position's sum of the values
     before it in the scan's order, never formed by subtracting its own value from an inclusive sum."""
     return before_left + last_left + before_right, last_right
@@ -132,7 +125,7 @@ def _time_step_kernel(
     after = after[:, None, :]
     # Whole blocks [v, g) by source block v (this thread's) and target block g: the totals from v up to g.
     spans = gl.where(other >= own, totals, 0.0)
-    spans, _ = gl.associative_scan((gl.zeros_like(spans), spans), 1, _exclusive_sum)
+    spans, _ = gl.associative_scan((gl.zeros_like(spans), spans), 1, exclusive_sum)
     spans = gl.where(own <= other, gl.exp(spans), 0.0)
     sequence = batch * heads + head
     vector = (sequence * (chunks * CHUNK))[None, None, :] + steps
@@ -169,15 +162,10 @@ def _time_step_kernel(
     tma.store_wait(0)
 
 
-def supports_gluon_time_step(device: torch.device, chunk: int, heads: int) -> bool:
-    """Whether the Gluon time-step kernel takes a layer: SM100/SM103 Blackwell, chunk 128 and heads a multiple of 8."""
-    return supports_gluon(device) and chunk == _CHUNK and heads % _HEADS == 0
-
-
 def uses_gluon_time_step(dt_raw: torch.Tensor, chunk: int) -> bool:
-    """Whether the scan's forward takes the Gluon time-step kernel: ``HALO_MAMBA2_GLUON_TIME_STEP`` on (the default), a
-    non-empty batch and a layer :func:`supports_gluon_time_step` takes."""
-    return _ENABLED and dt_raw.numel() > 0 and supports_gluon_time_step(dt_raw.device, chunk, dt_raw.shape[2])
+    """Whether the scan's forward takes the Gluon time-step kernel: a non-empty batch on SM100/SM103 Blackwell, chunk
+    128 and heads a multiple of 8."""
+    return dt_raw.numel() > 0 and supports_gluon(dt_raw.device) and chunk == _CHUNK and dt_raw.shape[2] % _HEADS == 0
 
 
 def store_time_step_tables(

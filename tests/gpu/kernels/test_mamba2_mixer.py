@@ -3,8 +3,9 @@
 replaces: output and every gradient at Nemotron-H's geometries on ragged rows; repeat calls bit-identical; Nemotron-H's
 mixer taking it where it applies and upstream's forward elsewhere, to the same values; and a scoped reentrant
 checkpoint, whose recompute replays the scan and skips the output projection, to the plain checkpoint's gradients bit
-for bit; on Blackwell the scan's state walk keeping every bit of both."""
+for bit; on Blackwell the scan's state walks keeping the bits of both but where the time step's gradient reaches."""
 
+import contextlib
 import functools
 import os
 from unittest.mock import patch
@@ -16,7 +17,7 @@ from causal_conv1d import causal_conv1d_fn
 from torch.utils.checkpoint import checkpoint
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
-from halo.kernels import mamba2_scan, mamba2_state_walk
+from halo.kernels import mamba2_scan
 from halo.kernels.gated_rms_norm import gated_rms_norm
 from halo.kernels.mamba2_mixer import Mamba2Geometry, mamba2_conv_scan
 from halo.kernels.mamba2_scan import mamba2_chunk_scan
@@ -43,6 +44,8 @@ _SHAPES = ((2, 3), (1, 129), (3, 517), (1, 4096))
 _OUTPUT_TOL = 1.5e-2
 _GRAD_TOL = 3e-2
 _REPEATS = 30
+# The gradients the time step's reaches: its own through A and dt_bias, and through the projection that holds it.
+_DECAY_REACHED = ("projected", "A_log", "dt_bias", "hidden", "in_proj.weight")
 _SEED = 0
 
 
@@ -221,11 +224,13 @@ def test_the_recompute_replays_the_scan_and_skips_the_projection(device) -> None
         assert torch.equal(grad, plain_grads[name]), f"d{name} moved under the replay"
 
 
-def test_the_state_walk_keeps_the_mixer_bits(device) -> None:
+def test_the_state_walks_keep_the_mixer_bits(device) -> None:
     """On SM100/SM103 the fused mixer's forward, and the Lightning mixer under a scoped reentrant checkpoint whose
-    recompute replays the scan, take the state walk, and with fp32 states (``HALO_MAMBA2_COMPACT_STATES=0``) their
-    outputs and gradients equal those of the Triton chunk-state and state-passing kernels (``HALO_MAMBA2_STATE_WALK=0``)
-    bit for bit."""
+    recompute replays the scan, take the state walks. Behind the scan's Triton output, dx, dCB, dC and dB kernels their
+    outputs and the gradients the time step's does not reach equal those of the Triton chunk-state, state-passing and
+    state-gradient kernels bit for bit; the time step's, A's and dt_bias's, whose decay sums read the entering states
+    the walk stores in the inputs' dtype, move, and with them the projection's input and weight gradients, within 5e-3
+    rel L2."""
     blackwell = torch.cuda.get_device_capability(device)[0] == 10
     walks = []
     stock = mamba2_scan.walk_chunk_states
@@ -234,6 +239,9 @@ def test_the_state_walk_keeps_the_mixer_bits(device) -> None:
         walks.append(True)
         return stock(*arguments)
 
+    def never(*arguments):
+        return False
+
     mixer, hidden = _lightning_mixer(device)
     replayed = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))
     for batch, length in ((1, 4096), (3, 517)):
@@ -241,19 +249,24 @@ def test_the_state_walk_keeps_the_mixer_bits(device) -> None:
         inputs = _inputs(batch, length, geometry, device)
         weights = torch.randn(batch, length, geometry.inner, device=device, dtype=torch.float64)
         runs = {}
-        for walk in ("1", "0"):
+        for walk in (True, False):
             walks.clear()
-            with (
-                patch.object(mamba2_state_walk, "_ENABLED", walk == "1"),
-                patch.object(mamba2_state_walk, "_COMPACT_STATES", False),
-                patch.object(mamba2_scan, "walk_chunk_states", spy),
-            ):
+            gates = ("uses_chunk_group_states", "uses_chunk_group") + (() if walk else ("uses_state_walk",))
+            with contextlib.ExitStack() as stack:
+                for gate in gates:
+                    stack.enter_context(patch.object(mamba2_scan, gate, never))
+                stack.enter_context(patch.object(mamba2_scan, "walk_chunk_states", spy))
                 runs[walk] = (_run(_fused, inputs, weights, geometry), _mixer_step(mixer, hidden, replayed))
-            assert bool(walks) == (walk == "1" and blackwell), f"walk on={walk == '1'}: walks {len(walks)}"
-        for (output, grads), (base_output, base_grads) in zip(runs["1"], runs["0"], strict=True):
+            assert bool(walks) == (walk and blackwell), f"walk on={walk}: walks {len(walks)}"
+        for (output, grads), (base_output, base_grads) in zip(runs[True], runs[False], strict=True):
             assert torch.equal(output, base_output), f"{batch}x{length}: the walk moved the output"
             for name, grad in grads.items():
-                assert torch.equal(grad, base_grads[name]), f"{batch}x{length}: the walk moved d{name}"
+                if name in _DECAY_REACHED:
+                    moved = fro_rel_err(grad, base_grads[name])
+                    log(f"  {batch}x{length}: d{name} moved {moved:.2e} by the walks")
+                    assert moved <= 5e-3, f"{batch}x{length}: the walk moved d{name} by {moved:.2e}"
+                else:
+                    assert torch.equal(grad, base_grads[name]), f"{batch}x{length}: the walk moved d{name}"
 
 
 @gpu_test_main(exact_world_size=1, prefix="mamba2_mixer")
@@ -285,7 +298,7 @@ def run(ctx):
         lambda: test_the_recompute_replays_the_scan_and_skips_the_projection(device),
     )
     record_check(
-        checks, "the_state_walk_keeps_the_mixer_bits", lambda: test_the_state_walk_keeps_the_mixer_bits(device)
+        checks, "the_state_walks_keep_the_mixer_bits", lambda: test_the_state_walks_keep_the_mixer_bits(device)
     )
     return {"checks": checks}
 
