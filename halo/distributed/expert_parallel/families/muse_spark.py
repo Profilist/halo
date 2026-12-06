@@ -63,10 +63,18 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         return self.experts.post_expert_norm(super()._glu_ffn(x, proj, gate_weights, rows))
 
     def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
-    ) -> torch.Tensor:
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        under: Callable[[], torch.Tensor] | None = None,
+    ):
         latent = self.pre_expert_norm(self.pre_expert_proj(flat))
-        return self.post_expert_proj(super()._dispatch_compute_combine(latent, experts, weights, input_dtype))
+        if under is None:
+            return self.post_expert_proj(super()._dispatch_compute_combine(latent, experts, weights, input_dtype))
+        routed, shared = super()._dispatch_compute_combine(latent, experts, weights, input_dtype, under=under)
+        return self.post_expert_proj(routed), shared
 
     def _compute_experts(
         self,
