@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """The recompute plan's keeps in a Mamba and an FA4 attention block at Lightning's widths, under the scoped reentrant
 checkpoint with CUDA graphs off: a keeping layer's recompute takes the first pass's Mamba ``in_proj`` output and FA4's
-output and log-sum-exp (the FA4 forward runs once a step, not twice), through the dense entry point and through the
-varlen one a batch-1 row takes, a Mamba layer's ``states`` unit its scan's chunk states (the state walk runs once a
-step), and the loss and every gradient are bit for bit the full recompute's, as two full-recompute runs are of each
-other."""
+output and log-sum-exp through the dense entry point (the FA4 forward runs once a step, not twice), the varlen one a
+batch-1 row takes running its forward again, a Mamba layer's ``states`` unit its scan's chunk states (the state walk
+runs once a step), and the loss and every gradient are bit for bit the full recompute's, as two full-recompute runs
+are of each other."""
 
 import contextlib
 import os
@@ -178,8 +178,8 @@ def run(ctx):
         "both_keeps_are_bit_for_bit": _same(both, full),
         "a_batch_1_row_takes_the_varlen_entry_point": full_varlen["counts"]
         == {"mamba_replays": 0, "dense_forwards": 0, "varlen_forwards": 2, "state_walks": 2},
-        "the_varlen_attention_keep_skips_the_fa4_forward": both_varlen["counts"]
-        == {"mamba_replays": 1, "dense_forwards": 0, "varlen_forwards": 1, "state_walks": 2},
+        "the_varlen_entry_point_keeps_nothing": both_varlen["counts"]
+        == {"mamba_replays": 1, "dense_forwards": 0, "varlen_forwards": 2, "state_walks": 2},
         "the_states_unit_skips_the_recompute_walk": states["counts"] == {**dense, "state_walks": 1},
         "every_keep_at_once": every["counts"] == {**dense, "mamba_replays": 1, "dense_forwards": 1, "state_walks": 1},
         "the_states_keep_is_bit_for_bit": _same(states, full),

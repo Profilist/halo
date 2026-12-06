@@ -476,9 +476,10 @@ sites:
 - as the unit `mlp_up_projection`, Nemotron-H's MLP up projection: a MoE layer's shared expert, on whichever stream
   the layer runs it;
 - FA4's output and log-sum-exp (`halo/models/attention/fa4_output_keep.py`): the first pass asks FA4 for the
-  log-sum-exp, and the recompute runs `FlashAttnFunc`'s or `FlashAttnVarlenFunc`'s own backward on the kept pair in
-  place of the forward kernel; a batch-1 row takes the varlen entry point (`HALO_FA4_VARLEN_OUTPUT_KEEP`). Its
-  context layout is FA4's, so it keeps only on flash-attn-4 4.0.0b37, and only plain softmax attention.
+  log-sum-exp, and the recompute runs `FlashAttnFunc`'s own backward on the kept pair in place of the forward kernel.
+  Only the dense entry point keeps: the varlen one a batch-1 row takes runs as is, as the plan unchecks every
+  attention layer at the batch-1 points measured. Its context layout is FA4's, so it keeps only on flash-attn-4
+  4.0.0b37, and only plain softmax attention.
 
 The non-reentrant checkpoint, a `no_grad` forward and a CUDA-graph capture keep nothing, and a layer keeps only where
 the [recompute plan](../training-methods/callbacks.md#recomputeplancallback) marked it from a measured step. The plan
