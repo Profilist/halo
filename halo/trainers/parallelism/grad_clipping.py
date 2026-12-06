@@ -14,12 +14,17 @@ from torch.distributed.tensor import DTensor
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.optimizers.adamw_bf16 import sum_of_squares
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 # The EP clip and grad sweep keep the parameters' structural facts once per wrap: the sweep's split, the FSDP norm's
 # group, the optimizer's parameter ids (on). 0 builds them again every step and reads gradient presence for the
 # deferring-optimizer check, as before.
 EP_CLIP_HOST_CACHE = env_flag("HALO_EP_CLIP_HOST_CACHE", True)
+# The clip's squared norm over CUDA gradient shards in one multi-tensor sum-of-squares pass per dtype, at the bandwidth
+# AdamWBF16's step reaches, where torch's per-tensor norms run at about a third of it (on). It sums in another order
+# than torch's norm of norms, so the norm moves in its last bits; it repeats bit for bit. 0 keeps torch's norms.
+CLIP_SUM_OF_SQUARES = env_flag("HALO_CLIP_SUM_OF_SQUARES", True)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -56,6 +61,9 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if CLIP_SUM_OF_SQUARES and all(shard.is_cuda and shard.is_contiguous() for shard in shards):
+        dtypes = sorted({shard.dtype for shard in shards}, key=str)
+        return torch.stack([sum_of_squares([s for s in shards if s.dtype == dtype]) for dtype in dtypes]).sum().to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
