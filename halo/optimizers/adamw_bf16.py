@@ -195,6 +195,52 @@ def _adam_bf16_sr_kernel(
         tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_tensors"])
+def _sum_squares_kernel(
+    base, index_table, out, num_tensors, TABLE_SIZE: tl.constexpr, BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):  # fmt: skip
+    """Each program's sum of squares over its blocks of one tensor, accumulated in fp32, into ``out[program]``."""
+    tensor, n_elements, first_block, end_block = _program_blocks(
+        index_table, num_tensors, False, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
+    )
+    offset = tl.load(index_table + 2 * num_tensors + tensor)
+    total = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    for block in range(first_block, end_block):
+        offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        values = tl.load(base + offset + offsets, mask=offsets < n_elements, other=0.0).to(tl.float32)
+        total += values * values
+    tl.store(out + tl.program_id(0), tl.sum(total))
+
+
+def sum_of_squares(tensors: Sequence[Tensor]) -> Tensor:
+    """The fp32 sum of every element's square over contiguous ``tensors`` of one dtype and device, 0-dim: one launch
+    per :data:`_MAX_TENSORS_PER_LAUNCH` tensors, each program a run of blocks of one tensor, then a fixed-order sum of
+    the programs' partials, so it repeats bit for bit. The clip's norm, at the bandwidth AdamWBF16's step reaches."""
+    partials = []
+    per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
+    for start in range(0, len(tensors), _MAX_TENSORS_PER_LAUNCH):
+        chunk = [t for t in tensors[start : start + _MAX_TENSORS_PER_LAUNCH] if t.numel()]
+        if not chunk:
+            continue
+        base, size, firsts, programs = chunk[0], chunk[0].element_size(), [], 0
+        for tensor in chunk:
+            firsts.append(programs)
+            programs += -(-tensor.numel() // per_program)
+        rows = [firsts, [t.numel() for t in chunk], [(t.data_ptr() - base.data_ptr()) // size for t in chunk]]
+        index = torch.tensor(rows, dtype=torch.int64)
+        if base.is_cuda:
+            # A pageable copy would synchronize the stream.
+            index = index.pin_memory().to(base.device, non_blocking=True)
+        out = torch.empty(programs, dtype=torch.float32, device=base.device)
+        _sum_squares_kernel[(programs,)](
+            base, index, out, len(chunk), TABLE_SIZE=_MAX_TENSORS_PER_LAUNCH, BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+            BLOCK_SIZE=SR_BLOCK_SIZE,
+        )  # fmt: skip
+        partials.append(out)
+    return torch.cat(partials).sum() if partials else torch.zeros((), dtype=torch.float32)
+
+
 class _FusedUpdate(NamedTuple):
     param: Tensor
     tensors: tuple[Tensor, Tensor, Tensor, Tensor]  # local p, grad, exp_avg, exp_avg_sq
