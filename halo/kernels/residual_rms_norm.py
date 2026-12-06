@@ -6,8 +6,6 @@ run is repeatable."""
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
@@ -16,7 +14,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
-from halo.env import env_flag
+from halo.hardware import multiprocessor_count
 from halo.kernels.gpu_fallback import supports_gluon
 
 # Backward programs per streaming multiprocessor: each walks a strip of rows and keeps one fp32 row of weight-gradient
@@ -24,7 +22,6 @@ from halo.kernels.gpu_fallback import supports_gluon
 _BWD_PROGRAMS_PER_SM = 4
 # The Gluon kernels on the GPUs they were measured on: rows of each input in flight per program (the ring), and the
 # forward's programs per SM, each walking every programs-th row.
-_GLUON = env_flag("HALO_GLUON_BLOCK_NORM", True)
 _GLUON_FWD_RING = 3
 _GLUON_FWD_PROGRAMS_PER_SM = 12
 _GLUON_BWD_RING = 3
@@ -224,19 +221,13 @@ def _warps(block: int) -> int:
     return 16 if block >= 8192 else 8 if block >= 2048 else 4
 
 
-@functools.cache
-def _multiprocessors(device: torch.device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 def _uses_gluon(*rows: torch.Tensor) -> bool:
     """SM100/SM103 and 2-byte rows starting on 16 bytes with strides and a width that are multiples of 16, the row's
     block at least the Triton kernels' tile (8 columns by 32 lanes by their warps), which the Gluon ones then share."""
     head = rows[0]
     block = triton.next_power_of_2(head.shape[-1])
     return (
-        _GLUON
-        and head.is_cuda
+        head.is_cuda
         and head.shape[-1] % 16 == 0
         and block >= 8 * 32 * _warps(block)
         and all(t.element_size() == 2 and t.data_ptr() % 16 == 0 and t.stride(0) % 16 == 0 for t in rows)
@@ -260,7 +251,7 @@ class _ResidualRMSNorm(torch.autograd.Function):
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
         block = triton.next_power_of_2(hidden)
         if rows and _uses_gluon(x_rows):
-            programs = min(rows, _GLUON_FWD_PROGRAMS_PER_SM * _multiprocessors(x.device))
+            programs = min(rows, _GLUON_FWD_PROGRAMS_PER_SM * multiprocessor_count(x.device))
             _gluon_rms_norm_fwd_kernel[(programs,)](
                 x_rows, weight, out, rstd, rows, x_rows.stride(0), eps, HIDDEN=hidden, BLOCK=block,
                 RING=_GLUON_FWD_RING, num_warps=_warps(block),
@@ -286,7 +277,7 @@ class _ResidualRMSNorm(torch.autograd.Function):
         dx = torch.empty(ctx.x_shape, device=x_rows.device, dtype=x_rows.dtype)
         if rows == 0:
             return dx, torch.zeros_like(weight) if dout is not None and ctx.needs_input_grad[1] else None, None
-        steps = triton.cdiv(rows, _BWD_PROGRAMS_PER_SM * _multiprocessors(x_rows.device))
+        steps = triton.cdiv(rows, _BWD_PROGRAMS_PER_SM * multiprocessor_count(x_rows.device))
         programs = triton.cdiv(rows, steps)
         partials = torch.empty(programs, hidden, device=x_rows.device, dtype=torch.float32)
         block = triton.next_power_of_2(hidden)

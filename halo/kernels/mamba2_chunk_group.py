@@ -5,8 +5,6 @@ summed in tensor memory, with each head's gradient of ``cs`` through the enterin
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 from triton.experimental import gluon
@@ -23,19 +21,15 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
 )
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from halo.env import env_flag
-from halo.kernels.gpu_fallback import supports_gluon
+from halo.hardware import multiprocessor_count
+from halo.kernels.mamba2_state_walk import uses_state_walk
+from halo.kernels.mamba2_time_step import exclusive_sum
+from halo.kernels.tma_descriptors import build_row_descriptor, shared_layout, tma_rows
 
 _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
-_FORWARD_ENABLED = env_flag("HALO_MAMBA2_GROUP_FORWARD", True)
-_BACKWARD_ENABLED = env_flag("HALO_MAMBA2_GROUP_BACKWARD", True)
-_FUSED_ENABLED = env_flag("HALO_MAMBA2_FUSED_BACKWARD", True)
-_CHUNK_DECAY_ENABLED = env_flag("HALO_MAMBA2_DC_DB_CHUNK_DECAY", True)
 # One target row per thread over four warps: the 128-step chunk, whose 32-row blocks are the mask group's row tiles.
 _CHUNK = 128
-# The state the kernels were built and measured at: they reuse shared buffers sized for it.
-_STATE = 128
 _WARPS = 4
 # Registers per thread of the fused backward's dx epilogue group; the mask group takes the rest.
 _FUSED_EPILOGUE_REGS = 192
@@ -46,14 +40,8 @@ _DC_DB_WARPS = 8
 _DC_DB_OUTPUT_REGS = 128
 _DC_DB_WORKER_REGS = 48
 _QUARTER = 32
-_HEAD_DIMS = (32, 64)
-_TMA_ALIGN = 16
-
-
-@gluon.jit
-def _exclusive_sum(before_left, last_left, before_right, last_right):
-    """Scan step over runs held as (sum of all but the last value, last value)."""
-    return before_left + last_left + before_right, last_right
+# The fp32 decay rows and tables the warp roles read, staged by TMA unswizzled.
+_TABLE_LAYOUT = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=2)
 
 
 @gluon.jit
@@ -430,7 +418,7 @@ def _fused_mask_partition(
                 w_smem.slice(quarter * QUARTER, QUARTER, dim=1).store((cb * decay).to(w_smem.dtype))
                 # Each source's intra-chunk d(A·dt): the products before it in each later target row, summed directly.
                 product = dweights * cb
-                preceding, _ = gl.associative_scan((gl.zeros_like(product), product), 1, _exclusive_sum)
+                preceding, _ = gl.associative_scan((gl.zeros_like(product), product), 1, exclusive_sum)
                 preceding = carry[:, None] + preceding
                 carry = carry + gl.sum(product, 1)
                 transposed.store(gl.where(targets[:, None] >= source[None, :], preceding, 0.0))
@@ -833,7 +821,6 @@ def _dc_db_load_partition(
     h_bufs, dy_bufs, x_bufs, ds_bufs, vec_bufs, tile_ready, tile_free, dcb_done, stage_ready, stage_free, h_ready,
     h_free, tiles, groups, chunks, heads, pid, nprog,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
-    CHUNK_DECAY: gl.constexpr,
 ):  # fmt: skip
     count = (tiles - pid + nprog - 1) // nprog
     tile_bytes: gl.constexpr = c_desc.block_type.nbytes + b_desc.block_type.nbytes + dcb_desc.block_type.nbytes
@@ -849,12 +836,11 @@ def _dc_db_load_partition(
         mbarrier.expect(tile_ready, tile_bytes)
         tma.async_copy_global_to_shared(c_desc, [row, chunk * CHUNK, group * STATE], tile_ready, c_smem)
         tma.async_copy_global_to_shared(b_desc, [row, chunk * CHUNK, group * STATE], tile_ready, b_smem)
-        if CHUNK_DECAY:
-            # The scale group may still be reading the last two heads' entering states.
-            for back in gl.static_range(1, 3):
-                last = i * HEADS_PER_GROUP - back
-                if last >= 0:
-                    mbarrier.wait(h_free.index(last % 2), (last // 2) & 1)
+        # The scale group may still be reading the last two heads' entering states.
+        for back in gl.static_range(1, 3):
+            last = i * HEADS_PER_GROUP - back
+            if last >= 0:
+                mbarrier.wait(h_free.index(last % 2), (last // 2) & 1)
         tma.async_copy_global_to_shared(
             dcb_desc, [((row * chunks + chunk) * groups + group) * CHUNK, 0], tile_ready, dcb_smem
         )
@@ -890,11 +876,10 @@ def _dc_db_scale_partition(
     dy_bufs, x_bufs, ds_bufs, h_bufs, vec_bufs, stage_ready, scaled_ready, stage_free, h_ready, h_free, dlast_ptr,
     tiles, groups, chunks, heads, pid, nprog,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
-    CHUNK_DECAY: gl.constexpr,
 ):  # fmt: skip
     """Each head's dy rows times exp(cs) and x rows times the state scale, in bf16 in place, so the heads' sums
-    accumulate in tensor memory; then, where ``CHUNK_DECAY``, the gradient of the chunk's ``cs_last`` through the state
-    passing, exp(cs_last)·Σ dS∘H, while the head's MMAs run."""
+    accumulate in tensor memory; then the gradient of the chunk's ``cs_last`` through the state passing, exp(cs_last)·Σ
+    dS∘H, while the head's MMAs run."""
     count = (tiles - pid + nprog - 1) // nprog
     head_tl: gl.constexpr = TensorMemoryLayout([CHUNK, HEAD_DIM], col_stride=1)
     row_layout: gl.constexpr = get_tmem_reg_layout(gl.float32, (CHUNK, HEAD_DIM), head_tl, gl.num_warps())
@@ -921,20 +906,19 @@ def _dc_db_scale_partition(
             fence_async_shared()
             _cta_barrier()
             mbarrier.arrive(scaled_ready.index(slot))
-            if CHUNK_DECAY:
-                cs_last = gl.max(gl.max(gl.where(rows == CHUNK - 1, cs, -float("inf")), 1), 0)
-                mbarrier.wait(h_ready.index(slot), (k // 2) & 1)
-                products = gl.zeros([PIECE_ROWS, STATE], gl.float32, state_layout)
-                for piece in gl.static_range(HEAD_DIM // PIECE_ROWS):
-                    ds = ds_bufs.index(slot).slice(piece * PIECE_ROWS, PIECE_ROWS).load(state_layout)
-                    entering = h_bufs.index(slot).slice(piece * PIECE_ROWS, PIECE_ROWS).load(state_layout)
-                    products += ds.to(gl.float32) * entering.to(gl.float32)
-                exit_dot = gl.sum(gl.sum(products, 1), 0)
-                _cta_barrier()
-                mbarrier.arrive(h_free.index(slot))
-                mbarrier.arrive(stage_free.index(slot))
-                head = group * HEADS_PER_GROUP + member
-                gl.store(dlast_ptr + (row.to(gl.int64) * heads + head) * chunks + chunk, gl.exp(cs_last) * exit_dot)
+            cs_last = gl.max(gl.max(gl.where(rows == CHUNK - 1, cs, -float("inf")), 1), 0)
+            mbarrier.wait(h_ready.index(slot), (k // 2) & 1)
+            products = gl.zeros([PIECE_ROWS, STATE], gl.float32, state_layout)
+            for piece in gl.static_range(HEAD_DIM // PIECE_ROWS):
+                ds = ds_bufs.index(slot).slice(piece * PIECE_ROWS, PIECE_ROWS).load(state_layout)
+                entering = h_bufs.index(slot).slice(piece * PIECE_ROWS, PIECE_ROWS).load(state_layout)
+                products += ds.to(gl.float32) * entering.to(gl.float32)
+            exit_dot = gl.sum(gl.sum(products, 1), 0)
+            _cta_barrier()
+            mbarrier.arrive(h_free.index(slot))
+            mbarrier.arrive(stage_free.index(slot))
+            head = group * HEADS_PER_GROUP + member
+            gl.store(dlast_ptr + (row.to(gl.int64) * heads + head) * chunks + chunk, gl.exp(cs_last) * exit_dot)
 
 
 @gluon.jit
@@ -1025,15 +1009,15 @@ def _persistent_dc_db_kernel(
     c_desc, b_desc, dcb_desc, dy_desc, x_desc, ds_desc, h_desc, cumsum_desc, scale_desc, dc_ptr, db_ptr,
     dout_cumsum_ptr, dlast_ptr, length, chunks, heads, groups, tiles, stride_dc_row, stride_db_row,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
-    H_LAYOUT: gl.constexpr, CHUNK_DECAY: gl.constexpr, OUTPUT_WARPS: gl.constexpr, OUTPUT_REGS: gl.constexpr,
+    H_LAYOUT: gl.constexpr, OUTPUT_WARPS: gl.constexpr, OUTPUT_REGS: gl.constexpr,
     WORKER_REGS: gl.constexpr, num_warps: gl.constexpr,
 ):  # fmt: skip
     """``dC = dCB·B + Σ_h (exp(cs)∘dy_h)·H_h`` and ``dB = dCBᵀ·C + Σ_h (state_scale∘x_h)·dS_h`` for each (chunk,
     group) tile, the head sums accumulating in tensor memory, and per head the gradient of ``cs_t`` through the entering
     state's output, persistent over the tiles with warp roles: the scale group (default), the output group, the MMA
-    warp and the TMA warp, which stages each head's dy, x, state gradient, entering state and decay rows. Where
-    ``CHUNK_DECAY`` the scale group also takes each chunk's ``cs_last`` gradient through the state passing, which the
-    gradient walk then skips."""
+    warp and the TMA warp, which stages each head's dy, x, state gradient, entering state and decay rows. The scale
+    group also takes each chunk's ``cs_last`` gradient through the state passing, which the gradient walk then
+    skips."""
     pid = gl.program_id(0)
     nprog = gl.num_programs(0)
     c_smem = gl.allocate_shared_memory(c_desc.dtype, [1, CHUNK, STATE], c_desc.layout)
@@ -1062,14 +1046,13 @@ def _persistent_dc_db_kernel(
     q_free = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
     for i in gl.static_range(5):
         mbarrier.init(singles.index(i), count=1)
-    # Where the scale group takes the exit dot, it frees the head's state gradient and entering state too.
-    readers: gl.constexpr = 2 if CHUNK_DECAY else 1
+    # The scale group frees the head's state gradient and entering state too, after its exit dot.
     for i in gl.static_range(2):
         mbarrier.init(stage_ready.index(i), count=1)
-        mbarrier.init(stage_free.index(i), count=readers)
+        mbarrier.init(stage_free.index(i), count=2)
         mbarrier.init(scaled_ready.index(i), count=1)
         mbarrier.init(h_ready.index(i), count=1)
-        mbarrier.init(h_free.index(i), count=readers)
+        mbarrier.init(h_free.index(i), count=2)
         mbarrier.init(head_done.index(i), count=1)
         mbarrier.init(q_free.index(i), count=1)
     acc_tl: gl.constexpr = TensorMemoryLayout([CHUNK, STATE], col_stride=1)
@@ -1082,7 +1065,6 @@ def _persistent_dc_db_kernel(
             (_dc_db_scale_partition, (
                 dy_bufs, x_bufs, ds_bufs, h_bufs, vec_bufs, stage_ready, scaled_ready, stage_free, h_ready, h_free,
                 dlast_ptr, tiles, groups, chunks, heads, pid, nprog, HEADS_PER_GROUP, CHUNK, HEAD_DIM, STATE,
-                CHUNK_DECAY,
             )),
             (_dc_db_output_partition, (
                 dy_bufs, dc_tmem, db_tmem, q_tmem, stage_free, head_done, q_free, acc_ready, acc_free, dc_ptr, db_ptr,
@@ -1098,7 +1080,7 @@ def _persistent_dc_db_kernel(
                 c_desc, b_desc, dcb_desc, dy_desc, x_desc, ds_desc, h_desc, cumsum_desc, scale_desc, c_smem, b_smem,
                 dcb_smem, h_bufs, dy_bufs, x_bufs, ds_bufs, vec_bufs, tile_ready, tile_free, dcb_done, stage_ready,
                 stage_free, h_ready, h_free, tiles, groups, chunks, heads, pid, nprog, HEADS_PER_GROUP, CHUNK,
-                HEAD_DIM, STATE, CHUNK_DECAY,
+                HEAD_DIM, STATE,
             )),
         ],
         [OUTPUT_WARPS, 1, 1],
@@ -1117,98 +1099,26 @@ def _persistent_dc_db_kernel(
         mbarrier.invalidate(q_free.index(i))
 
 
-_GLUON_DTYPES = {torch.bfloat16: gl.bfloat16, torch.float16: gl.float16}
+def uses_chunk_group(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
+    """Whether the chunk-and-group Gluon kernels take a layer, ``B [batch, length, groups, state]`` giving its state:
+    chunk 128 where :func:`uses_state_walk` holds, as they are sized for the walk's states and head widths. The
+    backward's dx and dCB then take the fused kernel behind the gradient walk, which stores the state gradients in x's
+    dtype; that kernel computes C·Bᵀ itself."""
+    return chunk == _CHUNK and uses_state_walk(x, B)
 
 
-@functools.cache
-def _shared_layout(shape: tuple[int, ...], dtype: torch.dtype) -> gl.NVMMASharedLayout:
-    return gl.NVMMASharedLayout.get_default_for(list(shape), _GLUON_DTYPES[dtype])
+def uses_chunk_group_states(x: torch.Tensor, B: torch.Tensor, chunk: int, states: torch.Tensor) -> bool:
+    """Whether the Gluon output and dC/dB kernels take a layer: :func:`uses_chunk_group`'s layers, with the entering
+    states in x's dtype and contiguous, as the state walk stores them, so TMA reads them as MMA operands."""
+    return uses_chunk_group(x, B, chunk) and states.dtype == x.dtype and states.is_contiguous()
 
 
-def supports_chunk_group(device: torch.device, dtype: torch.dtype, chunk: int, head_dim: int, state: int) -> bool:
-    """Whether the per-chunk-and-group Gluon kernels take a layer: SM100/SM103 Blackwell, a 16-bit dtype, chunk 128,
-    head width 32 or 64 and state 128."""
-    return (
-        supports_gluon(device)
-        and dtype in (torch.bfloat16, torch.float16)
-        and chunk == _CHUNK
-        and head_dim in _HEAD_DIMS
-        and state == _STATE
-    )
-
-
-def _takes(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
-    return x.numel() > 0 and supports_chunk_group(x.device, x.dtype, chunk, x.shape[3], B.shape[3])
-
-
-def _takes_states(x: torch.Tensor, B: torch.Tensor, chunk: int, states: torch.Tensor) -> bool:
-    """:func:`_takes`, ``B [batch, length, groups, state]`` giving the state, with entering states in x's dtype,
-    contiguous, as the state walk stores them by default, so TMA reads them as MMA operands."""
-    return _takes(x, B, chunk) and states.dtype == x.dtype and states.is_contiguous()
-
-
-def uses_group_forward(x: torch.Tensor, B: torch.Tensor, chunk: int, states: torch.Tensor) -> bool:
-    """Whether the scan's forward takes the Gluon output kernel: ``HALO_MAMBA2_GROUP_FORWARD`` on (the default) where
-    :func:`_takes_states` holds."""
-    return _FORWARD_ENABLED and _takes_states(x, B, chunk, states)
-
-
-def uses_group_backward(x: torch.Tensor, B: torch.Tensor, chunk: int, states: torch.Tensor) -> bool:
-    """Whether the scan's backward takes the Gluon dC/dB kernel: ``HALO_MAMBA2_GROUP_BACKWARD`` on (the default) where
-    :func:`_takes_states` holds."""
-    return _BACKWARD_ENABLED and _takes_states(x, B, chunk, states)
-
-
-def uses_dc_db_chunk_decay(x: torch.Tensor, B: torch.Tensor, chunk: int, states: torch.Tensor) -> bool:
-    """Whether the dC/dB kernel also takes each chunk's ``cs_last`` gradient through the state passing,
-    ``exp(cs_last)·Σ dS∘H``, from the tiles it holds, so the gradient walk need not read the entering states:
-    ``HALO_MAMBA2_DC_DB_CHUNK_DECAY`` on (the default) where :func:`uses_group_backward` holds."""
-    return _CHUNK_DECAY_ENABLED and uses_group_backward(x, B, chunk, states)
-
-
-def fuses_backward(x: torch.Tensor, B: torch.Tensor, chunk: int) -> bool:
-    """Whether the backward's dx and dCB take the fused persistent kernel, given state gradients in x's dtype:
-    ``HALO_MAMBA2_FUSED_BACKWARD`` on (the default) and a layer :func:`supports_chunk_group` takes. That kernel
-    computes C·Bᵀ itself."""
-    return _FUSED_ENABLED and _takes(x, B, chunk)
-
-
-def uses_fused_backward(x: torch.Tensor, B: torch.Tensor, chunk: int, dstates: torch.Tensor) -> bool:
-    """:func:`fuses_backward` with the state gradients in hand: in x's dtype and contiguous, as the gradient walk
-    stores them."""
-    return fuses_backward(x, B, chunk) and dstates.dtype == x.dtype and dstates.is_contiguous()
-
-
-@functools.cache
-def _multiprocessors(device: int | None) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
-def _tma_rows(tensor: torch.Tensor) -> torch.Tensor:
-    """``tensor [batch, length, a, b]`` itself where TMA reads it as ``[batch, length, a * b]``; else a contiguous
-    copy."""
-    size = tensor.element_size()
-    if (
-        tensor.stride(3) == 1
-        and tensor.stride(2) == tensor.shape[3]
-        and tensor.data_ptr() % _TMA_ALIGN == 0
-        and (tensor.stride(1) * size) % _TMA_ALIGN == 0
-        and (tensor.shape[0] == 1 or (tensor.stride(0) * size) % _TMA_ALIGN == 0)
-    ):
-        return tensor
-    return tensor.contiguous()
-
-
-def _descriptor(tensor: torch.Tensor, rows: int) -> TensorDescriptor:
-    """The ``[batch, length, heads * head_dim]`` descriptor with a ``[1, rows, head_dim]`` box: each batch row bounds
-    its own reads and writes, so the rows past it arrive as zeros and are not written."""
-    batch, length, heads, head_dim = tensor.shape
-    batch_stride = tensor.stride(0) if batch > 1 else length * tensor.stride(1)
-    block = (1, rows, head_dim)
-    return TensorDescriptor(
-        tensor, [batch, length, heads * head_dim], [batch_stride, tensor.stride(1), 1], list(block),
-        _shared_layout(block, tensor.dtype),
-    )  # fmt: skip
+def _flat_descriptor(
+    tensor: torch.Tensor, box: tuple[int, int], layout: gl.NVMMASharedLayout = _TABLE_LAYOUT
+) -> TensorDescriptor:
+    """The descriptor of a contiguous ``tensor`` as rows of its last axis, read in ``box`` tiles."""
+    flat = tensor.view(-1, tensor.shape[-1])
+    return TensorDescriptor(flat, list(flat.shape), [flat.shape[1], 1], list(box), layout)
 
 
 def persistent_chunk_out(
@@ -1226,37 +1136,21 @@ def persistent_chunk_out(
 ) -> torch.Tensor:
     """The scan's output ``[batch, length, heads, head_dim]`` in x's dtype from the forward's entering states and the
     time-step kernel's steps and decay factors, from one persistent warp-specialized program per SM over (chunk, group)
-    tiles, where :func:`uses_group_forward` holds."""
-    x, B, C = _tma_rows(x), _tma_rows(B), _tma_rows(C)
+    tiles, where :func:`uses_chunk_group_states` holds."""
+    x, B, C = tma_rows(x), tma_rows(B), tma_rows(C)
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, _CHUNK)
-    padded = chunks * _CHUNK
     y = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
-    vec_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=2)
-
-    def rows_desc(table: torch.Tensor) -> TensorDescriptor:
-        flat = table.view(batch * heads, padded)
-        return TensorDescriptor(flat, list(flat.shape), [padded, 1], [1, _CHUNK], vec_layout)
-
-    flat_within = within.view(-1, 8)
-    within_desc = TensorDescriptor(flat_within, list(flat_within.shape), [8, 1], [_CHUNK, 8], vec_layout)
-    blocks = _CHUNK // 8
-    flat_across = across.view(-1, blocks)
-    between_desc = TensorDescriptor(flat_across, list(flat_across.shape), [blocks, 1], [blocks, blocks], vec_layout)
-    h_block = (head_dim, state)
-    flat_states = states.view(-1, state)
-    h_desc = TensorDescriptor(
-        flat_states, list(flat_states.shape), [state, 1], list(h_block), _shared_layout(h_block, x.dtype)
-    )
+    blocks, h_block = _CHUNK // 8, (head_dim, state)
     tiles = batch * chunks * groups
-    grid = min(tiles, _multiprocessors(x.device.index))
-    _fused_out_kernel[(grid,)](
-        _descriptor(C, _CHUNK), _descriptor(B, _CHUNK), _descriptor(x, _CHUNK), h_desc, _descriptor(y, _CHUNK),
-        rows_desc(dt), rows_desc(cumsum), rows_desc(into), rows_desc(out_of), within_desc, between_desc, D, chunks,
-        heads,
-        groups, tiles, HAS_D=D is not None, HEADS_PER_GROUP=heads // groups, CHUNK=_CHUNK, HEAD_DIM=head_dim,
-        STATE=state, QUARTER=_QUARTER, GROUP=8, W_LAYOUT=_shared_layout((_CHUNK, _QUARTER), x.dtype),
+    _fused_out_kernel[(min(tiles, multiprocessor_count(x.device)),)](
+        build_row_descriptor(C, _CHUNK), build_row_descriptor(B, _CHUNK), build_row_descriptor(x, _CHUNK),
+        _flat_descriptor(states, h_block, shared_layout(h_block, x.dtype)), build_row_descriptor(y, _CHUNK),
+        *(_flat_descriptor(table, (1, _CHUNK)) for table in (dt, cumsum, into, out_of)),
+        _flat_descriptor(within, (_CHUNK, 8)), _flat_descriptor(across, (blocks, blocks)), D, chunks, heads, groups,
+        tiles, HAS_D=D is not None, HEADS_PER_GROUP=heads // groups, CHUNK=_CHUNK, HEAD_DIM=head_dim, STATE=state,
+        QUARTER=_QUARTER, GROUP=8, W_LAYOUT=shared_layout((_CHUNK, _QUARTER), x.dtype),
         EPILOGUE_REGS=_FUSED_EPILOGUE_REGS, WORKER_REGS=_FUSED_WORKER_REGS, num_warps=_WARPS,
     )  # fmt: skip
     return y
@@ -1281,8 +1175,8 @@ def group_dx_dcb(
     padded]``, the per-(chunk, head) ``dD`` partials, ``dCB [batch, chunks, groups, chunk, chunk]`` summed over each
     group's heads in x's dtype and the intra-chunk ``d(A·dt)`` sums per 32-row target block ``[4, batch, heads,
     padded]``, fp32, from one persistent program per SM over (chunk, group) tiles that computes C·Bᵀ itself, where
-    :func:`uses_fused_backward` holds."""
-    x, dy, B, C = _tma_rows(x), _tma_rows(dy), _tma_rows(B), _tma_rows(C)
+    :func:`uses_chunk_group` holds and the gradient walk gave the state gradients."""
+    x, dy, B, C = tma_rows(x), tma_rows(dy), tma_rows(B), tma_rows(C)
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, _CHUNK)
@@ -1294,26 +1188,16 @@ def group_dx_dcb(
     dcb = torch.empty(batch, chunks, groups, _CHUNK, _CHUNK, device=x.device, dtype=x.dtype)
     dintra = torch.empty(_CHUNK // 32, batch, heads, padded, **fp32)
     ds_block = (head_dim, state)
-    flat_ds = dstates.view(-1, state)
-    ds_desc = TensorDescriptor(
-        flat_ds, list(flat_ds.shape), [state, 1], list(ds_block), _shared_layout(ds_block, x.dtype)
-    )
-    vec_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=2)
-
-    def rows_desc(table: torch.Tensor) -> TensorDescriptor:
-        flat = table.view(batch * heads, padded)
-        return TensorDescriptor(flat, list(flat.shape), [padded, 1], [1, _CHUNK], vec_layout)
-
-    flat_within = within.view(-1, 8)
-    within_desc = TensorDescriptor(flat_within, list(flat_within.shape), [8, 1], [_CHUNK, 8], vec_layout)
     tiles = batch * chunks * groups
-    grid = min(tiles, _multiprocessors(x.device.index))
-    _fused_dx_dcb_kernel[(grid,)](
-        _descriptor(C, _CHUNK), _descriptor(B, _CHUNK), _descriptor(x, _CHUNK), _descriptor(dy, _CHUNK), ds_desc,
-        rows_desc(dt), rows_desc(to_end), rows_desc(into), rows_desc(out_of), within_desc, across, D, dx, ddt_x, dstate_cumsum, dd, dcb, dintra, length, dx.stride(1),
-        chunks, heads, groups, batch, tiles, HAS_D=D is not None, HEADS_PER_GROUP=heads // groups, CHUNK=_CHUNK, HEAD_DIM=head_dim,
-        STATE=state, QUARTER=_QUARTER, GROUP=8, W_LAYOUT=_shared_layout((_CHUNK, _CHUNK), x.dtype),
-        EPILOGUE_REGS=_FUSED_EPILOGUE_REGS, WORKER_REGS=_FUSED_WORKER_REGS, num_warps=_WARPS,
+    _fused_dx_dcb_kernel[(min(tiles, multiprocessor_count(x.device)),)](
+        build_row_descriptor(C, _CHUNK), build_row_descriptor(B, _CHUNK), build_row_descriptor(x, _CHUNK),
+        build_row_descriptor(dy, _CHUNK), _flat_descriptor(dstates, ds_block, shared_layout(ds_block, x.dtype)),
+        *(_flat_descriptor(table, (1, _CHUNK)) for table in (dt, to_end, into, out_of)),
+        _flat_descriptor(within, (_CHUNK, 8)), across, D, dx, ddt_x, dstate_cumsum, dd, dcb, dintra, length,
+        dx.stride(1), chunks, heads, groups, batch, tiles, HAS_D=D is not None, HEADS_PER_GROUP=heads // groups,
+        CHUNK=_CHUNK, HEAD_DIM=head_dim, STATE=state, QUARTER=_QUARTER, GROUP=8,
+        W_LAYOUT=shared_layout((_CHUNK, _CHUNK), x.dtype), EPILOGUE_REGS=_FUSED_EPILOGUE_REGS,
+        WORKER_REGS=_FUSED_WORKER_REGS, num_warps=_WARPS,
     )  # fmt: skip
     return ddt_x, dstate_cumsum, dd, dcb, dintra
 
@@ -1330,45 +1214,30 @@ def group_dc_db(
     state_scale: torch.Tensor,
     dB: torch.Tensor,
     dC: torch.Tensor,
-    dlast: torch.Tensor | None = None,
+    dlast: torch.Tensor,
 ) -> torch.Tensor:
-    """Writes ``dB`` and ``dC`` (views laid out as B and C) and returns the gradient of each step's ``cs`` through
-    the entering state's output ``[batch, heads, padded]``, fp32, from the forward's entering states, the state
-    gradients and dCB, where :func:`uses_group_backward` holds. A given contiguous fp32 ``dlast`` of ``batch * heads *
-    chunks`` values takes each chunk's ``cs_last`` gradient through the state passing."""
-    x, B, C, dy = _tma_rows(x), _tma_rows(B), _tma_rows(C), _tma_rows(dy)
+    """Writes ``dB`` and ``dC`` (views laid out as B and C) and each chunk's ``cs_last`` gradient through the state
+    passing into ``dlast`` (contiguous fp32, ``batch * heads * chunks`` values), and returns the gradient of each
+    step's ``cs`` through the entering state's output ``[batch, heads, padded]``, fp32, from the forward's entering
+    states, the state gradients and dCB, where :func:`uses_chunk_group_states` holds."""
+    x, B, C, dy = tma_rows(x), tma_rows(B), tma_rows(C), tma_rows(dy)
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, _CHUNK)
-    padded = chunks * _CHUNK
     # The Triton kernels leave dCB and the state gradients in fp32; the MMAs read them in x's dtype either way.
     dcb, dstates = dcb.to(x.dtype), dstates.to(x.dtype)
-    dout_cumsum = torch.empty(batch, heads, padded, device=x.device, dtype=torch.float32)
-    square = (_CHUNK, _CHUNK)
-    dcb_desc = TensorDescriptor(
-        dcb, [dcb.numel() // _CHUNK, _CHUNK], [_CHUNK, 1], list(square), _shared_layout(square, dcb.dtype)
-    )
-    ds_block = (head_dim, state)
-    ds_desc = TensorDescriptor(
-        dstates, [dstates.numel() // state, state], [state, 1], list(ds_block), _shared_layout(ds_block, dstates.dtype)
-    )
-    vec_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=2)
-
-    def rows_desc(table: torch.Tensor) -> TensorDescriptor:
-        flat = table.view(batch * heads, padded)
-        return TensorDescriptor(flat, list(flat.shape), [padded, 1], [1, _CHUNK], vec_layout)
-
-    flat_states = states.view(-1, state)
-    h_desc = TensorDescriptor(
-        flat_states, list(flat_states.shape), [state, 1], list(ds_block), _shared_layout(ds_block, x.dtype)
-    )
+    dout_cumsum = torch.empty(batch, heads, chunks * _CHUNK, device=x.device, dtype=torch.float32)
+    square, ds_block = (_CHUNK, _CHUNK), (head_dim, state)
+    h_layout = shared_layout(ds_block, x.dtype)
     tiles = batch * chunks * groups
-    _persistent_dc_db_kernel[(min(tiles, _multiprocessors(x.device.index)),)](
-        _descriptor(C, _CHUNK), _descriptor(B, _CHUNK), dcb_desc, _descriptor(dy, _CHUNK), _descriptor(x, _CHUNK),
-        ds_desc, h_desc, rows_desc(cumsum), rows_desc(state_scale), dC, dB, dout_cumsum, dlast, length,
-        chunks, heads, groups, tiles, dC.stride(1), dB.stride(1), HEADS_PER_GROUP=heads // groups, CHUNK=_CHUNK,
-        HEAD_DIM=head_dim, STATE=state, H_LAYOUT=_shared_layout(ds_block, x.dtype), CHUNK_DECAY=dlast is not None,
-        OUTPUT_WARPS=_DC_DB_WARPS, OUTPUT_REGS=_DC_DB_OUTPUT_REGS, WORKER_REGS=_DC_DB_WORKER_REGS,
+    _persistent_dc_db_kernel[(min(tiles, multiprocessor_count(x.device)),)](
+        build_row_descriptor(C, _CHUNK), build_row_descriptor(B, _CHUNK),
+        _flat_descriptor(dcb, square, shared_layout(square, x.dtype)), build_row_descriptor(dy, _CHUNK),
+        build_row_descriptor(x, _CHUNK), _flat_descriptor(dstates, ds_block, h_layout),
+        _flat_descriptor(states, ds_block, h_layout), _flat_descriptor(cumsum, (1, _CHUNK)),
+        _flat_descriptor(state_scale, (1, _CHUNK)), dC, dB, dout_cumsum, dlast, length, chunks, heads, groups, tiles,
+        dC.stride(1), dB.stride(1), HEADS_PER_GROUP=heads // groups, CHUNK=_CHUNK, HEAD_DIM=head_dim, STATE=state,
+        H_LAYOUT=h_layout, OUTPUT_WARPS=_DC_DB_WARPS, OUTPUT_REGS=_DC_DB_OUTPUT_REGS, WORKER_REGS=_DC_DB_WORKER_REGS,
         num_warps=_WARPS,
     )  # fmt: skip
     return dout_cumsum

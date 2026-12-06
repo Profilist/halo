@@ -88,7 +88,7 @@ def test_the_gluon_kernels_take_aligned_rows_on_sm100():
     projected = torch.zeros(1, 4, 6144 + 128, device="cuda", dtype=torch.bfloat16)
     aligned = projected[..., 64 : 64 + 6144]
     on_sm100 = torch.cuda.get_device_capability()[0] == 10
-    assert causal_conv1d._uses_gluon(aligned, aligned) == (on_sm100 and causal_conv1d._GLUON)
+    assert causal_conv1d._uses_gluon(aligned, aligned) == on_sm100
     assert not causal_conv1d._uses_gluon(projected[..., 1 : 1 + 6144], aligned)
     assert not causal_conv1d._uses_gluon(projected[..., 64 : 64 + 6136], aligned)
     off_stride = torch.zeros(1, 4, 6144 + 136, device="cuda", dtype=torch.bfloat16)[..., 64 : 64 + 6144]
