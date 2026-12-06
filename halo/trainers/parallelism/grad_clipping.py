@@ -63,7 +63,9 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
         return torch.zeros((), device=device, dtype=torch.float32)
     if CLIP_SUM_OF_SQUARES and all(shard.is_cuda and shard.is_contiguous() for shard in shards):
         dtypes = sorted({shard.dtype for shard in shards}, key=str)
-        return torch.stack([sum_of_squares([s for s in shards if s.dtype == dtype]) for dtype in dtypes]).sum().to(device)
+        return (
+            torch.stack([sum_of_squares([s for s in shards if s.dtype == dtype]) for dtype in dtypes]).sum().to(device)
+        )
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 

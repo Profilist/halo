@@ -40,7 +40,9 @@ def run(ctx):
     again = grad_clipping.local_grad_norm_sq(shards, device=ctx.device)
     fused_ms = _timed(lambda: grad_clipping.local_grad_norm_sq(shards, device=ctx.device))
     relative = float((fused - reference).abs() / reference)
-    log(f"sum of squares {float(fused):.6e} vs {float(reference):.6e} ({relative:.1e}); {fused_ms:.2f} vs {torch_ms:.2f} ms")
+    log(
+        f"sum of squares {float(fused):.6e} vs {float(reference):.6e} ({relative:.1e}); {fused_ms:.2f} vs {torch_ms:.2f} ms"
+    )
     checks = {
         "agrees_to_fp32_rounding": relative < 1e-5,
         "repeats_bit_for_bit": torch.equal(fused, again),
