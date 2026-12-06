@@ -3,8 +3,10 @@
 scale a block-scaled GEMM reads at the place quack's builders put it, gathered or not, at Lightning's widths
 (K 2688, and 1856 with a padded atom column) over groups that are empty, short and longer than a tile; a padded receive
 reads none of the rows past its count; both weight orientations. Then the quack expert FFN on those operands against
-fp64 within fp8's error and further off than bf16 (its up projection and activation gradient quantizing their outputs
-in their epilogues), the same gradients without its output, and the control: a scale layout off by one tile fails."""
+fp64 within fp8's error and further off than bf16 (its up projection quantizing relu² in its epilogue), the same
+gradients without its output, the same bits with every scale buffer allocated as NaN
+(the bytes no kernel writes are never read into a kept output), and the controls: a scale layout off by one tile, and
+one read scale set to NaN, fail."""
 
 import functools
 import sys
@@ -157,6 +159,39 @@ def test_without_its_output_the_mxfp8_gradients_are_the_same(device) -> None:
         assert torch.equal(a, b), f"{name} differs without the output: {fro_rel_err(b, a):.3e}"
 
 
+def _poisoned_scale_buffers(lead, tiles, k, device):
+    """Every scale buffer blocked_mxfp8 allocates, every byte 0xFF (e8m0's NaN), as unwritten memory may hold."""
+    shape = (lead, tiles, -(-k // 128), 32, 4, 4)
+    return torch.full(shape, 0xFF, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+
+
+def test_unwritten_scale_bytes_never_reach_an_output(device) -> None:
+    """The bytes no kernel writes (the M tail of a group's last tile, the N tail of a weight's last tile, and in the
+    up projection's epilogue-written scales the K tail the down projection contracts over, 1856 = 58 blocks) are read
+    only for output rows and columns the stores drop, or by MMA instructions quack skips on an MXFP8 K tail: with every
+    scale buffer allocated as NaN, the output and every gradient are finite and the same bits."""
+    clean = _ffn_run(device, mxfp8=True)
+    with patch.object(blocked_mxfp8, "_scale_buffer", _poisoned_scale_buffers):
+        poisoned = _ffn_run(device, mxfp8=True)
+    for name, a, b in zip(("out", "dx", "dweights", "dup", "ddown"), clean, poisoned, strict=True):
+        assert bool(torch.isfinite(b).all()), f"{name}: a NaN scale byte reached it"
+        assert torch.equal(a, b), f"{name} moved with the unwritten scale bytes poisoned: {fro_rel_err(b, a):.3e}"
+
+
+def test_the_control_with_one_read_scale_poisoned_fails(device) -> None:
+    """A scale byte the up projection does read, set to NaN, must show in the output: the finiteness check sees it."""
+    stock = blocked_mxfp8.quantize_rows
+
+    def one_poisoned(*args, **kwargs):
+        q, scales = stock(*args, **kwargs)
+        scales.view(torch.uint8).view(-1)[0] = 0xFF  # row 0's first block, which group 0's first tile reads
+        return q, scales
+
+    with patch.object(moe_expert_ffn, "quantize_rows", one_poisoned):
+        out = _ffn_run(device, mxfp8=True)[0]
+    assert not bool(torch.isfinite(out).all()), "a NaN in a read scale did not reach the output"
+
+
 def test_the_control_with_scales_one_tile_off_fails(device) -> None:
     """Rows' scales read from the next tile (the varlen offset without its per-group pad) must fail the fp64 check."""
     stock = blocked_mxfp8.quantize_rows
@@ -199,6 +234,16 @@ def run(ctx):
         checks,
         "without_its_output_the_mxfp8_gradients_are_the_same",
         functools.partial(test_without_its_output_the_mxfp8_gradients_are_the_same, device),
+    )
+    record_check(
+        checks,
+        "unwritten_scale_bytes_never_reach_an_output",
+        functools.partial(test_unwritten_scale_bytes_never_reach_an_output, device),
+    )
+    record_check(
+        checks,
+        "the_control_with_one_read_scale_poisoned_fails",
+        functools.partial(test_the_control_with_one_read_scale_poisoned_fails, device),
     )
     record_check(
         checks,

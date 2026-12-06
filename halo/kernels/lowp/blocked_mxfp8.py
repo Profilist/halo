@@ -144,6 +144,8 @@ def varlen_scale_tiles(rows: int, groups: int) -> int:
 
 
 def _scale_buffer(lead: int, tiles: int, k: int, device: torch.device) -> torch.Tensor:
+    """Unwritten: the bytes no kernel writes (a group's M tail, a weight's N tail, the K tail of scales a GEMM epilogue
+    writes) feed only output rows and columns the stores drop, or MMA instructions quack skips on an MXFP8 K tail."""
     shape = (lead, tiles, _atoms(k, MX_BLOCK * _ATOM_COLS), 32, 4, 4)
     return torch.empty(shape, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
 
