@@ -276,19 +276,35 @@ def run(ctx):
             ),
         )
     record_check(checks, "weight_gradient_stays_bf16", functools.partial(test_the_weight_gradient_stays_bf16, device))
-    for name, test in (
-        ("a_middle_mamba_layer_multiplies_on_mxfp8", test_a_middle_mamba_layer_multiplies_on_mxfp8),
-        ("the_recompute_keeps_the_plain_runs_gradients", test_the_recompute_keeps_the_plain_runs_gradients),
-        ("the_first_mamba_layer_stays_bf16", test_the_first_mamba_layer_stays_bf16),
-        ("the_control_with_scales_one_tile_off_fails", test_the_control_with_scales_one_tile_off_fails),
-    ):
-        record_check(checks, name, functools.partial(test, device))
+    record_check(
+        checks,
+        "a_middle_mamba_layer_multiplies_on_mxfp8",
+        functools.partial(test_a_middle_mamba_layer_multiplies_on_mxfp8, device),
+    )
+    record_check(
+        checks,
+        "the_recompute_keeps_the_plain_runs_gradients",
+        functools.partial(test_the_recompute_keeps_the_plain_runs_gradients, device),
+    )
+    record_check(
+        checks, "the_first_mamba_layer_stays_bf16", functools.partial(test_the_first_mamba_layer_stays_bf16, device)
+    )
+    record_check(
+        checks,
+        "the_control_with_scales_one_tile_off_fails",
+        functools.partial(test_the_control_with_scales_one_tile_off_fails, device),
+    )
     for kind in ("shared_expert", "attention"):
-        for name, test in (
-            ("multiplies_on_mxfp8", test_the_shared_expert_and_attention_multiply_on_mxfp8),
-            ("recompute_keeps_the_plain_runs_gradients", test_the_dense_recompute_keeps_the_plain_runs_gradients),
-        ):
-            record_check(checks, f"{kind}_{name}", functools.partial(test, device, kind))
+        record_check(
+            checks,
+            f"{kind}_multiplies_on_mxfp8",
+            functools.partial(test_the_shared_expert_and_attention_multiply_on_mxfp8, device, kind),
+        )
+        record_check(
+            checks,
+            f"{kind}_recompute_keeps_the_plain_runs_gradients",
+            functools.partial(test_the_dense_recompute_keeps_the_plain_runs_gradients, device, kind),
+        )
     return {"checks": checks}
 
 
