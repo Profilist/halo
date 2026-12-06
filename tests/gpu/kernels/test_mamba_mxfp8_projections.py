@@ -34,8 +34,11 @@ _SHAPES = ((10304, 2688), (2688, 4096))
 _ROWS = (272, 1024)
 # cuBLASLt against an fp64 product of the dequantized operands: fp32 accumulation over K up to 10,304.
 _GEMM_TOL = 2e-3
-# Against bf16: e4m3 rounds each operand to ~3%, ~4-6% on a product, more where the scan and norm compound it.
+# Against bf16: e4m3 rounds each operand to ~3%, ~4% on a product.
 _FP8_TOL = 0.1
+# The mixer's gradients against bf16: the scan's backward amplifies the projections' fp8 error into its own parameters'
+# gradients, up to 15% on conv1d and dt_bias on one B200 (a wrong scale layout gives 50-200%).
+_MIXER_GRAD_TOL = 0.25
 
 
 def _dequantized_rows(x):
@@ -148,7 +151,7 @@ def test_a_middle_mamba_layer_multiplies_on_mxfp8(device) -> None:
     errors |= {f"d{name}": fro_rel_err(grad, bf16[1][name]) for name, grad in mxfp8[1].items()}
     log("  mxfp8 vs bf16 mixer: " + ", ".join(f"{name} {error:.2e}" for name, error in errors.items()))
     for name, error in errors.items():
-        assert 0 < error <= _FP8_TOL, f"{name}: rel-L2 {error:.3e}"
+        assert 0 < error <= (_FP8_TOL if name == "output" else _MIXER_GRAD_TOL), f"{name}: rel-L2 {error:.3e}"
 
 
 def test_the_recompute_keeps_the_plain_runs_gradients(device) -> None:
