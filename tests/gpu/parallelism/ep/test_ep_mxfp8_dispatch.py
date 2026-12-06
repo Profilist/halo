@@ -26,7 +26,13 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 SEED = 42
 BATCH, SEQ = 2, 128
-_WIDTHS = {"hidden_size": 256, "moe_intermediate_size": 128, "moe_shared_expert_intermediate_size": 128}
+# Lightning's layout (no latent projection: the experts and the dispatch see the hidden width) at widths in MX blocks.
+_WIDTHS = {
+    "hidden_size": 256,
+    "moe_intermediate_size": 128,
+    "moe_shared_expert_intermediate_size": 128,
+    "moe_latent_size": None,
+}
 # The up weight's gradient reads e4m3-rounded rows under the MXFP8 dispatch: ~3% per element, ~1% on the whole.
 _UP_WGRAD_ERROR_MAX = 0.05
 
