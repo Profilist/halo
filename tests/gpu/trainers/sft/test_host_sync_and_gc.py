@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""The host trims on 2 GPUs (``HALO_PRECOMPUTE_LABELLED_COUNT``, ``HALO_STEP_HOST_TRIM``, ``HALO_DISABLE_TRAINING_GC``):
-a tiny Nemotron-H under EP=2 with Liger's fused loss trains bit for bit with all three on against all three off, every
-step's loss and every gradient of the first and last steps past every reduce; a repeat with them off is the control. The
-fused loss must take its labelled count from the host on every scored forward when on, and never when off.
+"""The host trims on 2 GPUs (``HALO_STEP_HOST_TRIM``, ``HALO_DISABLE_TRAINING_GC``): a tiny Nemotron-H under EP=2 with
+Liger's fused loss trains bit for bit with both on against both off, every step's loss and every gradient of the first
+and last steps past every reduce; a repeat with them off is the control, and GC is back on after training.
 
 Usage:
     torchrun --nproc_per_node=2 tests/gpu/trainers/sft/test_host_sync_and_gc.py
@@ -17,8 +16,6 @@ from trl import SFTConfig
 
 import halo.callbacks.efficiency as efficiency
 import halo.callbacks.training_gc as training_gc
-import halo.model_loading.liger.cross_entropy as cross_entropy
-import halo.trainers.distributed_trainer as distributed_trainer
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.runtime.collectives import barrier
@@ -62,23 +59,12 @@ class _Record(TrainerCallback):
 
 
 def _set_trims(on: bool) -> None:
-    cross_entropy.PRECOMPUTE_LABELLED_COUNT = on
-    distributed_trainer.PRECOMPUTE_LABELLED_COUNT = on
     efficiency.STEP_HOST_TRIM = on
     training_gc.DISABLE_TRAINING_GC = on
 
 
 def _arm(ctx, base: str, tokenizer, *, trims: bool, tag: str) -> dict:
     _set_trims(trims)
-    taken = {"host": 0, "device": 0}
-    original = cross_entropy._take_pending_labelled_count
-
-    def counted(expected_numel):
-        count = original(expected_numel)
-        taken["device" if count is None else "host"] += 1
-        return count
-
-    cross_entropy._take_pending_labelled_count = counted
     parallelism = ParallelismConfig(ep_size=ctx.world_size, ep_rows_per_device=1, ep_declared_max_length=LENGTH)
     model, _ = load_distributed_model(
         base, parallelism, dtype=torch.bfloat16, attn_implementation="eager", trust_remote_code=False,
@@ -99,12 +85,9 @@ def _arm(ctx, base: str, tokenizer, *, trims: bool, tag: str) -> dict:
     )  # fmt: skip
     record = _Record(trainer.model)
     trainer.add_callback(record)
-    try:
-        trainer.train()
-    finally:
-        cross_entropy._take_pending_labelled_count = original
+    trainer.train()
     losses = [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
-    result = {"losses": losses, "gradients": record.gradients, "taken": dict(taken), "gc_enabled": gc.isenabled()}
+    result = {"losses": losses, "gradients": record.gradients, "gc_enabled": gc.isenabled()}
     del trainer, model, record
     cleanup_memory()
     return result
@@ -134,19 +117,17 @@ def run(ctx):
     repeat = _arm(ctx, base, tokenizer, trims=False, tag="repeat")
     differing = _differing(plain, trimmed)
     log(
-        f"host trims: counts taken plain {plain['taken']} trimmed {trimmed['taken']}; losses plain {plain['losses']} "
+        f"host trims: losses plain {plain['losses']} "
         f"trimmed {trimmed['losses']} repeat {repeat['losses']}; differing {len(differing)} {differing[:4]}; gc on "
         f"after the trimmed run: {trimmed['gc_enabled']}"
     )
     checks = {
-        "the_trimmed_run_counts_on_the_host": trimmed["taken"]["host"] > 0 and trimmed["taken"]["device"] == 0,
-        "the_plain_run_counts_on_the_device": plain["taken"]["host"] == 0,
         "the_plain_run_repeats_bit_for_bit": plain["losses"] == repeat["losses"] and not _differing(plain, repeat),
         "every_loss_is_bit_identical": bool(plain["losses"]) and plain["losses"] == trimmed["losses"],
         "first_and_last_gradients_are_bit_identical": bool(plain["gradients"]) and not differing,
         "gc_is_restored_after_training": trimmed["gc_enabled"],
     }
-    return {"checks": checks, "metrics": {"host_counts": trimmed["taken"]["host"]}}
+    return {"checks": checks, "metrics": {"differing_gradients": len(differing)}}
 
 
 if __name__ == "__main__":

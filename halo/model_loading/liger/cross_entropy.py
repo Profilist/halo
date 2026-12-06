@@ -39,26 +39,6 @@ _CROSS_ENTROPY_KERNEL = triton.jit(do_not_specialize=["n_non_ignore", "sum_non_i
 # The fused loss runs its head GEMMs and cross-entropy over the labelled rows only, its gradient zero elsewhere as the
 # kernel writes it; off, over every row as Liger does.
 SKIP_UNLABELLED_ROWS = env_flag("HALO_FUSED_LOSS_SKIP_UNLABELLED", True)
-# Precompute the local labelled-token count on CPU before H2D transfer so _labelled_rows_forward never stalls the
-# 52-layer forward stream with int(labelled.sum()). 0 reads the count back from CUDA as before.
-PRECOMPUTE_LABELLED_COUNT = env_flag("HALO_PRECOMPUTE_LABELLED_COUNT", True)
-_pending_labelled_count: list[tuple[int, int]] = []
-
-
-def set_pending_labelled_count(expected_numel: int, count: int) -> None:
-    """Register one precomputed CPU labelled-row count for the next :func:`_labelled_rows_forward` call."""
-    _pending_labelled_count.clear()
-    if PRECOMPUTE_LABELLED_COUNT:
-        _pending_labelled_count.append((expected_numel, count))
-
-
-def _take_pending_labelled_count(expected_numel: int) -> int | None:
-    if not _pending_labelled_count:
-        return None
-    numel, count = _pending_labelled_count.pop()
-    return count if numel == expected_numel else None
-
-
 # The labelled rows round up to a multiple of this many, unlabelled rows filling the rest, so the head GEMMs take one of
 # the few row counts the load-time warm-up ran: a new count each step makes cuBLAS choose, and at some counts load
 # (~0.35 s once on one B200), a kernel mid-run.
@@ -235,8 +215,7 @@ def _labelled_rows_forward(
     input_needs_grad, weight_needs_grad = hidden.requires_grad, weight.requires_grad
     needs_grads = input_needs_grad or weight_needs_grad
     labelled = target != ignore_index
-    precomputed = _take_pending_labelled_count(target.numel()) if PRECOMPUTE_LABELLED_COUNT else None
-    count = int(labelled.sum()) if precomputed is None else precomputed
+    count = int(labelled.sum())
     grad_input = torch.zeros_like(hidden)
     grad_weight = torch.zeros_like(weight, dtype=accum_dtype or weight.dtype) if weight_needs_grad else None
     if count == 0:

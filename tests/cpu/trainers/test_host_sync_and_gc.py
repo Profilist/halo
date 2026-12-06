@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""CPU tests for ``HALO_DISABLE_TRAINING_GC``, ``HALO_PRECOMPUTE_LABELLED_COUNT``,
+"""CPU tests for ``HALO_DISABLE_TRAINING_GC``,
 ``HALO_RECOMPUTE_CHECK_INTERVAL``, ``HALO_STEP_HOST_TRIM``, and fast ``single_row_varlen_kwargs``."""
 
 import gc
@@ -13,7 +13,6 @@ from halo.callbacks import recompute_plan as rp_mod
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.training_gc import TrainingGCCallback
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.model_loading.liger import cross_entropy as ce_mod
 from halo.models.segment_markers import single_row_varlen_kwargs
 
 pytestmark = pytest.mark.cpu
@@ -36,17 +35,6 @@ def test_training_gc_callback_disables_after_warmup_and_restores():
             gc.enable()
         else:
             gc.disable()
-
-
-def test_pending_labelled_count_consumed_once_and_validates_numel():
-    ce_mod.PRECOMPUTE_LABELLED_COUNT = True
-    ce_mod.set_pending_labelled_count(128, 97)
-    assert ce_mod._take_pending_labelled_count(128) == 97
-    assert ce_mod._take_pending_labelled_count(128) is None
-
-    # Mismatched numel returns None rather than a stale count.
-    ce_mod.set_pending_labelled_count(128, 97)
-    assert ce_mod._take_pending_labelled_count(64) is None
 
 
 def test_efficiency_callback_skips_attention_layout_when_mfu_off():
