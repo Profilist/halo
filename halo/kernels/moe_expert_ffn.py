@@ -28,9 +28,6 @@ EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
 # 1024x1 (~380 rows per local expert), 1.015x at 2048x1, 1.029x at 4096x1, 1.031x at 8192x1, 1.052x at 16384x1 and
 # 1.087x at 8192x6 (~18k).
 EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
-# Below this many rows per expert on average a layer keeps torch's grouped GEMMs. None by default: with its launch
-# plans replayed the path's host time per layer step is no more than torch's at any receive size.
-EXPERT_FFN_MIN_ROWS_PER_GROUP = env_non_negative_int("HALO_EP_QUACK_EXPERT_FFN_MIN_ROWS", 0)
 # MXFP8 operands for the up projection, the down projection and the input gradient (the activation gradient and both
 # weight gradients stay bf16), where a layer receives at least EXPERT_FFN_MXFP8_MIN_ROWS rows per expert on average.
 EXPERT_FFN_MXFP8 = env_flag("HALO_EP_QUACK_EXPERT_FFN_MXFP8", False)

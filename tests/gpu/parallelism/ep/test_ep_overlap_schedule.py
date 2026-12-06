@@ -115,7 +115,6 @@ def _step(
         stack.enter_context(mock.patch.object(dispatcher, "EP_WGRAD_OVERLAP", overlap))
         stack.enter_context(mock.patch.object(dispatcher, "EP_OVERLAP_MIN_TOKENS", 0))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.quack))
-        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         if control:
             stack.enter_context(mock.patch.object(deferred_weight_grads, "_accumulate", lambda weight, gradient: None))
         for traced in (False, True):

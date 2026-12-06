@@ -63,7 +63,6 @@ def _eager_quack_layers():
         with (
             mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", False),
             mock.patch.object(compute, "EXPERT_FFN_ENABLED", True),
-            mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0),
         ):
             yield
     finally:

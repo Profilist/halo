@@ -95,7 +95,6 @@ def _counted_step(ctx, family: str, checkpointing: bool | None, *, control: bool
     counter = _GroupedGemmCounter()
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", True))
-        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         # Forced on: only Nemotron-H skips by default, and this checks the skip on every family.
         stack.enter_context(mock.patch.object(compute, "RECOMPUTE_OUTPUT_SKIP", True))
         if control:

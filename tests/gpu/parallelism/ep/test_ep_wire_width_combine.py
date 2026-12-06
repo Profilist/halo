@@ -63,7 +63,6 @@ def _step(ctx, at_wire_width: bool, reentrant: bool | None):
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", False))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", True))
-        stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MIN_ROWS_PER_GROUP", 0))
         stack.enter_context(mock.patch.object(compute, "EP_GATHER_AT_WIRE_WIDTH", at_wire_width))
         for recorded in (False, True):
             model.zero_grad(set_to_none=True)
