@@ -421,12 +421,15 @@ class EPMoELayerBase(
                 output_unused=self.dispatcher.is_combine_input_unused(),
             )
 
+        drop_combined = self._OUTPUT_IS_RESIDUAL_TERM and self.expert_tp_size == 1
         with self._perf("ep.combine"):
             if under is None:
-                combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+                combined = self.dispatcher.combine(
+                    output, recv_topk_weights, handle, owner=self, output_unused_in_recompute=drop_combined
+                )
             else:
                 combined, under_result = self.dispatcher.combine_under(
-                    output, recv_topk_weights, handle, under, owner=self
+                    output, recv_topk_weights, handle, under, owner=self, output_unused_in_recompute=drop_combined
                 )
 
         if self.expert_tp_size > 1:

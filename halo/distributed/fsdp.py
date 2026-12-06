@@ -73,6 +73,10 @@ MOE_UNITS = env_flag("HALO_FSDP_MOE_UNITS", True)
 # takes a group of its own, gathered last (and unsharded as the backbone's forward returns, since a fused loss reads its
 # weight without calling it) instead of first with the root's. 0 keeps each gather at its group's forward.
 FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+# When no MTP head reuses the untied output head, reduce-scatter and reshard it as soon as its weight gradient
+# accumulates at the start of backward rather than at the root final callback (overlaps its 1.41 GB RS across all
+# decoder layers and frees ~1.31 GiB during backward). 0 restores the deferred root-callback reduce.
+EARLY_LM_HEAD_REDUCE = env_flag("HALO_FSDP_EARLY_LM_HEAD_REDUCE", True)
 
 
 class IdentityParamSet:
@@ -529,9 +533,29 @@ def apply_fsdp2_per_layer(
         if isinstance(output_head, FSDPModule):
             # Reduced by the root's final callback once every call's gradient is in, as in the root's group: FSDP2's
             # own hook would reduce a head called twice a forward (with an MTP head's logits) after its first backward.
-            output_head._get_fsdp_state()._fsdp_param_group._register_post_backward_hook = lambda *inputs: inputs
+            param_group = output_head._get_fsdp_state()._fsdp_param_group
+            param_group._register_post_backward_hook = lambda *inputs: inputs
+
+            def _unshard_output_head(*_, _head=output_head, _group=param_group, _early=EARLY_LM_HEAD_REDUCE and head is None):
+                _head.unshard()
+                if not (_early and torch.is_grad_enabled()):
+                    return
+                # Under fused Liger CE the head module's forward is bypassed, so arm a one-shot post-accumulate hook
+                # on its unsharded weight to fire its idempotent post_backward() right after the head backward.
+                for param in _head.parameters():
+                    if param.requires_grad:
+                        handle_box: list = []
+
+                        def _reduce_early(_p, _g=_group, _box=handle_box):
+                            if _box:
+                                _box.pop().remove()
+                            _g.post_backward()
+
+                        handle_box.append(param.register_post_accumulate_grad_hook(_reduce_early))
+                        break
+
             # Ahead of the backbone's other hooks, as an MTP head's reads the output head's weight.
-            embed_backbone.register_forward_hook(lambda *_: output_head.unshard(), prepend=True)
+            embed_backbone.register_forward_hook(_unshard_output_head, prepend=True)
             groups.append(output_head)
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
     if model is not embed_backbone or layers is None:

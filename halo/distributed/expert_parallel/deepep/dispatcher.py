@@ -28,6 +28,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_OVERLAP_MIN_TOKENS,
     EP_WGRAD_OVERLAP,
 )
+from halo.env import env_flag
 from halo.kernels.deferred_weight_grads import open_weight_grad_window, take_deferred_weight_grads
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
@@ -54,6 +55,17 @@ class AgreedDispatch(NamedTuple):
 def _deterministic_dispatch() -> bool:
     """HF's ``Trainer.__init__`` turns torch's deterministic mode on for ``full_determinism``."""
     return torch.are_deterministic_algorithms_enabled()
+
+
+# Drop DeepEP's cached combine output from the reentrant recompute scope when the caller's downstream sum discards its
+# value (``_OUTPUT_IS_RESIDUAL_TERM``): frees ~3.95 GiB at 32k tokens / ~5.93 GiB at 49k across 23 MoE layers. 0 keeps it.
+EP_DROP_DEAD_COMBINED = env_flag("HALO_EP_DROP_DEAD_COMBINED", True)
+
+
+def _unused_combined_placeholder(spec: tuple[torch.Size, torch.dtype, torch.device]) -> torch.Tensor:
+    """Zero-byte-overhead stride-0 view matching ``spec`` for a reentrant recompute whose value is never read."""
+    shape, dtype, device = spec
+    return torch.empty(1, dtype=dtype, device=device).expand(shape)
 
 
 def _release_uninitialized_memory_fill() -> None:
@@ -374,7 +386,13 @@ class DeepEPDispatcher:
             self._live = True
 
     def combine(
-        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner: nn.Module
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        *,
+        owner: nn.Module,
+        output_unused_in_recompute: bool = False,
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
         ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer."""
@@ -385,9 +403,17 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
+            cached = (
+                _unused_combined_placeholder(slot["combined_spec"])
+                if "combined_spec" in slot
+                else slot["combined"]
+            )
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot["combined"] = combined.detach()
+        if EP_DROP_DEAD_COMBINED and output_unused_in_recompute and scope.is_reentrant:
+            slot["combined_spec"] = (combined.shape, combined.dtype, combined.device)
+        else:
+            slot["combined"] = combined.detach()
         return combined
 
     def combine_under(
@@ -398,6 +424,7 @@ class DeepEPDispatcher:
         under: Callable[[], torch.Tensor],
         *,
         owner: nn.Module,
+        output_unused_in_recompute: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """:meth:`combine` with ``under``, compute that reads neither the expert output nor the combined rows (a shared
         expert), on the current stream while they transfer → ``(combined, under())``. Its backward, reached first as
@@ -412,7 +439,12 @@ class DeepEPDispatcher:
         slot = scope.slot(owner, "combine") if scope is not None else None
         if slot is not None and scope.is_recompute:
             result = under()
-            return OverlappedCombineFunction.apply(x, topk_weights, handle, self, slot["combined"], pending), result
+            cached = (
+                _unused_combined_placeholder(slot["combined_spec"])
+                if "combined_spec" in slot
+                else slot["combined"]
+            )
+            return OverlappedCombineFunction.apply(x, topk_weights, handle, self, cached, pending), result
         results: list[torch.Tensor] = []
         combined_x = self.backend.combine_forward_under(
             self.backend.wire_rows(x.detach()),
@@ -422,7 +454,10 @@ class DeepEPDispatcher:
         )
         combined = OverlappedCombineFunction.apply(x, topk_weights, handle, self, combined_x, pending)
         if slot is not None:
-            slot["combined"] = combined.detach()
+            if EP_DROP_DEAD_COMBINED and output_unused_in_recompute and scope.is_reentrant:
+                slot["combined_spec"] = (combined.shape, combined.dtype, combined.device)
+            else:
+                slot["combined"] = combined.detach()
         return combined, results[0]
 
     def is_combine_input_unused(self) -> bool:
