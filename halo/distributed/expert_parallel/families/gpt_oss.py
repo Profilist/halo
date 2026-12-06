@@ -8,7 +8,6 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
-from halo.kernels.moe_gate_scale import gate_scaled
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
@@ -148,42 +147,23 @@ class EPGptOssMoELayer(EPMoELayerBase):
         output_unused: bool = False,
         rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
+        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias. The output
+        skip's ``gate_weights`` and ``output_unused`` stay at their defaults, as gpt-oss adds its bias past the down
+        projection's input and does not opt in; ``rows`` stays None, as only a family that replays its blocks as CUDA
+        graphs takes a padded sort."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
         up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
         gated = self._gptoss_glu(gate, up)
-        if gate_weights is not None:
-            gated = gate_scaled(gated, gate_weights, rows=rows)
-        return self._grouped_proj_with_bias(
-            gated.to(output_dtype),
-            "down_proj",
-            offs,
-            output_dtype,
-            sorted_expert_ids,
-            gate_weights=gate_weights,
-            output_unused=output_unused,
-        )
+        return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
 
     def _grouped_proj_with_bias(
-        self,
-        x: torch.Tensor,
-        weight_attr: str,
-        offs: torch.Tensor,
-        out_dtype: torch.dtype,
-        eids: torch.Tensor,
-        *,
-        gate_weights: torch.Tensor | None = None,
-        output_unused: bool = False,
+        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
     ) -> torch.Tensor:
-        """``gate_weights`` scaled ``x`` ahead of this projection, so they scale its bias too: ``(w·a)·W + w·b``."""
-        out = self._expert_proj(x, weight_attr, offs, out_dtype, output_unused=output_unused)
+        out = self._expert_proj(x, weight_attr, offs, out_dtype)
         bias = getattr(self, f"{weight_attr}_bias", None)
-        if bias is None:
-            return out
         # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
-        bias_rows = MoEExpertBiasGather.apply(bias, eids)
-        return out + (bias_rows if gate_weights is None else gate_scaled(bias_rows, gate_weights))
+        return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Every path runs the same Triton kernel and differs only in how the halves reach it: grouped-GEMM and ETP

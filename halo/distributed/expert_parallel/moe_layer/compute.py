@@ -14,7 +14,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.deepep.settings import EP_GATHER_AT_WIRE_WIDTH
-from halo.env import env_flag, env_optional_flag
+from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.gpu_fallback import warm_or_fall_back
@@ -50,11 +50,9 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
-# A reentrant recompute leaves the expert output its replayed combine never reads uncomputed, the down projection's
-# product and the weighted unpermute's included: 1 or 0 for every family, unset for the families that opt in
-# (_RECOMPUTE_SKIPS_UNUSED_OUTPUT). It moves where bf16 rounds the routing weight, so the gradients leave the
-# no-checkpoint step's bits.
-RECOMPUTE_OUTPUT_SKIP = env_optional_flag("HALO_EP_RECOMPUTE_OUTPUT_SKIP")
+# Off (0) keeps a family that opts in (_RECOMPUTE_SKIPS_UNUSED_OUTPUT) computing the expert output its replayed combine
+# never reads, the down projection's product and the weighted unpermute's included.
+RECOMPUTE_OUTPUT_SKIP = env_flag("HALO_EP_RECOMPUTE_OUTPUT_SKIP", True)
 # A reentrant recompute whose routing ids are the first pass's own reuses that pass's expert sort, re-sorting only the
 # routing weights, which carry its gradient; off, it sorts again.
 ROUTING_SORT_REPLAY = env_flag("HALO_EP_ROUTING_SORT_REPLAY", True)
@@ -85,13 +83,9 @@ class EPExpertComputeMixin:
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
 
-    # Whether the expert FFN's output is its down projection's, linear in that projection's input, which leaving an
-    # unused output uncomputed rests on; False for a family that transforms it past the projection.
-    _FFN_ENDS_IN_DOWN_PROJECTION: ClassVar[bool] = True
-
-    # Whether a reentrant recompute skips the unused expert output by default (HALO_EP_RECOMPUTE_OUTPUT_SKIP unset). Off
-    # unless a family's loss checks hold with the routing weight rounded into the activation: without it the reentrant
-    # step keeps the no-checkpoint step's bits.
+    # Whether a reentrant recompute skips the unused expert output. A family opts in only where its FFN ends in its down
+    # projection, linear in that projection's input, and its loss checks hold with the routing weight rounded into the
+    # activation: without it the reentrant step keeps the no-checkpoint step's bits.
     _RECOMPUTE_SKIPS_UNUSED_OUTPUT: ClassVar[bool] = False
 
     # The quack name of the activation of an ungated, bias-free expert FFN ``act(x @ up_proj) @ down_proj``, set by a
@@ -355,14 +349,12 @@ class EPExpertComputeMixin:
 
     @property
     def _supports_output_skip(self) -> bool:
-        """Whether an unused expert output is left uncomputed: where the FFN ends in its down projection, at a dispatch
-        group, whose replayed combine ignores it, and off low precision, whose quantized down projection would round the
-        routing weight into its input; for the families that opt in, or every family under
-        ``HALO_EP_RECOMPUTE_OUTPUT_SKIP=1``, never under ``=0``."""
-        skips = self._RECOMPUTE_SKIPS_UNUSED_OUTPUT if RECOMPUTE_OUTPUT_SKIP is None else RECOMPUTE_OUTPUT_SKIP
+        """Whether an unused expert output is left uncomputed: for a family that opts in, unless
+        ``HALO_EP_RECOMPUTE_OUTPUT_SKIP=0``, at a dispatch group, whose replayed combine ignores it, and off low
+        precision, whose quantized down projection would round the routing weight into its input."""
         return (
-            skips
-            and self._FFN_ENDS_IN_DOWN_PROJECTION
+            self._RECOMPUTE_SKIPS_UNUSED_OUTPUT
+            and RECOMPUTE_OUTPUT_SKIP
             and self.ep_size > 1
             and (self._lowp is None or not self._lowp.enabled)
         )

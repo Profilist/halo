@@ -19,7 +19,6 @@ import torch
 import torch.nn.functional as F
 from transformers.trainer_utils import enable_full_determinism
 
-from halo.distributed.expert_parallel.families import gpt_oss as gpt_oss_layer
 from halo.distributed.expert_parallel.families import nemotron_h as nemotron_h_layer
 from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
@@ -42,7 +41,7 @@ BATCH, SEQ = 2, 128
 GRAD_REL_TOL = 5e-2
 LOSS_REL_TOL = 1e-3
 # The modules that import the routing-weight kernel by name.
-GATE_SCALE_IMPORTERS = (compute, nemotron_h_layer, gpt_oss_layer)
+GATE_SCALE_IMPORTERS = (compute, nemotron_h_layer)
 
 
 class _GroupedGemmCounter:
@@ -95,8 +94,9 @@ def _counted_step(ctx, family: str, checkpointing: bool | None, *, control: bool
     counter = _GroupedGemmCounter()
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", True))
-        # Forced on: only Nemotron-H skips by default, and this checks the skip on every family.
-        stack.enter_context(mock.patch.object(compute, "RECOMPUTE_OUTPUT_SKIP", True))
+        # Opted in: only Nemotron-H skips by default, and this checks the skip on every family that can.
+        for cls in {type(layer) for _, layer in named_ep_layers(model)}:
+            stack.enter_context(mock.patch.object(cls, "_RECOMPUTE_SKIPS_UNUSED_OUTPUT", True))
         if control:
             for module in GATE_SCALE_IMPORTERS:
                 stack.enter_context(

@@ -32,8 +32,6 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     _OPTIONAL_ROUTING_KNOBS = ("n_group", "num_group", "topk_group", "norm_topk_prob")
     # ``MuseSparkTopkRouter.norm_topk_prob_eps``.
     _TOPK_WEIGHT_NORM_EPS = 1e-15
-    # ``post_expert_norm`` reads the down projection's output and does not commute with the routing weight.
-    _FFN_ENDS_IN_DOWN_PROJECTION = False
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -62,12 +60,7 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         gate_weights: torch.Tensor | None = None,
         rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if gate_weights is not None:
-            raise ValueError(
-                f"{type(self).__name__} normalizes each expert output past its down projection, so a routing weight "
-                f"cannot move ahead of it; _FFN_ENDS_IN_DOWN_PROJECTION keeps the output skip off."
-            )
-        return self.experts.post_expert_norm(super()._glu_ffn(x, proj, rows=rows))
+        return self.experts.post_expert_norm(super()._glu_ffn(x, proj, gate_weights, rows))
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

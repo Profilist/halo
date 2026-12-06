@@ -1085,14 +1085,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "parallelism/ep/test_ep_recompute_skips_unused_output.py": TestSpec(
         nproc=2,
-        markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe", "gpt_oss"))),
+        markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe"))),
         timeout=900,
-        args_matrix=(
-            "--family nemotron_h",
-            "--family nemotron_h --dispatch sync_free",
-            "--family qwen3_moe",
-            "--family gpt_oss",
-        ),
+        args_matrix=("--family nemotron_h", "--family nemotron_h --dispatch sync_free", "--family qwen3_moe"),
     ),
     "parallelism/ep/test_ep_save_reload_roundtrip.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe"), timeout=1500
