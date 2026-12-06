@@ -4,7 +4,8 @@ reentrant checkpoint, whose nested backwards each fire one layer's hooks, every 
 per gradient bit for bit, with at most one all-reduce per layer, and inside ``deferred_grad_reductions`` (the trainer's step)
 with one per bucket across the layers, finished as the context exits. With the shared expert on its side stream, whose
 hooks then fire there, or under the combine, whose backward hooks fire while the output gradient's dispatch transfers,
-and buckets small enough to start and finish inside the backward, they still match.
+and buckets small enough to start and finish inside the backward, they still match. Under fp32 reduces, the fused
+Triton take and copy-back (``HALO_GRAD_HOOK_FUSED``) match torch's casting copy and add bit for bit.
 
 The negative control never adds a bucket's average back, which the gradient check must catch.
 """
@@ -47,6 +48,8 @@ def _step(
     cap_bytes=None,
     control=False,
     delay_side_stream=False,
+    fp32=False,
+    fused=True,
 ):
     """The loss, every gradient, and the sizes of the all-reduces the backward's hooks ran, on the second of two steps
     (the first warms the kernels). ``side_stream`` forces the shared expert onto its stream, ``under_combine`` under the
@@ -54,7 +57,7 @@ def _step(
     buckets; ``delay_side_stream`` queues a long kernel on any stream but the default one before each hook's take."""
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES[family]).to(ctx.device, torch.bfloat16)
-    apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
+    apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size, fp32_grad_reduce=fp32).ep_config())
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     model.train()
     ids, labels = random_token_batch(model.get_input_embeddings().num_embeddings, BATCH, SEQ, ctx.device, SEED)
@@ -73,6 +76,8 @@ def _step(
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_BUCKETS", buckets))
+        stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_FUSED", fused))
+        stack.enter_context(mock.patch.object(grad_reduce, "take_into", counted(grad_reduce.take_into)))
         stack.enter_context(
             mock.patch.object(ep_layer, "_SHARED_OVERLAP", True if side_stream or under_combine else None)
         )
@@ -102,6 +107,17 @@ def _step(
                 loss.backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
     return loss.detach(), grads, list(reduces), len(named_ep_layers(model))
+
+
+_fused_takes = []
+
+
+def counted(take_into):
+    def wrapper(grad, slot):
+        _fused_takes.append(grad.numel())
+        return take_into(grad, slot)
+
+    return wrapper
 
 
 def _differing(grads: dict, reference: dict) -> list[str]:
@@ -166,6 +182,16 @@ def run(ctx):
     checks["under_combine_small_buckets_start_inside_the_backward"] = len(reduces) > 1
     checks["under_combine_small_buckets_loss_matches_bitwise"] = torch.equal(loss, side_loss)
     checks["under_combine_small_buckets_grads_match_bitwise"] = not differing
+    # fp32 reduces: the fused take and add-back, and torch's, each against one fp32 reduce per gradient.
+    fp32_loss, fp32_grads, _, _ = _step(ctx, ARGS.family, buckets=False, deferred=False, fp32=True)
+    for fused in (True, False):
+        _fused_takes.clear()
+        loss, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, fp32=True, fused=fused)
+        differing = _differing(grads, fp32_grads)
+        log(f"{ARGS.family} fp32 buckets, fused={fused}: {len(_fused_takes)} fused takes, {len(differing)} differ")
+        checks[f"fp32_fused_{fused}_takes_its_path"] = bool(_fused_takes) == fused
+        checks[f"fp32_fused_{fused}_loss_matches_bitwise"] = torch.equal(loss, fp32_loss)
+        checks[f"fp32_fused_{fused}_grads_match_bitwise"] = not differing
     _, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, control=True)
     differing = _differing(grads, ref_grads)
     log(f"{ARGS.family} control: {len(differing)} gradients differ")

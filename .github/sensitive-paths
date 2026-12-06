@@ -26,6 +26,7 @@ halo/kernels/fp32_matmul.py
 halo/kernels/moe_expert_ffn.py
 halo/kernels/moe_gate_scale.py
 halo/kernels/row_pad.py
+halo/kernels/hook_casts.py
 halo/kernels/deferred_weight_grads.py
 halo/kernels/quack_if_rewrite.py
 halo/kernels/quack_blockscaled_varlen.py
