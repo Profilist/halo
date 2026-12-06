@@ -151,9 +151,8 @@ class OptimizerShardStore:
 
     @property
     def writes_shards(self) -> bool:
-        """Mixin-managed FSDP2, a replicated EP spine (whose experts are still per rank), and pure TP, whose base
-        ``optimizer.pt`` would load rank 0's state into every rank."""
-        return self.ctx.fsdp_wrapped or self.ctx.replicated_spine or self.ctx.parallelism_config.is_tp_mode
+        """Mixin-managed FSDP2, and pure TP, whose base ``optimizer.pt`` would load rank 0's state into every rank."""
+        return self.ctx.fsdp_wrapped or self.ctx.parallelism_config.is_tp_mode
 
     def save(self, output_dir: str) -> None:
         """COLLECTIVE. Write this rank's shard, a node's ranks a batch at a time, and the meta once every shard is on
@@ -183,14 +182,7 @@ class OptimizerShardStore:
             # One meta writer per node (read per node on resume), fenced like the shard write.
             if is_fs_save_rank():
                 guard.run(
-                    partial(
-                        write_optimizer_meta,
-                        output_dir,
-                        ctx.parallelism_config,
-                        ctx.optimizer,
-                        pp_partition,
-                        replicated_spine=ctx.replicated_spine,
-                    )
+                    partial(write_optimizer_meta, output_dir, ctx.parallelism_config, ctx.optimizer, pp_partition)
                 )
                 if guard.reason is None:
                     logger.info(f"✓ Saved per-rank optimizer shards ({get_global_world_size()} ranks) to {output_dir}")
@@ -322,9 +314,7 @@ class OptimizerShardStore:
                 "step and LR schedule with a fresh optimizer."
             )
 
-        live_fp = OptimizerStateFingerprint.capture(
-            ctx.parallelism_config, ctx.optimizer, get_global_world_size(), replicated_spine=ctx.replicated_spine
-        )
+        live_fp = OptimizerStateFingerprint.capture(ctx.parallelism_config, ctx.optimizer, get_global_world_size())
         mismatched = live_fp.mismatches(saved.fingerprint) if saved.fingerprint is not None else []
         if not rank_consensus(not mismatched).all_ok:
             self._strict_or_warm_restart(

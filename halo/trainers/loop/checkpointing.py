@@ -114,7 +114,6 @@ class CheckpointingMixin:
             super_load_optimizer_and_scheduler=super()._load_optimizer_and_scheduler,
             allow_optimizer_warm_restart=self.allow_optimizer_warm_restart,
             base_owns_whole_weight_load=self._accelerate_manages_fsdp,
-            replicated_spine=bool(getattr(self, "_replicated_spine_ids", None)),
         )
 
     def _restore_state_beside_weights(self, checkpoint: str, *, for_best_model: bool) -> None:
