@@ -368,6 +368,11 @@ class EPMoELayerBase(
         modules += list(shared.modules()) if shared is not None else []
         return any(isinstance(m, nn.modules.dropout._DropoutNd) and m.training and m.p > 0 for m in modules)
 
+    def _combined_value_read_in_recompute(self) -> bool:
+        """Whether an op between the combine and the residual sum reads the combined rows' value in a recompute (a
+        projection's weight gradient), so the combine's cache must hold them."""
+        return False
+
     def _routed_plus_shared(self, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
         return output_sum(routed, shared) if self._OUTPUT_IS_RESIDUAL_TERM else routed + shared
 
@@ -421,12 +426,17 @@ class EPMoELayerBase(
                 output_unused=self.dispatcher.is_combine_input_unused(),
             )
 
+        drop_combined = (
+            self._OUTPUT_IS_RESIDUAL_TERM and self.expert_tp_size == 1 and not self._combined_value_read_in_recompute()
+        )
         with self._perf("ep.combine"):
             if under is None:
-                combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+                combined = self.dispatcher.combine(
+                    output, recv_topk_weights, handle, owner=self, output_unused_in_recompute=drop_combined
+                )
             else:
                 combined, under_result = self.dispatcher.combine_under(
-                    output, recv_topk_weights, handle, under, owner=self
+                    output, recv_topk_weights, handle, under, owner=self, output_unused_in_recompute=drop_combined
                 )
 
         if self.expert_tp_size > 1:

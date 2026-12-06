@@ -43,7 +43,7 @@ class _RecordingDispatcher:
         self.events.append(("dispatch",))
         return flat, experts, weights, None, None
 
-    def combine(self, output, recv_topk_weights, handle, *, owner):
+    def combine(self, output, recv_topk_weights, handle, *, owner, output_unused_in_recompute=False):
         self.events.append(("combine",))
         return output
 

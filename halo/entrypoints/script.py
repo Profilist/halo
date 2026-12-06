@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import logging
+import os
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Any, NamedTuple
@@ -30,7 +31,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import env_flag, nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -44,6 +45,19 @@ from halo.runtime.process_group import init_distributed
 from halo.runtime.ranks import get_local_rank, has_process_group, is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+# Enable PyTorch's expandable CUDA caching-allocator segments before the first allocation when PYTORCH_CUDA_ALLOC_CONF
+# is unset, reclaiming ~10-15 GiB of reserved-vs-allocated fragmentation at batch-max for RecomputePlanCallback. 0 off.
+CUDA_EXPANDABLE_SEGMENTS = env_flag("HALO_CUDA_EXPANDABLE_SEGMENTS", True)
+
+
+def _configure_cuda_allocator() -> None:
+    """Apply expandable segments before CUDA allocates any tensor, unless the launch environment set its own policy."""
+    if not CUDA_EXPANDABLE_SEGMENTS or os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or not torch.cuda.is_available():
+        return
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if setter is not None:
+        setter("expandable_segments:True")
 
 
 class EarlyStopExit(SystemExit):
@@ -93,6 +107,7 @@ def parse_script_args(*dataclass_types: type) -> Any:
     TrainingArguments touches ``self.device``, which makes accelerate initialize the default group without
     ``device_id``, costing a ``new_group`` per mesh dim and leaving every barrier to infer its device."""
     configure_training_logging()
+    _configure_cuda_allocator()
     init_distributed()
     # Before the first Hub read: a follower reads only the cache its scope's main rank fills.
     verify_input_filesystem_sharing(

@@ -112,6 +112,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         routed, shared = super()._dispatch_compute_combine(latent, experts, weights, input_dtype, under=under)
         return self.fc2_latent_proj(routed), shared
 
+    def _combined_value_read_in_recompute(self) -> bool:
+        # A latent's fc2 weight gradient reads the combined rows; without a latent (Lightning) it is an Identity.
+        return not isinstance(self.fc2_latent_proj, nn.Identity)
+
     def replicated_named_params(self) -> list:
         return super().replicated_named_params() + self._submodule_named_params(
             [("fc1_latent_proj", self.fc1_latent_proj), ("fc2_latent_proj", self.fc2_latent_proj)]

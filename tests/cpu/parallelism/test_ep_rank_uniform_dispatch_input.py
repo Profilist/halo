@@ -57,7 +57,7 @@ class _RecordingTransport:
         counts = tuple(torch.bincount(recv_idx[recv_idx >= 0], minlength=LOCAL_EXPERTS).tolist())
         return recv_x, recv_idx, recv_weights, None, counts
 
-    def combine(self, x, topk_weights, _handle, *, owner):
+    def combine(self, x, topk_weights, _handle, *, owner, output_unused_in_recompute=False):
         return _Combine.apply(x, topk_weights, self, self.rows)
 
     def is_combine_input_unused(self) -> bool:
