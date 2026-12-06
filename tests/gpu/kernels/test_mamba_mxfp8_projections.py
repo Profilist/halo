@@ -183,7 +183,7 @@ def _lightning_dense(device, kind):
     if kind == "shared_expert":
         module = nemotron_modeling.NemotronHMLP(config, intermediate_size=config.moe_shared_expert_intermediate_size)
     else:
-        module = nemotron_modeling.NemotronHAttention(config, layer_idx=config.layers_block_type.index("attention"))
+        module = nemotron_modeling.NemotronHAttention(config, layer_idx=0)
     return module.to(device, torch.bfloat16), torch.randn(1, 4096, config.hidden_size, device=device).bfloat16()
 
 
