@@ -101,7 +101,9 @@ def run(ctx):
     fast_ms = _timed(_one_step)
     fast_sos_ms = _timed(lambda: sum_of_squares([p.grad for p in big]))
 
-    log(f"AdamWBF16: fast={fast_ms:.2f} ms vs base={base_ms:.2f} ms; SoS: fast={fast_sos_ms:.2f} ms vs base={base_sos_ms:.2f} ms")
+    log(
+        f"AdamWBF16: fast={fast_ms:.2f} ms vs base={base_ms:.2f} ms; SoS: fast={fast_sos_ms:.2f} ms vs base={base_sos_ms:.2f} ms"
+    )
     checks = {
         "bit_exact_with_base": not mismatches,
         "adamw_faster": fast_ms < base_ms,

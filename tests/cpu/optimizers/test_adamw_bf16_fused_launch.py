@@ -374,6 +374,8 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
 @pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
+    # The 256-tensor launch path this pins; HALO_ADAMW_FAST_KERNEL launches its own table, not through _launch_fused.
+    monkeypatch.setattr(adamw_bf16, "ADAMW_FAST_KERNEL", False)
     capability(major_minor)
     launches = []
     monkeypatch.setattr(
@@ -436,6 +438,8 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(monkeypatch, capability, deferred):
     """An EP rank whose local experts get no tokens holds no gradient, so the count moves per step. Run on sm_103;
     elsewhere every launch steps one tensor."""
+    # The 256-tensor launch path this pins; HALO_ADAMW_FAST_KERNEL launches its own table, not through _launch_fused.
+    monkeypatch.setattr(adamw_bf16, "ADAMW_FAST_KERNEL", False)
     capability((10, 3))
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     kernel = adamw_bf16._adam_bf16_sr_kernel
