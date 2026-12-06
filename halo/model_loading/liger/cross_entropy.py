@@ -19,8 +19,9 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.lowp.mxfp8_linear import input_grad_operand, mxfp8_mm, product_operand, supports_mxfp8_linear
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -39,6 +40,13 @@ _CROSS_ENTROPY_KERNEL = triton.jit(do_not_specialize=["n_non_ignore", "sum_non_i
 # The fused loss runs its head GEMMs and cross-entropy over the labelled rows only, its gradient zero elsewhere as the
 # kernel writes it; off, over every row as Liger does.
 SKIP_UNLABELLED_ROWS = env_flag("HALO_FUSED_LOSS_SKIP_UNLABELLED", True)
+# MXFP8 operands for the fused loss's head GEMMs at >= 4,096 scored rows, each weight operand quantized once a call:
+# "dx" the input gradient only, so the loss reads bf16 logits; "1" the logits too; "0" neither. The weight gradient
+# stays bf16.
+FLCE_MXFP8 = env_str("HALO_FLCE_MXFP8", "0")
+if FLCE_MXFP8 not in ("0", "dx", "1"):
+    raise ValueError(f"HALO_FLCE_MXFP8={FLCE_MXFP8!r} is not one of '0', 'dx', '1'")
+_FLCE_MXFP8_MIN_ROWS = 4096
 # The labelled rows round up to a multiple of this many, unlabelled rows filling the rest, so the head GEMMs take one of
 # the few row counts the load-time warm-up ran: a new count each step makes cuBLAS choose, and at some counts load
 # (~0.35 s once on one B200), a kernel mid-run.
@@ -216,10 +224,10 @@ def _labelled_rows_forward(
     needs_grads = input_needs_grad or weight_needs_grad
     labelled = target != ignore_index
     count = int(labelled.sum())
-    grad_input = torch.zeros_like(hidden)
     grad_weight = torch.zeros_like(weight, dtype=accum_dtype or weight.dtype) if weight_needs_grad else None
     if count == 0:
         # Nothing to score: a zero loss and accuracy, where Liger's count division gives NaN accuracy.
+        grad_input = torch.zeros_like(hidden)
         accuracy = torch.zeros((), dtype=torch.float32, device=device) if return_token_accuracy else None
         predicted = torch.full_like(target, -1) if return_predicted_tokens else None
         loss = torch.zeros((), dtype=torch.float32, device=device)
@@ -239,6 +247,11 @@ def _labelled_rows_forward(
     kept_hidden = hidden if kept is None else hidden.index_select(0, kept)
     kept_target = target.contiguous() if kept is None else target.index_select(0, kept)
     scored = rows if kept is None else padded
+    # Every row's gradient is written below when every row is scored.
+    grad_input = torch.empty_like(hidden) if kept is None and input_needs_grad else torch.zeros_like(hidden)
+    mxfp8 = FLCE_MXFP8 != "0" and scored >= _FLCE_MXFP8_MIN_ROWS and supports_mxfp8_linear(kept_hidden, weight)
+    logits_operand = product_operand(weight) if mxfp8 and FLCE_MXFP8 == "1" else None
+    grad_operand = input_grad_operand(weight) if mxfp8 and input_needs_grad else None
 
     inc_factor = triton.cdiv(vocab, chunk_mem_const * width)
     chunk_size = min(triton.next_power_of_2(triton.cdiv(scored, inc_factor)), scored)
@@ -252,7 +265,10 @@ def _labelled_rows_forward(
         end = min(start + chunk_size, scored)
         hidden_chunk = kept_hidden[start:end]
         logits_chunk = logits_storage[: end - start]
-        torch.mm(hidden_chunk, weight.t(), out=logits_chunk)
+        if logits_operand is None:
+            torch.mm(hidden_chunk, weight.t(), out=logits_chunk)
+        else:
+            mxfp8_mm(hidden_chunk, logits_operand, out=logits_chunk)
         loss_slice = loss_1d[start:end]
         _CROSS_ENTROPY_KERNEL[(end - start,)](
             X_ptr=logits_chunk,
@@ -286,11 +302,13 @@ def _labelled_rows_forward(
             num_warps=16 if is_hip() else 32,
         )
         # The kernel wrote the logits' gradient over them.
-        if input_needs_grad and kept is None:
-            torch.mm(logits_chunk, weight, out=grad_input[start:end])
+        rows_grad = grad_input[start:end] if kept is None else grad_rows[: end - start]
+        if grad_operand is not None:
+            mxfp8_mm(logits_chunk, grad_operand, out=rows_grad)
         elif input_needs_grad:
-            torch.mm(logits_chunk, weight, out=grad_rows[: end - start])
-            grad_input.index_copy_(0, kept[start:end], grad_rows[: end - start])
+            torch.mm(logits_chunk, weight, out=rows_grad)
+        if input_needs_grad and kept is not None:
+            grad_input.index_copy_(0, kept[start:end], rows_grad)
         if grad_weight is not None and grad_weight.dtype == torch.float32:
             torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out_dtype=torch.float32, out=grad_weight)
         elif grad_weight is not None:
@@ -309,8 +327,9 @@ def _labelled_rows_forward(
 
 
 def _warm_head_gemms(weight: torch.Tensor) -> None:
-    """Launch the head GEMMs :func:`_labelled_rows_forward` runs, logits, input gradient and both weight-gradient
-    accumulators, at every row count a chunk of padded labelled rows can take, then the forward itself once."""
+    """Launch the head GEMMs :func:`_labelled_rows_forward` runs, logits, input gradient (MXFP8 ones too under
+    ``HALO_FLCE_MXFP8``) and both weight-gradient accumulators, at every row count a chunk of padded labelled rows can
+    take, then the forward itself once."""
     vocab, width = weight.shape
     widest = FUSED_LOSS_CHUNK_LOGITS // vocab
     if widest < LABELLED_ROW_GRANULE:
@@ -319,10 +338,17 @@ def _warm_head_gemms(weight: torch.Tensor) -> None:
     logits = torch.zeros((widest, vocab), device=weight.device, dtype=weight.dtype)
     grad_rows = torch.empty_like(hidden)
     grad_weight, grad_weight_fp32 = torch.zeros_like(weight), torch.zeros_like(weight, dtype=torch.float32)
+    mxfp8 = FLCE_MXFP8 != "0" and supports_mxfp8_linear(hidden, weight)
+    logits_operand = product_operand(weight) if mxfp8 and FLCE_MXFP8 == "1" else None
+    grad_operand = input_grad_operand(weight) if mxfp8 else None
     with torch.no_grad():
         for rows in range(LABELLED_ROW_GRANULE, widest + 1, LABELLED_ROW_GRANULE):
             torch.mm(hidden[:rows], weight.t(), out=logits[:rows])
             torch.mm(logits[:rows], weight, out=grad_rows[:rows])
+            if logits_operand is not None:
+                mxfp8_mm(hidden[:rows], logits_operand, out=logits[:rows])
+            if grad_operand is not None:
+                mxfp8_mm(logits[:rows], grad_operand, out=grad_rows[:rows])
             torch.addmm(grad_weight, logits[:rows].t(), hidden[:rows], out=grad_weight)
             torch.addmm(
                 grad_weight_fp32, logits[:rows].t(), hidden[:rows], out_dtype=torch.float32, out=grad_weight_fp32

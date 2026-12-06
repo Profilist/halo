@@ -328,6 +328,8 @@ which Triton specializes on divisibility by 16 (and on 1), so the first step who
 compile a second binary mid-run; the patch replaces the kernel Liger launches with a copy of it that never specializes
 on the count.
 
+`HALO_FLCE_MXFP8` (default `0`) runs the head's GEMMs on MXFP8 operands through `halo/kernels/lowp/mxfp8_linear.py`'s block-scaled `torch._scaled_mm`, the weight quantized once a call, on SM100/SM103 at 4,096 scored rows or more: `dx` the input gradient only, so the loss and the head gradient keep bf16's bits, and `1` the logits too, which the loss itself reads, so its value moves by fp8's logits error. The head gradient stays a bf16 product either way. With every row scored, the input gradient is not zero-filled first, as every row is written.
+
 In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labels is not None`, so a plain
 `model.eval()` forward with labels materializes full fp32 logits: at 75k eval tokens × 155k vocabulary
 (GLM-4.7-Flash) an allocation of about 43 GiB the training step never hits.
