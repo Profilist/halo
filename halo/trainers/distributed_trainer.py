@@ -2,6 +2,7 @@
 module."""
 
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -22,6 +23,8 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.cross_entropy import PRECOMPUTE_LABELLED_COUNT, set_pending_labelled_count
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -613,6 +616,20 @@ class DistributedTrainerMixin(
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
+
+    def _prepare_inputs(self, inputs):
+        """Count labelled target tokens on CPU before H2D transfer so fused cross-entropy avoids a mid-forward sync."""
+        if (
+            PRECOMPUTE_LABELLED_COUNT
+            and isinstance(inputs, Mapping)
+            and not self.parallelism_config.is_cp_mode
+            and self.parallelism_config.pp_size <= 1
+        ):
+            labels = inputs.get("labels")
+            if isinstance(labels, torch.Tensor) and labels.device.type == "cpu" and labels.ndim == 2 and labels.shape[1] > 1:
+                shifted = labels[:, 1:]
+                set_pending_labelled_count(shifted.numel(), int((shifted != LABEL_IGNORE_INDEX).sum()))
+        return super()._prepare_inputs(inputs)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a

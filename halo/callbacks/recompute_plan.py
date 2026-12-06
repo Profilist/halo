@@ -15,6 +15,7 @@ from transformers import TrainerCallback
 from halo.callbacks.gradient_checkpointing_plan import CUDA_MEMORY, MEASURE_STEP, RESERVED_RATIO_SCALE, MemoryReader
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_positive_int
 from halo.models.attention.fa4_output_keep import install_fa4_output_keep
 from halo.models.gradient_checkpointing import LayerRecompute, RecomputeReading, layer_recompute
 from halo.models.gradient_checkpointing_plan import plan_layers
@@ -43,6 +44,10 @@ from halo.runtime.consensus import (
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
+
+# After the second-round plan settles, check world memory headroom every N steps (rank-uniform by step index) instead
+# of calling cuMemGetInfo + NCCL all-reduce + host sync on every step. 1 checks every step.
+RECOMPUTE_CHECK_INTERVAL = env_positive_int("HALO_RECOMPUTE_CHECK_INTERVAL", 8)
 
 _GIB = 2**30
 
@@ -261,9 +266,11 @@ class RecomputePlanCallback(TrainerCallback):
             )
 
     def _check(self, step: int) -> None:
-        """COLLECTIVE: one all-reduce at the end of every planned step; every rank drops the plan the first time any
-        rank reserved into the margin's last half, logged then and at the first check. The first check that holds runs
-        the second round."""
+        """COLLECTIVE: check memory headroom across ranks; every rank drops the plan the first time any rank reserves
+        into the margin's last half. Once the second round completes, steady-state checks run every
+        :data:`RECOMPUTE_CHECK_INTERVAL` steps so cuMemGetInfo and NCCL all-reduce stay off the critical path."""
+        if self._checked and self._first_round is None and step > 5 and step % RECOMPUTE_CHECK_INTERVAL != 0:
+            return
         reserved, non_torch, allocated = rank_max(
             [self.reader.reserved_peak(), self.reader.non_torch(), self.reader.peak()]
         )

@@ -256,7 +256,14 @@ def single_row_varlen_kwargs(batch: Mapping[str, Any]) -> dict[str, torch.Tensor
         return {}
     if position_ids is not None and positions_restart(position_ids):
         return {}
-    return segment_marker_kwargs(torch.arange(input_ids.shape[1]).unsqueeze(0), SegmentMarkers(cu_seq_lens=True))
+    length = int(input_ids.shape[1])
+    cu_seq_lens = torch.tensor([0, length], dtype=torch.int32)
+    return {
+        "cu_seq_lens_q": cu_seq_lens,
+        "cu_seq_lens_k": cu_seq_lens,
+        "max_length_q": length,
+        "max_length_k": length,
+    }
 
 
 def packed_row_segment_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -> dict[str, torch.Tensor | int]:
