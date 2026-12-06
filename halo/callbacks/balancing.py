@@ -5,8 +5,9 @@ import logging
 import torch
 import torch.distributed as dist
 
-from halo.callbacks.moe_metrics import MoELoadMetricsBase, compute_moe_load_metrics
+from halo.callbacks.moe_metrics import MoELoadMetricsBase
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.models.introspection.config_access import (
     config_model_types,
     get_config_field,
@@ -328,6 +329,12 @@ def _expert_load_counter(router) -> torch.Tensor:
     return counter
 
 
+# The step end reads nothing from the device: the moe/* summary is read when logged, and the callback runs ahead of the
+# efficiency callback's read, so its kernels queue behind the optimizer instead of after an idle wait (on); 0 reads the
+# summary at the step end.
+DEFERRED_READS = env_flag("HALO_BALANCING_DEFERRED_READS", True)
+
+
 class BalancingBiasCallback(MoELoadMetricsBase):
     """DeepSeek-V3 bias update after every optimizer step: ``b_i <- b_i + update_rate * sign(mean - count_i)``. The
     bias adds to detached top-k scores, so gradients flow through the unbiased gate. ``expert_load_counter`` is a plain
@@ -386,7 +393,9 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = list(iter_balancing_routers(model))
+        if getattr(self, "_routers_of", None) is not model:
+            self._routers, self._routers_of = list(iter_balancing_routers(model)), model
+        routers = self._routers
         if not routers:
             return
 
@@ -413,7 +422,9 @@ class BalancingBiasCallback(MoELoadMetricsBase):
 
         # The summary ends in a host sync only on_log consumes, so it runs on logged steps only (a rank-uniform gate).
         if self._first_log or state.global_step % self.log_every_n_steps == 0:
-            self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
+            self._pending_counts = counters
+            if self._first_log or not DEFERRED_READS:
+                self.on_log(args, state, control)
 
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
@@ -423,9 +434,9 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             if self.exclude_last_slot:
                 router.balancing_biases[:-1].add_(upd)
                 router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-            else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+        if not self.exclude_last_slot:
+            torch._foreach_add_([router.balancing_biases for router in routers], list(update.unbind(0)))
+        torch._foreach_zero_([router.expert_load_counter for router in routers])
 
         if self._first_log:
             if is_global_main_process():

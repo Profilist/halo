@@ -299,7 +299,7 @@
     "log INFO Enabled bias-update balancing on 1 EP MoE layers.",
     "all_reduce SUM int64[1] world",
     "all_reduce MAX int64[1] world",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe native slot / bias_update / policy_gradient_loss=False / syncs_to_external_generator=True": [
@@ -314,7 +314,7 @@
     "log INFO Enabled bias-update balancing on 1 EP MoE layers.",
     "all_reduce SUM int64[1] world",
     "all_reduce MAX int64[1] world",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe native slot / bias_update / policy_gradient_loss=True / syncs_to_external_generator=True": [
@@ -464,7 +464,7 @@
     "all_reduce SUM int64[1] world",
     "all_reduce SUM int64[1] world",
     "log WARNING moe_balancing=bias_update_transient \u2014 the routing bias on _TransientLayer steers TRAINING-TIME routing only: it is a plain attribute no checkpoint, export or weight-sync carries (resume rides the router_balancing_biases.pt sidecar). Every exported checkpoint serves without it \u2014 near-tied top-k picks flip between trainer and server, and serving-time expert load reverts to the raw gate's.",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe transient / bias_update_transient / policy_gradient_loss=False / syncs_to_external_generator=True": [
@@ -480,7 +480,7 @@
     "all_reduce SUM int64[1] world",
     "all_reduce SUM int64[1] world",
     "log WARNING moe_balancing=bias_update_transient \u2014 the routing bias on _TransientLayer steers TRAINING-TIME routing only: it is a plain attribute no checkpoint, export or weight-sync carries (resume rides the router_balancing_biases.pt sidecar). Every exported checkpoint serves without it \u2014 near-tied top-k picks flip between trainer and server, and serving-time expert load reverts to the raw gate's.",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': False, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe transient / bias_update_transient / policy_gradient_loss=True / syncs_to_external_generator=True": [
@@ -513,7 +513,7 @@
     "all_gather_object object[2] world",
     "all_reduce SUM int64[1] world",
     "all_reduce MAX int64[1] world",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe native router / auto / policy_gradient_loss=False / syncs_to_external_generator=True": [
@@ -526,7 +526,7 @@
     "all_gather_object object[2] world",
     "all_reduce SUM int64[1] world",
     "all_reduce MAX int64[1] world",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe native router / auto / policy_gradient_loss=True / syncs_to_external_generator=True": [
@@ -563,7 +563,7 @@
     "all_gather_object object[2] world",
     "all_reduce SUM int64[1] world",
     "all_reduce MAX int64[1] world",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe native router / bias_update / policy_gradient_loss=False / syncs_to_external_generator=True": [
@@ -576,7 +576,7 @@
     "all_gather_object object[2] world",
     "all_reduce SUM int64[1] world",
     "all_reduce MAX int64[1] world",
-    "roster ['ParameterStatsCallback', '_GenerateStandIn', 'EfficiencyCallback', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\"]",
+    "roster ['ParameterStatsCallback', '_GenerateStandIn', \"BalancingBiasCallback {'update_rate': 0.001, 'exclude_last_slot': True, 'log_every_n_steps': 5}\", 'EfficiencyCallback']",
     "config output_router_logits=False router_aux_loss_coef=0.0 forced_off=True"
   ],
   "moe native router / bias_update / policy_gradient_loss=True / syncs_to_external_generator=True": [

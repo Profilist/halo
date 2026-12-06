@@ -78,6 +78,30 @@ def test_metric_summary_derives_on_the_first_step_and_every_nth():
     assert slot0_bias == pytest.approx([1e-3 * k for k in range(1, 8)])
 
 
+def test_deferred_reads_log_and_update_as_the_step_end_reads(monkeypatch):
+    """``HALO_BALANCING_DEFERRED_READS``: over several routers and steps, the biases and the logged ``moe/*`` match the
+    step-end read bit for bit; deferred, a step end leaves the summary to its on_log."""
+    runs = {}
+    for deferred in (False, True):
+        monkeypatch.setattr(balancing, "DEFERRED_READS", deferred)
+        model = _Model([_Router(counts=[1, 2, 3, 4]), _Router(counts=[4, 0, 7, 1])])
+        callback, logged = BalancingBiasCallback(), []
+        for step in range(1, 4):
+            for router, counts in zip(
+                model.routers, ([1.0, 2.0, 3.0, 4.0], [4.0, float(step), 7.0, 1.0]), strict=True
+            ):
+                router.expert_load_counter = torch.tensor(counts)
+            callback.on_step_end(args=None, state=SimpleNamespace(global_step=step), control=None, model=model)
+            if deferred and step > 1:
+                assert not callback._pending and callback._pending_counts is not None
+            logs: dict = {}
+            callback.on_log(args=None, state=None, control=None, logs=logs)
+            logged.append(logs)
+        runs[deferred] = ([router.balancing_biases.clone() for router in model.routers], logged)
+    assert all(torch.equal(a, b) for a, b in zip(runs[False][0], runs[True][0], strict=True))
+    assert runs[False][1] == runs[True][1]
+
+
 def test_missing_counter_is_created_at_the_bias_width():
     router = _Router(counts=None, num_experts=5)
     _step(BalancingBiasCallback(), _Model([router]))

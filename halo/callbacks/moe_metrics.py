@@ -173,6 +173,8 @@ class MoELoadMetricsBase(TrainerCallback):
         self.reduce_group: dist.ProcessGroup | None = None
         self._first_log = True
         self._pending: dict[str, float] = {}
+        # A step's reduced counters whose summary the next on_log reads.
+        self._pending_counts: torch.Tensor | None = None
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
         self._first_counted_step: int | None = None
@@ -188,6 +190,9 @@ class MoELoadMetricsBase(TrainerCallback):
         self._layer_passes = passes if any(count > 1 for count in passes) else None
 
     def on_log(self, args, state, control, logs=None, **kwargs):
+        if self._pending_counts is not None:
+            self._pending = compute_moe_load_metrics(self._pending_counts, exclude_last_slot=self.exclude_last_slot)
+            self._pending_counts = None
         if logs is not None and self._pending:
             logs.update(self._pending)
             self._pending = {}
@@ -199,6 +204,14 @@ class MoELoadMetricsBase(TrainerCallback):
             self._first_counted_step = int(global_step)
         if len(self._run_counts) < len(per_layer):
             self._run_counts.extend([None] * (len(per_layer) - len(self._run_counts)))
+        if (
+            per_layer
+            and len(self._run_counts) == len(per_layer)
+            and all(t is not None for t in (*per_layer, *self._run_counts))
+        ):
+            # One round and cast for every layer, and one add: the same integers as the loop.
+            torch._foreach_add_(self._run_counts, list(torch.stack(per_layer).detach().round().to(torch.int64)))
+            return
         for position, counts in enumerate(per_layer):
             if counts is None:
                 continue
