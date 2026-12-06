@@ -43,7 +43,7 @@ from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE
-from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers, ep_claimed_blocks
 from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
@@ -641,6 +641,21 @@ def test_a_frozen_norm_adds_no_term(deepep_autograd):
     frozen.sum().backward()
     assert layer.experts.post_expert_norm.weight.grad is None
     assert "hook:experts.post_expert_norm.weight" not in log and "combine_backward" in log
+
+
+def test_the_shared_expert_runs_under_the_combine_past_the_latent_projections(monkeypatch):
+    """From 8,192 tokens per rank the base layer runs the shared expert under DeepEP's combine and hands the routed path
+    an ``under``: the routed output still passes the post projection, and the shared one comes back beside it."""
+    layer = stubbed_rank_ep_layer(EPMuseSparkMoELayer, _block(), world_size=2, ep_size=2, rank=0, grouped=False)
+
+    def combined(_layer, latent, _experts, _weights, _dtype, under=None):
+        return (latent, under()) if under is not None else latent
+
+    monkeypatch.setattr(EPMoELayerBase, "_dispatch_compute_combine", combined)
+    flat, shared = _tokens().flatten(0, -2), torch.ones(1)
+    routed, under = layer._dispatch_compute_combine(flat, None, None, flat.dtype, under=lambda: shared)
+    assert under is shared
+    assert torch.equal(routed, layer._dispatch_compute_combine(flat, None, None, flat.dtype))
 
 
 def test_every_trainable_parameter_has_a_gradient_sync():
