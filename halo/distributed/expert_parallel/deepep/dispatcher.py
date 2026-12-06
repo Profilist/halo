@@ -21,7 +21,13 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP, EP_OVERLAP_MIN_TOKENS, EP_WGRAD_OVERLAP
+from halo.distributed.expert_parallel.deepep.settings import (
+    EP_CAPACITY_DEDUP,
+    EP_MXFP8_DISPATCH,
+    EP_MXFP8_DISPATCH_MIN_TOKENS,
+    EP_OVERLAP_MIN_TOKENS,
+    EP_WGRAD_OVERLAP,
+)
 from halo.kernels.deferred_weight_grads import open_weight_grad_window, take_deferred_weight_grads
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
@@ -131,13 +137,15 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     """DeepEP dispatch; its backward is a combine. The handle and receive counts pass through as non-tensor outputs."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, sync_free):
+    def forward(
+        ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, sync_free, mxfp8
+    ):
         x = x.contiguous()
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
-            x, topk_idx, topk_weights, sync_free=sync_free
+            x, topk_idx, topk_weights, sync_free=sync_free, mxfp8=mxfp8
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -147,7 +155,7 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle, grad_recv_counts):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None
+        return grad_x, None, grad_topk_weights, None, None, None
 
 
 class DeepEPCombineFunction(torch.autograd.Function):
@@ -275,12 +283,14 @@ class DeepEPDispatcher:
         *,
         owner: nn.Module,
         sync_free: bool = False,
+        mxfp8: bool = False,
     ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
         DeepEP dispatch invalidates the original backward's handle and corrupts every gradient. ``sync_free``: see
-        :meth:`DeepEPBackend.dispatch_forward`."""
+        :meth:`DeepEPBackend.dispatch_forward`. ``mxfp8``, a layer whose experts take MXFP8 operands, sends the rows as
+        MXFP8 where :meth:`dispatches_mxfp8` says so."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -304,9 +314,10 @@ class DeepEPDispatcher:
                 slot["handle"],
             )
             return (*replayed, slot["recv_counts"])
-        self.agree_dispatch(x.shape[0], topk_idx.shape[1])
+        agreed = self.agree_dispatch(x.shape[0], topk_idx.shape[1])
+        mxfp8 = mxfp8 and self.dispatches_mxfp8(agreed, sync_free=sync_free)
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
-            x, topk_idx, topk_weights, self, sync_free
+            x, topk_idx, topk_weights, self, sync_free, mxfp8
         )
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
@@ -319,6 +330,18 @@ class DeepEPDispatcher:
                 recv_counts=recv_counts,
             )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
+
+    def dispatches_mxfp8(self, agreed: AgreedDispatch, *, sync_free: bool) -> bool:
+        """Whether a dispatch of a layer whose experts take MXFP8 operands sends MXFP8 rows: under
+        ``HALO_EP_MXFP8_DISPATCH``, on a backend that carries them, off the sync-free path, and where the group agreed
+        on at least ``HALO_EP_MXFP8_DISPATCH_MIN_TOKENS`` tokens per rank. Every input is the group's own agreement, so
+        every rank answers alike."""
+        return (
+            EP_MXFP8_DISPATCH
+            and self.backend.SUPPORTS_MXFP8_DISPATCH
+            and not sync_free
+            and agreed.capacity >= EP_MXFP8_DISPATCH_MIN_TOKENS
+        )
 
     def agree_dispatch(
         self, num_tokens: int, num_topk: int, *, call_digest: Callable[[], int] | None = None

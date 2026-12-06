@@ -404,7 +404,7 @@ class EPMoELayerBase(
         sync_free = self._agree_sync_free(flat.shape[0], experts.shape[1])
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self, sync_free=sync_free
+                flat, experts, weights, owner=self, sync_free=sync_free, mxfp8=self._quack_expert_mxfp8
             )
 
         with self._perf("ep.expert_compute"):

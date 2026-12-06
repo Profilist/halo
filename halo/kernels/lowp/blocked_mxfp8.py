@@ -1,7 +1,8 @@
 """MXFP8 operands for quack's block-scaled SM100 GEMMs: e4m3 values with one e8m0 scale per 32 elements of the
 contraction axis, the scales written straight into quack's blocked ``(…, 32, 4, 4)`` layout, per group or as the one
-M-padded buffer of a varlen-M GEMM (group ``b``'s rows from 128-row tile ``cu[b] // 128 + b``). Scales round up to a
-power of two (OCP MX ``rceil``), so a block's largest value never saturates, as quack's ``to_mx`` and cuBLAS do."""
+M-padded buffer of a varlen-M GEMM (group ``b``'s rows from 128-row tile ``cu[b] // 128 + b``), or packed four to an
+int32 per row as DeepEP carries them. Scales round up to a power of two (OCP MX ``rceil``), so a block's largest value
+never saturates, as quack's ``to_mx`` and cuBLAS do."""
 
 from __future__ import annotations
 
@@ -74,12 +75,14 @@ def _mxfp8_rows_kernel(
     GROUPS_P2: tl.constexpr,
     VARLEN: tl.constexpr,
     GATHER: tl.constexpr,
+    PACKED: tl.constexpr,
     BLOCK_M: tl.constexpr,
     FMAX: tl.constexpr,
 ):
     """One program: ``BLOCK_M`` output rows by one 128-column atom column. Output row ``s`` reads ``x[rows[s]]`` (or
     ``x[s]``) and lands in its group's tiles: varlen (``cu``) or ``group_rows`` rows a group at ``group_tiles`` tiles a
-    group. Varlen rows at or past ``cu[GROUPS]`` are padding and left unwritten."""
+    group; or, ``PACKED``, its four scales as int32 ``rk * s + k_block`` of a row-major ``[S, rk]`` table. Varlen rows at
+    or past ``cu[GROUPS]`` are padding and left unwritten."""
     pid_k = tl.program_id(1)
     s = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     limit = S
@@ -96,18 +99,39 @@ def _mxfp8_rows_kernel(
     q = tl.reshape(_e4m3(blocks, biased[:, :, None], FMAX), (BLOCK_M, 128))
     tl.store(q_ptr + s[:, None] * K + cols[None, :], q, mask=valid[:, None] & col_ok[None, :])
 
-    if VARLEN:
+    if PACKED:
+        words = s * rk + pid_k
+    elif VARLEN:
         ends = tl.load(cu_ptr + 1 + tl.arange(0, GROUPS_P2), mask=tl.arange(0, GROUPS_P2) < GROUPS, other=2**31 - 1)
         group = tl.sum((ends.to(tl.int64)[None, :] <= s[:, None]).to(tl.int64), axis=1)
         start = tl.load(cu_ptr + group, mask=valid, other=0).to(tl.int64)
         local = s - start
-        tile = start // 128 + group + local // 128
+        words = _atom_word(start // 128 + group + local // 128, rk, pid_k, local)
     else:
         group = s // group_rows
         local = s - group * group_rows
-        tile = group * group_tiles + local // 128
-    words = _atom_word(tile, rk, pid_k, local)
+        words = _atom_word(group * group_tiles + local // 128, rk, pid_k, local)
     tl.store(sf_ptr + words, _packed_scales(biased, pid_k, K), mask=valid)
+
+
+@triton.jit(do_not_specialize=["S"])
+def _mxfp8_dequant_kernel(q_ptr, packs_ptr, out_ptr, out_stride, S, K, rk, BLOCK_M: tl.constexpr):
+    """One program: ``BLOCK_M`` rows by one 128-column atom column of ``out = q * 2^(e - 127)``, ``e`` the row's four
+    packed scales of that column, in bf16, into rows ``out_stride`` wide whose columns past ``K`` are zero. Exact: an
+    e4m3 value times a power of two is a bf16."""
+    pid_k = tl.program_id(1)
+    s = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_ok = s < S
+    cols = pid_k * 128 + tl.arange(0, 128)
+    col_ok = cols < K
+    q = tl.load(q_ptr + s[:, None] * K + cols[None, :], mask=row_ok[:, None] & col_ok[None, :], other=0.0)
+    packs = tl.load(packs_ptr + s * rk + pid_k, mask=row_ok & (pid_k < rk), other=0)
+    biased = (packs[:, None] >> (8 * tl.arange(0, 4))[None, :]) & 0xFF
+    scales = pow2(tl.minimum(tl.maximum(biased - 127, -127), 127))
+    values = tl.reshape(q.to(tl.float32), (BLOCK_M, 4, 32)) * scales[:, :, None]
+    values = tl.where(col_ok[None, :], tl.reshape(values, (BLOCK_M, 128)), 0.0)
+    out_mask = row_ok[:, None] & (cols < out_stride)[None, :]
+    tl.store(out_ptr + s[:, None] * out_stride + cols[None, :], values.to(tl.bfloat16), mask=out_mask)
 
 
 @triton.jit(do_not_specialize=["rn", "rk"])
@@ -144,6 +168,8 @@ def varlen_scale_tiles(rows: int, groups: int) -> int:
 
 
 def _scale_buffer(lead: int, tiles: int, k: int, device: torch.device) -> torch.Tensor:
+    """Unwritten: the bytes no kernel writes (a group's M tail, a weight's N tail, the K tail of scales a GEMM epilogue
+    writes) feed only output rows and columns the stores drop, or MMA instructions quack skips on an MXFP8 K tail."""
     shape = (lead, tiles, _atoms(k, MX_BLOCK * _ATOM_COLS), 32, 4, 4)
     return torch.empty(shape, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
 
@@ -159,17 +185,25 @@ def quantize_rows(
     *,
     rows: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
+    packed: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """MXFP8 rows along ``x``'s last axis, for a GEMM operand that contracts over it: ``(q [S, K] e4m3, scales)``.
     ``rows`` (int32 ``[S]``) gathers ``x[rows]``; ``cu_seqlens`` (int32 ``[G + 1]``) lays the scales out as a varlen-M
     GEMM's one padded ``(1, tiles, rk, 32, 4, 4)`` buffer, where rows past ``cu_seqlens[-1]`` stay unwritten; without
-    it, one dense group. ``x``: ``[R, K]``, unit last stride, ``K % 32 == 0``."""
+    it, one dense group; ``packed`` instead gives each row's scales as int32 ``[S, ceil(K / 128)]``, four to a word in
+    the order quack's blocked layout stores them (:func:`dequantize_rows` reads them back). ``x``: ``[R, K]``, unit last
+    stride, ``K % 32 == 0``."""
     if x.stride(-1) != 1 or x.shape[-1] % MX_BLOCK:
         raise ValueError(f"quantize_rows takes [R, K] rows with a unit last stride and K % 32 == 0, got {x.shape}.")
+    if packed and cu_seqlens is not None:
+        raise ValueError("quantize_rows packs a row's scales or lays them out for varlen groups, not both.")
     total, width = (rows.shape[0] if rows is not None else x.shape[0]), x.shape[-1]
     groups = 1 if cu_seqlens is None else cu_seqlens.shape[0] - 1
     q = torch.empty((total, width), dtype=torch.float8_e4m3fn, device=x.device)
-    scales = varlen_scales(total, groups, width, x.device)
+    if packed:
+        scales = torch.empty((total, _atoms(width, MX_BLOCK * _ATOM_COLS)), dtype=torch.int32, device=x.device)
+    else:
+        scales = varlen_scales(total, groups, width, x.device)
     if total:
         grid = (triton.cdiv(total, _ROWS_PER_PROGRAM), triton.cdiv(width, 128))
         _mxfp8_rows_kernel[grid](
@@ -181,18 +215,33 @@ def quantize_rows(
             scales.view(torch.int32),
             total,
             width,
-            scales.shape[2],
+            scales.shape[1] if packed else scales.shape[2],
             max(total, 1),
             0,
             GROUPS=groups,
             GROUPS_P2=triton.next_power_of_2(groups),
             VARLEN=cu_seqlens is not None,
             GATHER=rows is not None,
+            PACKED=packed,
             BLOCK_M=_ROWS_PER_PROGRAM,
             FMAX=E4M3_MAX,
             num_warps=_NUM_WARPS,
         )
     return q, scales
+
+
+def dequantize_rows(q: torch.Tensor, packs: torch.Tensor, width: int | None = None) -> torch.Tensor:
+    """bf16 rows of ``q [R, K]`` e4m3 under ``packs [R, ceil(K / 128)]``, :func:`quantize_rows` ``packed`` scales, laid
+    ``width`` columns wide (``K`` by default) with the columns past ``K`` zero; the caller views ``[:, :K]``."""
+    total, k = q.shape
+    width = k if width is None else width
+    out = torch.empty((total, width), dtype=torch.bfloat16, device=q.device)
+    if total:
+        grid = (triton.cdiv(total, _ROWS_PER_PROGRAM), triton.cdiv(width, 128))
+        _mxfp8_dequant_kernel[grid](
+            q, packs, out, width, total, k, packs.shape[1], BLOCK_M=_ROWS_PER_PROGRAM, num_warps=_NUM_WARPS
+        )
+    return out
 
 
 def quantize_weights(w: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -225,6 +274,7 @@ def quantize_weights(w: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Ten
             GROUPS_P2=1,
             VARLEN=False,
             GATHER=False,
+            PACKED=False,
             BLOCK_M=_ROWS_PER_PROGRAM,
             FMAX=E4M3_MAX,
             num_warps=_NUM_WARPS,
