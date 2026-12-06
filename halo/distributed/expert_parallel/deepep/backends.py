@@ -31,10 +31,12 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_COMBINE_NUM_SMS,
     DEEPEP_DEFAULT_GPU_TIMEOUT_S,
     DEEPEP_DEFAULT_INTERNODE_NUM_SMS,
+    DEEPEP_DISPATCH_NUM_SMS,
     DEEPEP_GPU_TIMEOUT_S,
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_UNPADDED_DISPATCH,
 )
 from halo.hardware import current_device
 from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, quantize_rows
@@ -347,6 +349,7 @@ class _ElasticBackend(DeepEPBackend):
         # The forward combine's and its backward's SMs: no routed-expert compute runs beside those two transfers.
         self._combine_num_sms = 0
         self._combine_grad_num_sms = 0
+        self._dispatch_num_sms = 0
         # This forward's agreement: the capacity, which bounds a sync-free receive tighter than the arena's headroom
         # does, whether every rank of the group dispatches the same tokens, and the call digest they all sent.
         self._capacity_needed = 0
@@ -387,6 +390,7 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
         self._combine_num_sms = self._lone_pass_num_sms(DEEPEP_COMBINE_NUM_SMS)
         self._combine_grad_num_sms = self._lone_pass_num_sms(DEEPEP_COMBINE_GRAD_NUM_SMS)
+        self._dispatch_num_sms = self._lone_pass_num_sms(DEEPEP_DISPATCH_NUM_SMS)
         if built:
             self._log_built(self._arena.capacity, deterministic)
             if self._needs_pad:
@@ -458,8 +462,9 @@ class _ElasticBackend(DeepEPBackend):
         det_info = ", deterministic dispatch" if deterministic else ""
         logger.info(
             f"DeepEP ElasticBuffer ({mode}, {scope}): ep_size={d.ep_size}, hidden={d.hidden_dim}"
-            f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms} (combine "
-            f"{self._combine_num_sms}, its backward {self._combine_grad_num_sms}){tp_info}"
+            f"{pad_info}, num_max_tokens_per_rank={capacity}, num_sms={self._resolved_num_sms} (dispatch "
+            f"{self._dispatch_num_sms}, combine {self._combine_num_sms}, its backward {self._combine_grad_num_sms})"
+            f"{tp_info}"
             f"{det_info}"
         )
 
@@ -467,7 +472,7 @@ class _ElasticBackend(DeepEPBackend):
         if mxfp8 and sync_free:
             raise ValueError("The MXFP8 dispatch runs where the receive counts reach the host, not sync-free.")
         # MXFP8 rows ride unpadded: H e4m3 bytes plus H / 32 scales packed four to an int32 are 16-byte aligned.
-        payload = quantize_rows(x.contiguous(), packed=True) if mxfp8 else self._pad(x)
+        payload = quantize_rows(x.contiguous(), packed=True) if mxfp8 else x if EP_UNPADDED_DISPATCH else self._pad(x)
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
             payload,
             topk_idx=topk_idx,
@@ -475,7 +480,7 @@ class _ElasticBackend(DeepEPBackend):
             num_experts=self._d.num_experts,
             # Every rank of the group passes the same value: the agreed capacity, or the arena's.
             num_max_tokens_per_rank=self._capacity_needed if sync_free else self._arena.capacity,
-            num_sms=self._resolved_num_sms,
+            num_sms=self._dispatch_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             do_cpu_sync=not sync_free,
         )
@@ -510,6 +515,8 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_recv_x),
             handle=handle,
             topk_weights=grad_recv_topk_weights,
+            # Explicit: the handle carries the forward dispatch's count, and this pass shares the SMs with `under`.
+            num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             async_with_compute_stream=under is not None,
         )
@@ -557,7 +564,7 @@ class _ElasticBackend(DeepEPBackend):
     def _combine_backward(self, grad_combined_x, handle, *, overlapped: bool):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, event = self.buffer.dispatch(
-            self._pad(grad_combined_x),
+            grad_combined_x if EP_UNPADDED_DISPATCH else self._pad(grad_combined_x),
             handle=handle,
             num_sms=self._combine_grad_num_sms,
             num_qps=DEEPEP_NUM_QPS,

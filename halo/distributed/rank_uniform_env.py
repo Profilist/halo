@@ -13,10 +13,12 @@ from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_
 from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_COMBINE_GRAD_NUM_SMS,
     DEEPEP_COMBINE_NUM_SMS,
+    DEEPEP_DISPATCH_NUM_SMS,
     DEEPEP_GPU_TIMEOUT_S,
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_UNPADDED_DISPATCH,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB, GRAD_HOOK_ASYNC, GRAD_HOOK_BUCKETS
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
@@ -42,6 +44,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_COMBINE_NUM_SMS": DEEPEP_COMBINE_NUM_SMS,
         "HALO_DEEPEP_COMBINE_GRAD_NUM_SMS": DEEPEP_COMBINE_GRAD_NUM_SMS,
+        "HALO_DEEPEP_DISPATCH_NUM_SMS": DEEPEP_DISPATCH_NUM_SMS,
+        "HALO_EP_UNPADDED_DISPATCH": EP_UNPADDED_DISPATCH,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
         # In the operator's unit, so a divergence message names a value they can grep for.
