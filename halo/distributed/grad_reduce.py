@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 
 from halo.env import env_flag, env_positive_int
+from halo.kernels.hook_casts import take_into
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.runtime.collectives import collective_device
 
@@ -28,6 +29,11 @@ GRAD_HOOK_BUCKETS = env_flag("HALO_GRAD_HOOK_BUCKETS", True)
 GRAD_HOOK_ASYNC = env_flag("HALO_GRAD_HOOK_ASYNC", True)
 # Hook buckets reducing while the next one fills: the hooks hold at most two buckets' worth beyond the gradients.
 HOOK_BUCKETS_IN_FLIGHT = 1
+# An fp32 hook bucket takes a bf16 gradient in one Triton pass, and writes its reduced value back by a cast copy where
+# nothing accumulated into the gradient since its take, in place of torch's unvectorized casting copy and mixed-dtype
+# add. The same values (a zero gradient plus x is x; the copy keeps the sign of a -0.0 the add would make +0.0) (on);
+# 0 keeps torch's.
+GRAD_HOOK_FUSED = env_flag("HALO_GRAD_HOOK_FUSED", True)
 
 # The all-reduces started inside the running backward and finished as it ends, oldest first.
 _pending_grads: list[_PendingGrad] = []
@@ -38,6 +44,8 @@ _reducing_buckets: list[_HookBucket] = []
 # Elements the hooks took per key since the last finish, and in the window before it, which sizes the next window's
 # buckets: a window's hooked gradients are the same from step to step.
 _window_numel: dict[tuple, int] = defaultdict(int)
+# The gradients a fused take zeroed and nothing has written since, by id: their add-back is a copy.
+_zeroed: set[int] = set()
 _last_window_numel: dict[tuple, int] = {}
 # Open deferred_grad_reductions() contexts: inside one, a backward's end leaves its hook reduces in flight.
 _deferring = 0
@@ -86,8 +94,13 @@ class _HookBucket:
                 self.flat.record_stream(self.home)
 
     def take(self, grad: torch.Tensor) -> None:
-        self.flat[self.used : self.used + grad.numel()].view(grad.shape).copy_(grad)
-        grad.zero_()
+        slot = self.flat[self.used : self.used + grad.numel()]
+        if GRAD_HOOK_FUSED and slot.is_cuda and grad.dtype == torch.bfloat16 and grad.is_contiguous():
+            take_into(grad, slot)
+            _zeroed.add(id(grad))
+        else:
+            slot.view(grad.shape).copy_(grad)
+            grad.zero_()
         self.grads.append((grad, self.used))
         self.used += grad.numel()
         if self.home is not None:
@@ -113,7 +126,12 @@ class _HookBucket:
             if divisor is not None:
                 reduced.div_(divisor)
             for grad, offset in self.grads:
-                grad.add_(reduced[offset : offset + grad.numel()].view(grad.shape))
+                part = reduced[offset : offset + grad.numel()].view(grad.shape)
+                if id(grad) in _zeroed:
+                    _zeroed.discard(id(grad))
+                    grad.copy_(part)
+                else:
+                    grad.add_(part)
 
     def _on_home(self):
         return torch.cuda.stream(self.home) if self.home is not None else contextlib.nullcontext()
@@ -178,6 +196,7 @@ def _drop_hook_buckets() -> None:
     _filling_buckets.clear()
     _reducing_buckets.clear()
     _window_numel.clear()
+    _zeroed.clear()
 
 
 def _take_into_bucket(grad: torch.Tensor, op, divisor: float | None, group, fp32: bool) -> None:
