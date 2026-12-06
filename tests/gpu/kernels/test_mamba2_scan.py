@@ -34,7 +34,7 @@ _HEAD_DIM_32 = (32, 32, 4, 128)
 # States the Triton kernels take and the group kernels, which take only state 128, do not: the narrowest, one under 128
 # and the widest.
 _OTHER_STATES = (16, 64, 256)
-_GROUP_KERNELS = ("group_chunk_out", "persistent_chunk_out", "group_dx_dcb", "group_dcb", "group_dc_db")
+_GROUP_KERNELS = ("persistent_chunk_out", "group_dx_dcb", "group_dc_db")
 # The paths Nemotron-H does not take: fp16, no D, no dt_bias, raw time steps clamped on both sides.
 _BARE = {"dtype": torch.float16, "bare": True, "softplus": False, "dt_limit": (0.01, 0.5)}
 # (batch, length, chunk): inside one chunk, on and off chunk edges, several rows, a row of chunks, chunk 64.
@@ -181,6 +181,10 @@ def test_the_warm_up_covers_every_band(device) -> None:
     )
 
 
+def _refuse(name, *arguments, **options):
+    raise AssertionError(f"took {name}")
+
+
 def _walk_spy(walks):
     stock = mamba2_scan.walk_chunk_states
 
@@ -193,7 +197,7 @@ def _walk_spy(walks):
 
 def _walk_and_base(device, run):
     """``run()`` with the state walk on, storing fp32 states, and off: both results, the walk taken exactly when on,
-    on SM100/SM103."""
+    on SM100/SM103, and the Gluon output and dC/dB kernels, which take no fp32 states, never."""
     blackwell = torch.cuda.get_device_capability(device)[0] == 10
     results = {}
     for enabled in (True, False):
@@ -201,6 +205,8 @@ def _walk_and_base(device, run):
         with (
             patch.object(mamba2_state_walk, "_ENABLED", enabled),
             patch.object(mamba2_state_walk, "_COMPACT_STATES", False),
+            patch.object(mamba2_scan, "persistent_chunk_out", functools.partial(_refuse, "persistent_chunk_out")),
+            patch.object(mamba2_scan, "group_dc_db", functools.partial(_refuse, "group_dc_db")),
             _walk_spy(walks),
         ):
             results[enabled] = run()
@@ -228,9 +234,11 @@ def test_compact_states_keep_the_exact_gradients(
     device, geometry, batch, length, initial: bool, dtype=torch.bfloat16, decays=None
 ) -> None:
     """On SM100/SM103 the state walk stores the entering states in the inputs' dtype (``HALO_MAMBA2_COMPACT_STATES``,
-    the default): the output, final state and x's, B's, C's, D's and the entering state's gradients equal fp32 states'
-    bit for bit, as each of their readers rounds the states to that dtype first; the time step's, A's and dt_bias's,
-    whose decay sums read them unrounded, stay within the fp64 tolerance."""
+    the default): behind the Triton output and dC/dB kernels (``HALO_MAMBA2_GROUP_FORWARD=0``,
+    ``HALO_MAMBA2_GROUP_BACKWARD=0``), which take fp32 states too, the output, final state and x's, B's, C's, D's and
+    the entering state's gradients equal fp32 states' bit for bit, as each of their readers rounds the states to that
+    dtype first; the time step's, A's and dt_bias's, whose decay sums read them unrounded, stay within the fp64
+    tolerance."""
     inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype, decays=decays)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
@@ -252,6 +260,8 @@ def test_compact_states_keep_the_exact_gradients(
 
         with (
             patch.object(mamba2_state_walk, "_COMPACT_STATES", compact),
+            patch.object(mamba2_chunk_group, "_FORWARD_ENABLED", False),
+            patch.object(mamba2_chunk_group, "_BACKWARD_ENABLED", False),
             patch.object(mamba2_scan, "walk_chunk_states", spy),
             patch.object(mamba2_scan, "group_dx_dcb", fused_spy),
         ):
@@ -282,10 +292,6 @@ def test_compact_states_keep_the_exact_gradients(
         assert after <= _GRAD_TOL, f"d{name}: rel-L2 {after:.3e} against fp64 > {_GRAD_TOL}"
 
 
-def _refuse(name, *arguments, **options):
-    raise AssertionError(f"took {name}")
-
-
 def test_other_states_take_the_triton_kernels(device, state: int) -> None:
     """A layer whose state is not 128 takes the Triton kernels, forward and backward, and matches fp64: the group
     kernels take only state 128."""
@@ -296,7 +302,7 @@ def test_other_states_take_the_triton_kernels(device, state: int) -> None:
 
 
 def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk, initial: bool) -> None:
-    """On SM100/SM103 the backward takes the gradient walk; with the separate dx and dCB kernels
+    """On SM100/SM103 the backward takes the gradient walk; with the Triton dx and dCB kernels
     (``HALO_MAMBA2_FUSED_BACKWARD=0``) every gradient the state's gradient reaches unrounded (x, B, C, D, the entering
     state) equals the Triton kernels' bit for bit, and the time step's, A's and dt_bias's, which also take the
     per-slice sums of ``cs_last``'s gradient in another order, within 1e-4: the time step's gradient nearly cancels
@@ -332,10 +338,10 @@ def test_the_gradient_walk_keeps_its_bits(device, geometry, batch, length, chunk
 
 
 def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, initial: bool) -> None:
-    """On SM100/SM103 the backward takes the Gluon dCB and dC/dB kernels; x's, D's and the entering state's
-    gradients, which neither reaches, are bit-identical to the Triton kernels'; B's, C's, the time step's, A's and
-    dt_bias's within 5e-3, as the dC/dB kernel scales each head's dy and x rows in bf16 before their MMAs so the head
-    sums accumulate in tensor memory, where the Triton kernels scale each head's fp32 product."""
+    """On SM100/SM103 the backward takes the Gluon dC/dB kernel; x's, D's and the entering state's gradients, which it
+    does not reach, are bit-identical to the Triton dC and dB kernels'; B's, C's, the time step's, A's and dt_bias's
+    within 5e-3, as the Gluon kernel scales each head's dy and x rows in bf16 before their MMAs so the head sums
+    accumulate in tensor memory, where the Triton kernels scale each head's fp32 product."""
     inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
@@ -370,10 +376,11 @@ def test_the_group_backward_keeps_its_bits(device, geometry, batch, length, init
 def test_the_fused_backward_keeps_its_gradients(
     device, geometry, batch, length, initial: bool, dtype=torch.bfloat16
 ) -> None:
-    """On SM100/SM103 the backward takes the fused persistent dx and dCB kernel, which computes C·Bᵀ itself to the
-    same bits: B's, C's and the entering state's gradients equal those of the separate kernels bit for bit, and x's,
-    D's, the time step's, A's and dt_bias's agree within the bounds below, as the fused kernel scales dx's chunk-state
-    term by the decay to the chunk's end after its MMA where the Triton dx kernel rounds the scaled B to bf16 first."""
+    """On SM100/SM103 the backward takes the fused persistent dx and dCB kernel, which computes C·Bᵀ itself: the
+    entering state's gradient, which neither reaches, equals that of the Triton dx and dCB kernels bit for bit, and
+    the others agree within the bounds below, as the fused kernel scales dx's chunk-state term by the decay to the
+    chunk's end after its MMA where the Triton dx kernel rounds the scaled B to bf16 first; B's and C's, which take
+    dCB from another kernel, within the 5e-3 the Gluon dC/dB kernel keeps against the Triton kernels."""
     inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
@@ -395,14 +402,14 @@ def test_the_fused_backward_keeps_its_gradients(
         assert bool(calls) == (enabled and blackwell), f"fused backward on={enabled}: taken {bool(calls)}"
     (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
     assert torch.equal(output, base_output) and torch.equal(final, base_final)
-    bounds = {"hidden_states": 5e-3, "D": 1e-5, "dt": 5e-3, "A": 5e-3, "dt_bias": 5e-3}
+    bounds = {"hidden_states": 5e-3, "B": 5e-3, "C": 5e-3, "D": 1e-5, "dt": 5e-3, "A": 5e-3, "dt_bias": 5e-3}
     errors = {}
     for name, grad in grads.items():
         if name in bounds:
             errors[name] = fro_rel_err(grad, base_grads[name])
         else:
             assert torch.equal(grad, base_grads[name]), f"the fused backward moved d{name}"
-    log("  fused vs separate kernels: " + ", ".join(f"d{name} {error:.2e}" for name, error in errors.items()))
+    log("  fused vs the Triton kernels: " + ", ".join(f"d{name} {error:.2e}" for name, error in errors.items()))
     for name, error in errors.items():
         assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
 
@@ -426,44 +433,14 @@ def test_the_fused_backward_takes_any_grid(device) -> None:
             assert torch.equal(grad, first[name]), f"d{name} depends on the fused backward's grid"
 
 
-def test_the_group_forward_keeps_its_output(device, geometry, batch, length, initial: bool) -> None:
-    """On SM100/SM103 the forward takes the Gluon output kernel (here the per-tile one,
-    ``HALO_MAMBA2_PERSISTENT_FORWARD=0``), and its output equals the Triton output kernel's within 1e-4 rel L2: both
-    round fp32 sums to bf16, accumulated in another order, so a few elements land one bf16 step apart. The final state
-    and every gradient, which it does not reach, are bit-identical."""
-    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device)
-    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
-    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
-    blackwell = torch.cuda.get_device_capability(device)[0] == 10
-    stock = mamba2_scan.group_chunk_out
-    runs = {}
-    for enabled in (True, False):
-        calls = []
-
-        def spy(*arguments):
-            calls.append(True)
-            return stock(*arguments)
-
-        with (
-            patch.object(mamba2_chunk_group, "_FORWARD_ENABLED", enabled),
-            patch.object(mamba2_chunk_group, "_PERSISTENT_FORWARD_ENABLED", False),
-            patch.object(mamba2_scan, "group_chunk_out", spy),
-        ):
-            runs[enabled] = _run(_kernel, inputs, weights, final_weights, 128)
-        assert bool(calls) == (enabled and blackwell), f"group forward on={enabled}: taken {bool(calls)}"
-    (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
-    error = fro_rel_err(output, base_output)
-    log(f"  output vs the Triton output kernel: {error:.2e}")
-    assert error <= 1e-4, f"output: {error:.2e}"
-    assert torch.equal(final, base_final), "the group forward moved the final state"
-    for name, grad in grads.items():
-        assert torch.equal(grad, base_grads[name]), f"the group forward moved d{name}"
-
-
-def test_the_persistent_forward_keeps_every_bit(device, geometry, batch, length, initial: bool, dtype=torch.bfloat16):
-    """On SM100/SM103 the forward's output takes the persistent warp-specialized kernel, and the output, final state
-    and every gradient equal those of the per-tile group kernel bit for bit, at any number of persistent programs: one
-    walking every tile, a few wrapping each barrier's phase many times, or one per SM."""
+def test_the_group_forward_keeps_its_output(
+    device, geometry, batch, length, initial: bool, dtype=torch.bfloat16
+) -> None:
+    """On SM100/SM103 the forward takes the persistent Gluon output kernel, and its output equals the Triton output
+    kernel's within 1e-4 rel L2: both round fp32 sums to the inputs' dtype, accumulated in another order, so a few
+    elements land one step apart. The final state and every gradient, which it does not reach, are bit-identical; any
+    number of persistent programs, one walking every tile, a few wrapping each barrier's phase many times, or one per
+    SM, gives the same bits."""
     inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
     weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
     final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
@@ -479,24 +456,33 @@ def test_the_persistent_forward_keeps_every_bit(device, geometry, batch, length,
             return stock(*arguments)
 
         with (
-            patch.object(mamba2_chunk_group, "_PERSISTENT_FORWARD_ENABLED", enabled),
+            patch.object(mamba2_chunk_group, "_FORWARD_ENABLED", enabled),
             patch.object(mamba2_chunk_group, "_multiprocessors", lambda _, programs=programs: programs),
             patch.object(mamba2_scan, "persistent_chunk_out", spy),
         ):
             runs.append(_run(_kernel, inputs, weights, final_weights, 128))
-        assert bool(calls) == (enabled and blackwell), f"persistent forward on={enabled}: taken {bool(calls)}"
-    (base_output, base_final, base_grads), *rest = runs
-    for output, final, grads in rest:
-        assert torch.equal(output, base_output), "the persistent forward moved the output"
-        assert torch.equal(final, base_final)
-        for name, grad in grads.items():
-            assert torch.equal(grad, base_grads[name]), f"the persistent forward moved d{name}"
+        assert bool(calls) == (enabled and blackwell), f"group forward on={enabled}: taken {bool(calls)}"
+    (base_output, base_final, base_grads), (output, final, grads), *rest = runs
+    error = fro_rel_err(output, base_output)
+    log(f"  output vs the Triton output kernel: {error:.2e}")
+    assert error <= 1e-4, f"output: {error:.2e}"
+    assert torch.equal(final, base_final), "the group forward moved the final state"
+    for name, grad in grads.items():
+        assert torch.equal(grad, base_grads[name]), f"the group forward moved d{name}"
+    for other_output, other_final, other_grads in rest:
+        assert torch.equal(other_output, output) and torch.equal(other_final, final), "the program count moved them"
+        for name, grad in other_grads.items():
+            assert torch.equal(grad, grads[name]), f"the program count moved d{name}"
 
 
-def test_the_persistent_dc_db_keeps_every_bit(device, geometry, batch, length, initial: bool, dtype=torch.bfloat16):
-    """On SM100/SM103 the backward's dC and dB take the persistent warp-specialized kernel, and every gradient equals
-    that of the per-tile dC/dB kernel bit for bit, at any number of persistent programs: one walking every tile, a few
-    wrapping each barrier's phase many times, or one per SM."""
+def test_the_dc_db_kernel_matches_the_triton_kernels(
+    device, geometry, batch, length, initial: bool, dtype=torch.bfloat16
+):
+    """On SM100/SM103 the backward's dC and dB take the persistent Gluon kernel, without the chunk decays here
+    (``HALO_MAMBA2_DC_DB_CHUNK_DECAY=0``): x's, D's and the entering state's gradients equal those of the Triton dC and
+    dB kernels (``HALO_MAMBA2_GROUP_BACKWARD=0``) bit for bit, and B's, C's, the time step's, A's and dt_bias's agree
+    within 5e-3; any number of persistent programs, one walking every tile, a few wrapping each barrier's phase many
+    times, or one per SM, gives the same bits."""
     if torch.cuda.get_device_capability(device)[0] != 10:
         return
     inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
@@ -506,15 +492,23 @@ def test_the_persistent_dc_db_keeps_every_bit(device, geometry, batch, length, i
     runs = []
     for enabled, programs in ((False, sms), (True, sms), (True, 1), (True, 3)):
         with (
-            patch.object(mamba2_chunk_group, "_PERSISTENT_DC_DB_ENABLED", enabled),
+            patch.object(mamba2_chunk_group, "_BACKWARD_ENABLED", enabled),
             patch.object(mamba2_chunk_group, "_CHUNK_DECAY_ENABLED", False),
             patch.object(mamba2_chunk_group, "_multiprocessors", lambda _, programs=programs: programs),
         ):
             runs.append(_run(_kernel, inputs, weights, final_weights, 128))
-    (_, _, base), *rest = runs
-    for _, _, grads in rest:
-        for name, grad in grads.items():
-            assert torch.equal(grad, base[name]), f"the persistent dC/dB moved d{name}"
+    (_, _, base), (_, _, grads), *rest = runs
+    bounds = {"B": 5e-3, "C": 5e-3, "dt": 5e-3, "A": 5e-3, "dt_bias": 5e-3}
+    for name, grad in grads.items():
+        if name in bounds:
+            error = fro_rel_err(grad, base[name])
+            log(f"  d{name} vs the Triton kernels: {error:.2e}")
+            assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
+        else:
+            assert torch.equal(grad, base[name]), f"the dC/dB kernel moved d{name}"
+    for _, _, other in rest:
+        for name, grad in other.items():
+            assert torch.equal(grad, grads[name]), f"the program count moved d{name}"
 
 
 def test_the_chunk_decay_moves_to_dc_db(device, geometry, batch, length, initial: bool, dtype=torch.bfloat16):
@@ -725,7 +719,12 @@ def test_the_recompute_replays_the_first_pass(device) -> None:
                 (output.float() * weights).sum().backward()
             results.append((output.detach(), [leaf.grad for leaf in leaves]))
     # C·Bᵀ runs where the Triton output kernel or the separate dx and dCB kernels will read it.
-    group_forward = blackwell and mamba2_chunk_group._FORWARD_ENABLED
+    group_forward = (
+        blackwell
+        and mamba2_chunk_group._FORWARD_ENABLED
+        and mamba2_state_walk._ENABLED
+        and mamba2_state_walk._COMPACT_STATES
+    )
     fused_backward = blackwell and mamba2_chunk_group._FUSED_ENABLED and mamba2_state_walk._GRADIENT_ENABLED
     passes = [(False, False), (False, True), (False, False), (False, True), (True, False)]
     expected = [
@@ -825,17 +824,6 @@ def run(ctx):
             f"the_group_backward_keeps_its_bits[{name}-{batch}x{length}-initial={initial}]",
             functools.partial(test_the_group_backward_keeps_its_bits, device, geometry, batch, length, initial),
         )
-    for name, geometry, batch, length, initial in (
-        ("lightning", _LIGHTNING, 1, 1000, False),
-        ("lightning", _LIGHTNING, 3, 517, True),
-        ("super_vl", _SUPER_VL, 2, 700, False),
-        ("head_dim32", _HEAD_DIM_32, 2, 517, True),
-    ):
-        record_check(
-            checks,
-            f"the_group_forward_keeps_its_output[{name}-{batch}x{length}-initial={initial}]",
-            functools.partial(test_the_group_forward_keeps_its_output, device, geometry, batch, length, initial),
-        )
     record_check(
         checks,
         "the_state_walk_keeps_every_bit[lightning-fp16-3x517-initial=True]",
@@ -893,17 +881,17 @@ def run(ctx):
     for name, geometry, batch, length, initial, dtype in persistent_cases:
         record_check(
             checks,
-            f"the_persistent_forward_keeps_every_bit[{name}-{batch}x{length}-initial={initial}]",
+            f"the_group_forward_keeps_its_output[{name}-{batch}x{length}-initial={initial}]",
             functools.partial(
-                test_the_persistent_forward_keeps_every_bit, device, geometry, batch, length, initial, dtype
+                test_the_group_forward_keeps_its_output, device, geometry, batch, length, initial, dtype
             ),
         )
     for name, geometry, batch, length, initial, dtype in persistent_cases:
         record_check(
             checks,
-            f"the_persistent_dc_db_keeps_every_bit[{name}-{batch}x{length}-initial={initial}]",
+            f"the_dc_db_kernel_matches_the_triton_kernels[{name}-{batch}x{length}-initial={initial}]",
             functools.partial(
-                test_the_persistent_dc_db_keeps_every_bit, device, geometry, batch, length, initial, dtype
+                test_the_dc_db_kernel_matches_the_triton_kernels, device, geometry, batch, length, initial, dtype
             ),
         )
     for name, geometry, batch, length, initial, dtype in persistent_cases:
