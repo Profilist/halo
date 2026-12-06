@@ -16,11 +16,12 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fp32_matmul import warm_replayed_linear_fp32_columns
 from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.gated_rms_norm import gated_rms_norm
 from halo.kernels.gpu_fallback import disable_gluon_kernels
+from halo.kernels.lowp.mxfp8_linear import MXFP8_LINEAR, LinearKernels, supports_mxfp8_linear, warm_mxfp8_linear
 from halo.kernels.mamba2_mixer import (
     Mamba2Geometry,
     mamba2_conv_scan,
@@ -40,6 +41,7 @@ from halo.models.gradient_checkpointing import (
     output_projection,
     output_sum,
     patch_layer_forward,
+    plain_product,
     recompute_keep,
     replayed_projection,
 )
@@ -54,6 +56,12 @@ logger = logging.getLogger(__name__)
 # Tokens a block's forward must exceed for its norm to take the residual kernel: at fewer the host cost of its launches
 # and autograd function outweighs the GPU time it saves, and the step is bound by the host.
 _RESIDUAL_NORM_MIN_TOKENS = 8192
+# MXFP8 operands for the Mamba mixers' in and out projections, forward and input gradient (the weight gradient stays
+# bf16), on forwards of at least HALO_MAMBA_MXFP8_MIN_TOKENS tokens, in every Mamba layer but the first and last
+# HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision costs the most.
+MAMBA_MXFP8_PROJECTIONS = env_flag("HALO_MAMBA_MXFP8_PROJECTIONS", False)
+MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 8192)
+MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
@@ -325,19 +333,48 @@ def _takes_fused_path(mixer: nn.Module, hidden_states: torch.Tensor, cache, atte
     )
 
 
-def _kept_projection(owner: object, linear: nn.Module, hidden_states: torch.Tensor, unit: str | None = None):
+def _kept_projection(
+    owner: object,
+    linear: nn.Module,
+    hidden_states: torch.Tensor,
+    unit: str | None = None,
+    kernels: LinearKernels | None = None,
+):
     """``linear(hidden_states)``, which a planned layer (or its ``unit``) holds from the first pass for the recompute,
-    where a plain projection's backward takes it in place of the product; a measured recompute times the product."""
+    where a plain projection's backward takes it in place of the product; a measured recompute times the product.
+    ``kernels`` multiply a plain projection, both ways."""
     keep = recompute_keep(owner, unit)
     plain = is_plain_projection(linear, hidden_states)
+    kernels = kernels if plain else None
     if keep.kept is not None and plain:
-        return replayed_projection(linear, hidden_states, keep.kept)
+        return replayed_projection(linear, hidden_states, keep.kept, kernels)
     with keep.timed():
-        projected = linear(hidden_states)
+        projected = plain_product(linear, hidden_states, kernels)
     if plain:
         flops = 2 * projected.numel() * hidden_states.shape[-1]
         keep.hold(projected, nbytes=projected.untyped_storage().nbytes(), flops=flops)
     return projected
+
+
+def _projection_kernels(mixer: nn.Module, hidden_states: torch.Tensor) -> LinearKernels | None:
+    """:data:`MXFP8_LINEAR` for both of ``mixer``'s projections under ``HALO_MAMBA_MXFP8_PROJECTIONS``, on a forward of
+    at least ``HALO_MAMBA_MXFP8_MIN_TOKENS`` tokens, off the model's first and last ``HALO_MAMBA_MXFP8_EDGE_LAYERS``
+    Mamba layers, where both are plain projections the kernels take; None keeps them bf16. It reads only the layer and
+    the input's shape, so a recompute multiplies as its first pass did."""
+    if not MAMBA_MXFP8_PROJECTIONS or hidden_states.numel() < MAMBA_MXFP8_MIN_TOKENS * hidden_states.shape[-1]:
+        return None
+    types, own = getattr(mixer.config, "layers_block_type", None), mixer.layer_idx
+    if types is None or own is None:
+        return None
+    positions = [index for index, block in enumerate(types) if block == types[own]]
+    rank = positions.index(own)
+    if rank < MAMBA_MXFP8_EDGE_LAYERS or rank >= len(positions) - MAMBA_MXFP8_EDGE_LAYERS:
+        return None
+    takes = all(
+        is_plain_projection(linear, hidden_states) and supports_mxfp8_linear(hidden_states, linear.weight)
+        for linear in (mixer.in_proj, mixer.out_proj)
+    )
+    return MXFP8_LINEAR if takes else None
 
 
 def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -346,7 +383,8 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
     and skips the output projection's product, the input projection's where the layer keeps it, and the scan's state
     walk where the layer's ``states`` unit keeps the chunk states (planned apart, as they save few FLOPs a byte)."""
     batch, length, _ = hidden_states.shape
-    projected = _kept_projection(_fused_forward, mixer.in_proj, hidden_states)
+    kernels = _projection_kernels(mixer, hidden_states)
+    projected = _kept_projection(_fused_forward, mixer.in_proj, hidden_states, kernels=kernels)
     cache, output = _replay_slot(_fused_forward)
     keep = recompute_keep(mamba2_conv_scan, unit="states")
     parameters = (mixer.conv1d.weight, mixer.conv1d.bias, mixer.A_log, mixer.D, mixer.dt_bias)
@@ -368,7 +406,7 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
         # the checkpoint's backward again from inside itself.
         cache["output"] = scanned.detach()
     normed = mixer.norm(scanned.reshape(batch, length, -1), gate)
-    return output_projection(mixer.out_proj, normed.to(hidden_states.dtype))
+    return output_projection(mixer.out_proj, normed.to(hidden_states.dtype), kernels)
 
 
 def _mamba_layouts(model: nn.Module) -> set[tuple]:
@@ -513,6 +551,21 @@ def _patch_block() -> None:
         return output_sum(residual, mixed)
 
     patch_layer_forward(block_cls, unchecked_graphs_forward(forward))
+
+
+def warm_mamba_mxfp8_projections(model: nn.Module) -> None:
+    """Compile and load what each CUDA Mamba mixer's projections run on MXFP8 (:func:`warm_mxfp8_linear`), forward and
+    backward, so no step does. Rank-local, no collective; a no-op with ``HALO_MAMBA_MXFP8_PROJECTIONS`` off."""
+    if not MAMBA_MXFP8_PROJECTIONS:
+        return
+    shapes: dict[torch.device, set[tuple[int, int]]] = {}
+    for module in model.modules():
+        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and module.D.device.type == "cuda":
+            for linear in (module.in_proj, module.out_proj):
+                if linear.weight.dtype == torch.bfloat16:
+                    shapes.setdefault(module.D.device, set()).add(tuple(linear.weight.shape))
+    for device, device_shapes in shapes.items():
+        warm_mxfp8_linear(device, device_shapes)
 
 
 def warm_block_norm_kernels(model: nn.Module) -> None:
@@ -750,6 +803,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels, fallback=disable_gluon_kernels)
+    register_kernel_warmup(warm_mamba_mxfp8_projections)
     register_kernel_warmup(warm_block_norm_kernels, fallback=disable_gluon_kernels)
     register_kernel_warmup(warm_moe_kernels)
     if is_global_main_process():
