@@ -29,6 +29,7 @@ halo/kernels/row_pad.py
 halo/kernels/deferred_weight_grads.py
 halo/kernels/quack_if_rewrite.py
 halo/kernels/quack_blockscaled_varlen.py
+halo/kernels/gpu_fallback.py
 halo/models/gradient_checkpointing.py
 halo/models/checkpoint_graphs.py
 halo/models/moe/**
@@ -37,6 +38,7 @@ halo/model_loading/parallel/**
 halo/model_loading/lazy_safetensors/conversion_selection.py
 halo/entrypoints/model_setup.py
 halo/callbacks/balancing.py
+halo/callbacks/recompute_plan.py
 
 # Rollout-engine weight sync
 halo/weight_sync/**
