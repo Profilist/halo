@@ -2,7 +2,10 @@
 """Nemotron-H's Mamba and attention blocks replayed as CUDA graphs under the scoped reentrant checkpoint, on a short
 model at Lightning's Mamba geometry and inside FSDP2 ZeRO-2 units (which re-gather the parameters every step): every
 step's loss and gradients equal the eager checkpoint's bit for bit, the graphs replay from the second step, and each
-refused call runs the eager checkpoint, and a cyclic collection due inside a capture waits for its end."""
+refused call runs the eager checkpoint, and a cyclic collection due inside a capture waits for its end. Under
+HALO_GRAPHS_NO_RECOMPUTE the blocks replay their forward with grad and their backward instead, checkpointed or left
+unchecked as the recompute plan leaves them, bit for bit the eager unchecked forward's, reading FSDP2's kept
+parameters in place."""
 
 import functools
 import gc
@@ -29,6 +32,7 @@ from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
 _KNOB = "HALO_CHECKPOINT_GRAPH_TOKENS"
+_NO_RECOMPUTE = "HALO_GRAPHS_NO_RECOMPUTE"
 _SEED = 1234
 _STEPS = 4
 _TOKENS = 1024
@@ -145,6 +149,150 @@ def test_graphs_equal_eager_and_replay(device: torch.device, fsdp: bool) -> None
         assert nodes[index] == expected, (index, kind, nodes[index])
         assert eager_nodes[index] == "CheckpointFunctionBackward", (index, eager_nodes[index])
     log(f"  fsdp={fsdp}: {_STEPS} steps bit-identical, layers {nodes}")
+
+
+def _train_unchecked(
+    device: torch.device, *, recompute_free: bool, fsdp: bool, unchecked_from: dict[int, int], checkpoint_graphs: bool
+) -> tuple[list, list, dict[int, str], list]:
+    """Losses and gradients of each step with each Mamba and attention block ``i`` unchecked from step
+    ``unchecked_from[i]`` (as the recompute plan leaves layers, between steps), the layers' backward nodes in the last
+    step, and each captured layer's (recomputes, count of parameters read through a static copy)."""
+    os.environ[_NO_RECOMPUTE] = "1" if recompute_free else "0"
+    if not checkpoint_graphs:
+        os.environ[_KNOB] = "0"
+    try:
+        model, groups = _model(device, fsdp)
+        graphed = {index: layer for index, layer in enumerate(model.model.layers) if isinstance(layer.mixer, _GRAPHED)}
+        named = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
+        optimizer = torch.optim.AdamW([parameter for _, parameter in named], lr=1e-3, foreach=False)
+        generator = torch.Generator(device=device).manual_seed(_SEED)
+        boundaries = torch.tensor([0, _TOKENS], dtype=torch.int32, device=device)
+        varlen = {
+            "cu_seq_lens_q": boundaries,
+            "cu_seq_lens_k": boundaries,
+            "max_length_q": _TOKENS,
+            "max_length_k": _TOKENS,
+        }
+        losses, gradients, nodes = [], [], {}
+        for step in range(_STEPS):
+            for index, layer in graphed.items():
+                layer.gradient_checkpointing = step < unchecked_from[index]
+            tokens = torch.randint(0, _CONFIG["vocab_size"], (1, _TOKENS + 1), generator=generator, device=device)
+            hooks = []
+            if step == _STEPS - 1:
+                nodes, hooks = _layer_nodes(model)
+            logits = model(input_ids=tokens[:, :-1], use_cache=False, **varlen).logits
+            loss = F.cross_entropy(logits.float().flatten(0, 1), tokens[:, 1:].flatten())
+            loss.backward()
+            for hook in hooks:
+                hook.remove()
+            complete_fsdp2_post_backward(groups)
+            losses.append(loss.detach())
+            gradients.append([(name, _full(parameter.grad)) for name, parameter in named])
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        captures = [
+            (captured.recomputes, len(captured.copied))
+            for layer in graphed.values()
+            if (captured := layer._checkpoint_graphs.captured) is not None
+        ]
+        return losses, gradients, nodes, captures
+    finally:
+        os.environ.pop(_NO_RECOMPUTE, None)
+        os.environ.pop(_KNOB, None)
+
+
+# Each Mamba and attention block's first unchecked step: from the start (captured unchecked), from step 2 (captured
+# checkpointed at step 1, replayed unchecked after), never (checkpointed throughout), and staggered with the
+# checkpoint's graphs off so that layer 0 captures a step after layers 2, 4 and 5, in a new pool.
+_SCHEDULES = {
+    "unchecked": ({0: 0, 2: 0, 4: 0, 5: 0}, True),
+    "checkpointed_then_unchecked": ({0: 2, 2: 2, 4: 2, 5: 2}, True),
+    "checkpointed": ({0: _STEPS, 2: _STEPS, 4: _STEPS, 5: _STEPS}, True),
+    "captured_in_two_steps": ({0: 1, 2: 0, 4: 0, 5: 0}, False),
+}
+
+
+def test_recompute_free_graphs_equal_eager(device: torch.device, fsdp: bool, schedule: str) -> None:
+    """Under the knob a block's first eligible call runs eagerly and its second captures without recompute, on the
+    checkpoint's path or the unchecked one. Every step's loss and gradients are those of the eager run computing the
+    same thing (no graphs, the knob off): the checkpoint where the graphed run's block ran it eagerly, and from the
+    capture on the plain forward, which the recompute-free graphs replay. Under FSDP2 no captured block copies a
+    parameter."""
+    unchecked_from, checkpoint_graphs = _SCHEDULES[schedule]
+    # With the checkpoint's graphs on, every call counts and each block captures at step 1, unchecked from then on.
+    eager_from = (
+        {index: min(step, 1) for index, step in unchecked_from.items()} if checkpoint_graphs else unchecked_from
+    )
+    runs = [
+        _train_unchecked(device, recompute_free=False, fsdp=fsdp, unchecked_from=eager_from, checkpoint_graphs=False),
+        _train_unchecked(
+            device, recompute_free=True, fsdp=fsdp, unchecked_from=unchecked_from, checkpoint_graphs=checkpoint_graphs
+        ),
+    ]
+    (eager_losses, eager_gradients, _, _), (losses, gradients, nodes, captures) = runs
+    for step in range(_STEPS):
+        assert torch.equal(losses[step], eager_losses[step]), (step, losses[step], eager_losses[step])
+        differing = [
+            name
+            for (name, a), (_, b) in zip(gradients[step], eager_gradients[step], strict=True)
+            if not torch.equal(a, b)
+        ]
+        assert not differing, f"step {step + 1}: {differing[:6]}"
+    layers = NemotronHConfig(**_CONFIG).layers_block_type
+    for index, kind in enumerate(layers):
+        expected = "_GraphedCheckpointBackward" if kind != "mlp" else "CheckpointFunctionBackward"
+        assert nodes[index] == expected, (index, kind, nodes[index])
+    assert len(captures) == len(unchecked_from) and not any(recomputes for recomputes, _ in captures), captures
+    if fsdp:
+        assert not any(copied for _, copied in captures), (
+            f"a captured block copies FSDP2's kept parameters: {captures}"
+        )
+    log(f"  recompute-free fsdp={fsdp} {schedule}: {_STEPS} steps bit-identical, layers {nodes}")
+
+
+def test_recompute_free_refusals_run_eager(device: torch.device) -> None:
+    """Under the knob an unchecked block's first call runs its plain forward, the second captures and replays, a second
+    forward in flight and a call past HALO_UNCHECKED_GRAPH_TOKENS run the plain forward again, and a block checkpointed
+    again past the checkpoint's budget drops its graphs and runs its checkpoint."""
+    os.environ[_NO_RECOMPUTE] = "1"
+    try:
+        model, _ = _model(device, fsdp=False)
+        block = next(
+            layer for layer in model.model.layers if isinstance(layer.mixer, nemotron_modeling.NemotronHMamba2Mixer)
+        )
+        block.gradient_checkpointing = False
+        hidden = torch.randn(
+            1, _TOKENS, _CONFIG["hidden_size"], device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+
+        def node() -> str:
+            output = block(hidden)
+            output.float().sum().backward()
+            return type(output.grad_fn).__name__
+
+        plain = node()
+        assert plain not in ("_GraphedCheckpointBackward", "CheckpointFunctionBackward"), "the first call runs plainly"
+        assert node() == "_GraphedCheckpointBackward", "the second captures and replays"
+        assert block._checkpoint_graphs.captured.recomputes is False, "the capture recomputes"
+        first, second = block(hidden), block(hidden)
+        assert type(second.grad_fn).__name__ == plain, "a second forward in flight"
+        (first.float().sum() + second.float().sum()).backward()
+        os.environ["HALO_UNCHECKED_GRAPH_TOKENS"] = str(_TOKENS - 1)
+        try:
+            assert node() == plain, "past the unchecked token budget"
+        finally:
+            os.environ.pop("HALO_UNCHECKED_GRAPH_TOKENS", None)
+        assert node() == "_GraphedCheckpointBackward", "back on the captured shape"
+        block.gradient_checkpointing = True
+        os.environ[_KNOB] = str(_TOKENS - 1)
+        try:
+            assert node() == "CheckpointFunctionBackward", "checkpointed again past the checkpoint's budget"
+        finally:
+            os.environ.pop(_KNOB, None)
+        assert block._checkpoint_graphs.captured is None, "the dropped capture still holds its activations"
+    finally:
+        os.environ.pop(_NO_RECOMPUTE, None)
 
 
 def test_refused_calls_run_eager(device: torch.device) -> None:
@@ -271,6 +419,16 @@ def run(ctx):
             f"graphs_equal_eager_and_replay[fsdp={fsdp}]",
             functools.partial(test_graphs_equal_eager_and_replay, ctx.device, fsdp),
         )
+    for fsdp in (False, True):
+        for schedule in _SCHEDULES:
+            record_check(
+                checks,
+                f"recompute_free_graphs_equal_eager[fsdp={fsdp},{schedule}]",
+                functools.partial(test_recompute_free_graphs_equal_eager, ctx.device, fsdp, schedule),
+            )
+    record_check(
+        checks, "recompute_free_refusals_run_eager", lambda: test_recompute_free_refusals_run_eager(ctx.device)
+    )
     record_check(checks, "refused_calls_run_eager", lambda: test_refused_calls_run_eager(ctx.device))
     record_check(checks, "collection_waits_for_the_capture", lambda: test_collection_waits_for_the_capture(ctx.device))
     record_check(

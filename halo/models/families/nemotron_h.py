@@ -32,7 +32,7 @@ from halo.kernels.moe_gate_scale import relu_squared, warm_relu_squared
 from halo.kernels.moe_topk_select import warm_topk_select
 from halo.kernels.residual_rms_norm import residual_rms_norm, supports_residual_rms_norm, warm_residual_rms_norm
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.checkpoint_graphs import CollectiveGraphHooks, register_graph_safe_layer
+from halo.models.checkpoint_graphs import CollectiveGraphHooks, register_graph_safe_layer, unchecked_graphs_forward
 from halo.models.gradient_checkpointing import (
     active_recompute_scope,
     install_output_projection,
@@ -512,7 +512,7 @@ def _patch_block() -> None:
             mixed = self.mixer(normed)
         return output_sum(residual, mixed)
 
-    patch_layer_forward(block_cls, forward)
+    patch_layer_forward(block_cls, unchecked_graphs_forward(forward))
 
 
 def warm_block_norm_kernels(model: nn.Module) -> None:

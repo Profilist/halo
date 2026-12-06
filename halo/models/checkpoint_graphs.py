@@ -1,8 +1,8 @@
-"""CUDA graphs of a reentrant-checkpointed decoder layer on a short fixed-shape forward: its first pass and its
-recompute with backward each replay as one graph, so a step bound by host launches stops paying them. A family
-declares which of its layers keep every shape and value on the device (``register_graph_safe_layer``), and a layer
-whose forward runs collectives the hooks its ranks capture by (``CollectiveGraphHooks``); any other call, and any shape
-the warm-up did not capture, runs the layer's own checkpoint."""
+"""CUDA graphs of a decoder layer on a short fixed-shape forward: its first pass and its recompute with backward, or
+without recompute its forward with grad and its backward, each replay as one graph, so a step bound by host launches
+stops paying them. A family declares which layers keep every shape and value on the device
+(``register_graph_safe_layer``), and a layer running collectives the hooks its ranks capture by
+(``CollectiveGraphHooks``); any other call, and any shape the warm-up did not capture, runs eagerly."""
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ import gc
 import hashlib
 import logging
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_non_negative_int
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels import gpu_fallback
 from halo.log import warn_once
 from halo.runtime.ranks import is_global_main_process
@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 # Tokens per forward up to which a layer replays as graphs: past it the GPU outruns the host's launches anyway, and
 # the captured shapes' static buffers grow with the row.
 DEFAULT_GRAPH_TOKENS = 4096
+# Tokens per forward up to which a layer the recompute plan left unchecked replays as graphs without recompute: its
+# activations are the plan's to hold, and a batch-1 forward of 8,192 tokens is still bound by its host.
+DEFAULT_UNCHECKED_GRAPH_TOKENS = 8192
 # Passes of each graph's function on the capture stream before capture, as cuBLAS and the allocator set up per stream.
 WARMUP_PASSES = 3
 # The call that captures: the one before runs the layer's own checkpoint and warms every kernel at the step's shapes.
@@ -41,6 +44,11 @@ _graph_safe_layers: dict[type, tuple[Callable, Callable, Callable]] = {}
 _capture_resources: dict[torch.device, tuple[torch.cuda.Stream, tuple, tuple]] = {}
 _refusals_logged: set[tuple[str, str]] = set()
 _shapes_logged: set[tuple] = set()
+# Parameters whose storage stays put for the run (``register_pinned_parameters``), by id, each with a weak reference so
+# a freed parameter's reused id never matches.
+_pinned_parameters: dict[int, weakref.ref] = {}
+# Per device, the pool the recompute-free captures of one forward share (see ``_recompute_free_pool``).
+_recompute_free_pools: dict[torch.device, _PoolGeneration] = {}
 
 
 @dataclass(frozen=True)
@@ -96,6 +104,23 @@ def call_geometry_digest(hidden: torch.Tensor, keywords: dict) -> int:
     return _stable_digest(parts)
 
 
+def register_pinned_parameters(parameters: Iterable[torch.Tensor]) -> None:
+    """Have the graphs captured from now on read ``parameters`` in place: tensors whose storage stays put for the run,
+    as FSDP2's gathered parameters do under :func:`halo.distributed.fsdp.install_kept_unsharded_storage`. Any other
+    parameter is read through a static copy each first pass refreshes. A call whose pinned parameter is another tensor,
+    or has moved, runs eagerly."""
+    for parameter in parameters:
+        _pinned_parameters[id(parameter)] = weakref.ref(parameter)
+
+
+def _pinned_ids(parameters: list[torch.Tensor]) -> frozenset[int]:
+    return frozenset(
+        id(parameter)
+        for parameter in parameters
+        if (pinned := _pinned_parameters.get(id(parameter))) is not None and pinned() is parameter
+    )
+
+
 def register_graph_safe_layer(
     layer_cls: type,
     admits: Callable[[nn.Module], bool],
@@ -112,6 +137,16 @@ def graph_tokens() -> int:
     return env_non_negative_int("HALO_CHECKPOINT_GRAPH_TOKENS", DEFAULT_GRAPH_TOKENS)
 
 
+def uses_recompute_free_graphs() -> bool:
+    """Whether a layer without collectives replays its forward with grad and its backward, keeping its activations,
+    instead of its first pass and its recompute: on the checkpoint's short forwards and on unchecked layers."""
+    return env_flag("HALO_GRAPHS_NO_RECOMPUTE", False)
+
+
+def unchecked_graph_tokens() -> int:
+    return env_non_negative_int("HALO_UNCHECKED_GRAPH_TOKENS", DEFAULT_UNCHECKED_GRAPH_TOKENS)
+
+
 def _registration(layer: nn.Module) -> tuple | None:
     return next((_graph_safe_layers[cls] for cls in type(layer).__mro__ if cls in _graph_safe_layers), None)
 
@@ -121,12 +156,19 @@ def admits_checkpoint_graphs(layer: nn.Module) -> bool:
     return registration is not None and registration[0](layer)
 
 
+def admits_recompute_free_graphs(layer: nn.Module) -> bool:
+    """An admitted layer without collectives: its graphs replay without recompute under
+    :func:`uses_recompute_free_graphs`."""
+    return admits_checkpoint_graphs(layer) and _registration(layer)[2](layer) is None
+
+
 def _capture_resources_for(device: torch.device, *, collective: bool) -> tuple[torch.cuda.Stream, tuple]:
     """One capture stream per device and two memory pools: one for the layers without collectives, one for those with.
     Every graph replays on the step's stream, one at a time, and writes its outputs outside its pool, so the graphs of a
     pool share their temporaries; one stream keeps one cuBLAS workspace for every capture. A layer running collectives
     keeps its first pass's results alive in its pool until its backward graph, which is safe against the temporaries of
-    the graphs captured with it in one forward, layer by layer, but not against those captured in an earlier one."""
+    the graphs captured with it in one forward, layer by layer, but not against those captured in an earlier one.
+    Recompute-free captures take :func:`_recompute_free_pool` instead."""
     if device not in _capture_resources:
         _capture_resources[device] = (
             torch.cuda.Stream(device),
@@ -137,13 +179,32 @@ def _capture_resources_for(device: torch.device, *, collective: bool) -> tuple[t
     return stream, collective_pool if collective else pool
 
 
+@dataclass
+class _PoolGeneration:
+    handle: tuple
+    backward_replayed: bool = False
+
+
+def _recompute_free_pool(device: torch.device) -> _PoolGeneration:
+    """The pool a recompute-free capture takes. Its saved activations stay allocated past the capture, so a later
+    capture places nothing in them, but it may place its own in an earlier graph's temporaries. Captured in one forward,
+    layer by layer, each graph replays its forward after the earlier ones and its backward before theirs, so that reuse
+    is safe; a capture in a later step (a layer the recompute plan unchecks in its second round) may sit before an
+    earlier-captured layer, whose replay would overwrite its activations. So once a graph of the pool replays its
+    backward, the next capture takes a new pool."""
+    generation = _recompute_free_pools.get(device)
+    if generation is None or generation.backward_replayed:
+        generation = _recompute_free_pools[device] = _PoolGeneration(torch.cuda.graph_pool_handle())
+    return generation
+
+
 def _log_refusal(layer: nn.Module, reason: str) -> None:
     if is_global_main_process():
         warn_once(
             logger,
             _refusals_logged,
             (type(layer).__name__, reason),
-            f"{type(layer).__name__} runs its eager checkpoint, not CUDA graphs: {reason}.",
+            f"{type(layer).__name__} runs eagerly, not as CUDA graphs: {reason}.",
         )
 
 
@@ -234,18 +295,29 @@ class _Refused(Exception):
 
 class _CapturedLayer:
     """One layer's two graphs over static buffers: its first pass (no grad, nothing kept) and its recompute with the
-    gradients of its input and trainable parameters from a static output gradient. The parameters are static copies,
-    refreshed before each first pass, as FSDP2 re-gathers them each step, possibly elsewhere; a pinned one is read in
-    place."""
+    gradients of its input and trainable parameters from a static output gradient; or, not ``recomputes``, its forward
+    with grad, whose saved activations stay in the pool, and its backward. The parameters are static copies, refreshed
+    before each first pass, as FSDP2 re-gathers them each step, possibly elsewhere; a pinned one (an EP layer's, or one
+    :func:`register_pinned_parameters` names) is read in place."""
 
-    def __init__(self, call: _Call, slots: list[tuple[nn.Module, str]], hooks: CollectiveGraphHooks | None):
+    def __init__(
+        self,
+        call: _Call,
+        slots: list[tuple[nn.Module, str]],
+        hooks: CollectiveGraphHooks | None,
+        *,
+        recomputes: bool = True,
+    ):
         self.key = call.key
+        self.recomputes = recomputes
         self.pending = False
         self.live_parameters: list[torch.Tensor] = []
         self.hidden = torch.empty_like(call.hidden, memory_format=torch.contiguous_format)
         self.keyword_buffers = [torch.empty_like(tensor) for _, tensor in call.keyword_tensors]
-        pinned = hooks.pinned if hooks is not None else frozenset()
+        pinned = (hooks.pinned if hooks is not None else frozenset()) | _pinned_ids(call.parameters)
         self.pinned = [index for index, parameter in enumerate(call.parameters) if id(parameter) in pinned]
+        # Where each pinned parameter's storage was at capture: a replay reads it there.
+        self.pinned_storage = [call.parameters[index].data_ptr() for index in self.pinned]
         # A pinned parameter is read in place; every other one through a static copy the first pass refreshes.
         self.parameters = [
             parameter
@@ -260,7 +332,12 @@ class _CapturedLayer:
         self.scope: contextlib.AbstractContextManager = contextlib.nullcontext()
         # The first pass's results the backward graph reads, kept out of the pool's reuse.
         self.kept: list = []
+        # Without recompute, the forward graph's output, which holds the autograd graph and the saved activations the
+        # backward graph reads.
+        self.held_output: torch.Tensor | None = None
         self.input_needs_grad = call.hidden.requires_grad
+        if not recomputes:
+            self.hidden.requires_grad_(self.input_needs_grad)
         static_keywords = {
             name: buffer
             for (names, _), buffer in zip(call.keyword_tensors, self.keyword_buffers, strict=True)
@@ -270,6 +347,9 @@ class _CapturedLayer:
             call.function.func, *call.function.args, **{**call.function.keywords, **static_keywords}
         )
         self.stream, pool = _capture_resources_for(call.hidden.device, collective=hooks is not None)
+        self.pool_generation = None if recomputes else _recompute_free_pool(call.hidden.device)
+        if self.pool_generation is not None:
+            pool = self.pool_generation.handle
         self._load(call)
         state = hooks.state() if hooks is not None else []
         saved_state = [tensor.clone() for tensor in state]
@@ -291,13 +371,18 @@ class _CapturedLayer:
         """Each function's passes on the capture stream, host syncs raising; the output and the last gradients."""
         try:
             with torch.cuda.stream(self.stream), _syncs_raise():
-                output = self._first_pass()
+                output = self._first_pass() if self.recomputes else self._forward()
                 if not isinstance(output, torch.Tensor):
                     raise _Refused(f"its forward returns a {type(output).__name__}, not one tensor")
                 self.output_gradient = torch.zeros_like(output)
+                # Without recompute, dropping its graph frees the warm-up's saved activations before the next pass.
+                output = output.detach()
                 for _ in range(WARMUP_PASSES):
-                    self._first_pass()
-                    gradients = self._recompute_backward()
+                    if self.recomputes:
+                        self._first_pass()
+                        gradients = self._recompute_backward()
+                    else:
+                        gradients = self._backward(self._forward(), retain_graph=False)
         except RuntimeError as error:
             if not collective:
                 raise _Refused(f"its warm-up raised {error}") from error
@@ -322,13 +407,22 @@ class _CapturedLayer:
                 with torch.cuda.graph(
                     self.first_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"
                 ):
-                    self.output.copy_(self._first_pass())
+                    if self.recomputes:
+                        self.output.copy_(self._first_pass())
+                    else:
+                        # Held past the capture, so the pool never hands its saved activations to another capture.
+                        self.held_output = self._forward()
+                        with torch.no_grad():
+                            self.output.copy_(self.held_output)
                 self.kept = self.scope.held() if collective else []
                 with torch.cuda.graph(
                     self.backward_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"
                 ):
-                    computed = [gradient for gradient in self._recompute_backward() if gradient is not None]
-                    torch._foreach_copy_([buffer for buffer in self.gradients if buffer is not None], computed)
+                    computed = self._recompute_backward() if self.recomputes else self._backward(self.held_output)
+                    torch._foreach_copy_(
+                        [buffer for buffer in self.gradients if buffer is not None],
+                        [gradient for gradient in computed if gradient is not None],
+                    )
         except RuntimeError as error:
             if not collective:
                 if not gpu_fallback.FALL_BACK:
@@ -356,15 +450,32 @@ class _CapturedLayer:
 
     def _recompute_backward(self) -> tuple[torch.Tensor | None, ...]:
         hidden = self.hidden.detach().requires_grad_(self.input_needs_grad)
-        inputs = ([hidden] if self.input_needs_grad else []) + [self.parameters[index] for index in self.trainable]
         with torch.enable_grad(), _parameters_swapped(self.slots, self._copies()), self.scope:
             output = self.function(hidden)
-        gradients = torch.autograd.grad(output, inputs, self.output_gradient, allow_unused=True)
+        return self._gradients(output, hidden, retain_graph=False)
+
+    def _forward(self) -> torch.Tensor:
+        """The forward with grad, as the layer runs unchecked: no recompute scope, so it keeps nothing for one."""
+        with torch.enable_grad(), _parameters_swapped(self.slots, self._copies()):
+            return self.function(self.hidden)
+
+    def _backward(self, output: torch.Tensor, *, retain_graph: bool = True) -> tuple[torch.Tensor | None, ...]:
+        return self._gradients(output, self.hidden, retain_graph=retain_graph)
+
+    def _gradients(self, output: torch.Tensor, hidden: torch.Tensor, *, retain_graph: bool) -> tuple:
+        """The gradients of ``hidden`` (``None`` where it takes none) and of the trainable parameters."""
+        inputs = ([hidden] if self.input_needs_grad else []) + [self.parameters[index] for index in self.trainable]
+        gradients = torch.autograd.grad(
+            output, inputs, self.output_gradient, allow_unused=True, retain_graph=retain_graph
+        )
         return gradients if self.input_needs_grad else (None, *gradients)
 
     def reads_parameters_of(self, call: _Call) -> bool:
-        """Whether the pinned parameters the graphs read in place are still the call's."""
-        return all(call.parameters[index] is self.parameters[index] for index in self.pinned)
+        """Whether the pinned parameters the graphs read in place are still the call's, where they were at capture."""
+        return all(
+            call.parameters[index] is self.parameters[index] and call.parameters[index].data_ptr() == storage
+            for index, storage in zip(self.pinned, self.pinned_storage, strict=True)
+        )
 
     def replay_first_pass(self, call: _Call) -> torch.Tensor:
         self._load(call)
@@ -376,8 +487,8 @@ class _CapturedLayer:
     def replay_backward(self, output_gradient: torch.Tensor) -> tuple[torch.Tensor | None, list[torch.Tensor | None]]:
         if not self.pending:
             raise RuntimeError(
-                "A graphed checkpoint ran backward with no first pass waiting on it, so its static input holds another "
-                "call's. Set HALO_CHECKPOINT_GRAPH_TOKENS=0 to run the layer's own checkpoint."
+                "A graphed layer ran backward with no first pass waiting on it, so its static input holds another "
+                "call's. Set HALO_CHECKPOINT_GRAPH_TOKENS=0 and HALO_GRAPHS_NO_RECOMPUTE=0 to run the layer eagerly."
             )
         self.output_gradient.copy_(output_gradient)
         static_gradients = self.gradients[1:]
@@ -388,6 +499,8 @@ class _CapturedLayer:
                 live.grad = live.grad.clone()
         self.backward_graph.replay()
         self.pending = False
+        if self.pool_generation is not None:
+            self.pool_generation.backward_replayed = True
         # Not held to the next step: under FSDP2 these are the unsharded parameters.
         self.live_parameters = []
         parameter_gradients: list[torch.Tensor | None] = [None] * len(self.parameters)
@@ -398,8 +511,9 @@ class _CapturedLayer:
 
 
 class _GraphedCheckpoint(torch.autograd.Function):
-    """The reentrant checkpoint's contract on replays: the forward keeps only the static input, and the backward
-    recomputes the layer and returns its input's and parameters' gradients, which autograd accumulates."""
+    """A captured layer's replays under autograd: the forward replays its forward graph, keeping only the static input
+    (or, without recompute, the activations in the pool), and the backward replays its backward graph and returns its
+    input's and parameters' gradients, which autograd accumulates."""
 
     @staticmethod
     def forward(ctx, captured: _CapturedLayer, call: _Call, hidden: torch.Tensor, *parameters: torch.Tensor):
@@ -437,8 +551,9 @@ class _LayerGraphs:
         self.prepared: tuple | None = None
         self.replayable = False
 
-    def call(self, function: Callable, args: tuple, kwargs: dict) -> _Call | None:
-        """The call as a graph takes it, or ``None`` for the eager checkpoint, logged unless graphs are off for it."""
+    def call(self, function: Callable, args: tuple, kwargs: dict, limit: int) -> _Call | None:
+        """The call as a graph takes it, or ``None`` for the eager path, logged unless graphs are off for it: past
+        ``limit`` tokens per forward among them."""
         layer = self.layer()
         if self.slots is None:
             self.slots = [
@@ -447,7 +562,7 @@ class _LayerGraphs:
                 for name, parameter in module._parameters.items()
                 if parameter is not None
             ]
-        reason = self._refusal(layer, function, args, kwargs)
+        reason = self._refusal(layer, function, args, kwargs, limit)
         if reason is not None:
             if reason:
                 _log_refusal(layer, reason)
@@ -471,9 +586,8 @@ class _LayerGraphs:
         keyword_tensors = [(tuple(names), tensor) for names, tensor in distinct.values()]
         return _Call(function, hidden, keyword_tensors, parameters, key)
 
-    def _refusal(self, layer: nn.Module, function: Callable, args: tuple, kwargs: dict) -> str | None:
-        """``""`` where graphs are off for the call (past the token budget, no grad, a layer refused before)."""
-        limit = graph_tokens()
+    def _refusal(self, layer: nn.Module, function: Callable, args: tuple, kwargs: dict, limit: int) -> str | None:
+        """``""`` where graphs are off for the call (past ``limit``, no grad, a layer refused before)."""
         if self.refused or limit <= 0 or not torch.is_grad_enabled():
             return ""
         if len(args) != 1 or not isinstance(args[0], torch.Tensor) or kwargs:
@@ -507,9 +621,7 @@ class _LayerGraphs:
         drops the graphs, on every rank alike, as the rebuild is itself collective; a call off the capture in any other
         way only runs eagerly."""
         layer = self.layer()
-        if not self.hooks_read:
-            self.hooks, self.hooks_read = _registration(layer)[2](layer), True
-        if self.hooks is None:
+        if self._collective_hooks() is None:
             return None
         hidden = args[0] if args and isinstance(args[0], torch.Tensor) else None
         if hidden is None:
@@ -575,22 +687,26 @@ class _LayerGraphs:
         self._log_capture(layer, call)
         return _GraphedCheckpoint.apply(self.captured, call, call.hidden, *call.parameters)
 
-    def run(self, call: _Call, inner: Callable) -> torch.Tensor:
+    def run(self, call: _Call, eager: Callable[[], torch.Tensor]) -> torch.Tensor:
+        """A layer without collectives: replay the call, or capture at its :data:`CAPTURE_CALL`-th one, else ``eager()``
+        (its checkpoint, or its plain forward where unchecked). Without recompute, one capture serves both."""
         self.calls += 1
         layer = self.layer()
         captured = self.captured
         if captured is not None:
-            if captured.key == call.key and not captured.pending:
+            if captured.key == call.key and not captured.pending and captured.reads_parameters_of(call):
                 return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
             if captured.pending:
                 _log_refusal(layer, "a second forward before the first's backward")
-            else:
+            elif captured.key != call.key:
                 _log_refusal(layer, f"a call off the captured shapes (hidden state {list(call.hidden.shape)})")
+            else:
+                _log_refusal(layer, "a parameter it reads in place was replaced or moved")
         elif self.calls == 1:
             self.first_key = call.key
         elif self.calls == CAPTURE_CALL and call.key == self.first_key:
             try:
-                self.captured = _CapturedLayer(call, self.slots, None)
+                self.captured = _CapturedLayer(call, self.slots, None, recomputes=not uses_recompute_free_graphs())
             except _Refused as refused:
                 self.refused = True
                 _log_refusal(layer, str(refused))
@@ -599,7 +715,41 @@ class _LayerGraphs:
                 return _GraphedCheckpoint.apply(self.captured, call, call.hidden, *call.parameters)
         elif self.calls == CAPTURE_CALL:
             _log_refusal(layer, "its first two calls differ in shape, and graphs capture only in the warm-up")
-        return inner(call.function, call.hidden)
+        return eager()
+
+    def run_unchecked(self, function: Callable, args: tuple) -> torch.Tensor:
+        """An unchecked call of ``function``, a partial of the layer's forward: replayed without recompute on a forward
+        of at most :func:`unchecked_graph_tokens` tokens. A layer running collectives runs it as is, as its graphs
+        exist only inside its checkpoint."""
+        call = (
+            None if self._collective_hooks() is not None else self.call(function, args, {}, unchecked_graph_tokens())
+        )
+        if call is None:
+            return function(*args)
+        return self.run(call, functools.partial(function, *args))
+
+    def drop_recompute_free_capture(self, hidden: torch.Tensor) -> None:
+        """A checkpointed training call past the checkpoint's budget, of a layer holding a recompute-free capture made
+        unchecked: the recompute plan checkpointed it again to free its activations, which the capture holds, so the
+        capture goes and the layer runs its checkpoint from now on."""
+        captured = self.captured
+        if (
+            captured is None
+            or captured.recomputes
+            or not torch.is_grad_enabled()
+            or hidden.numel() // max(hidden.shape[-1], 1) <= graph_tokens()
+        ):
+            return
+        self.captured, self.refused = None, True
+        _log_refusal(
+            self.layer(), "checkpointed again past the checkpoint's budget, it drops its recompute-free graphs"
+        )
+
+    def _collective_hooks(self) -> CollectiveGraphHooks | None:
+        if not self.hooks_read:
+            layer = self.layer()
+            self.hooks, self.hooks_read = _registration(layer)[2](layer), True
+        return self.hooks
 
     @staticmethod
     def _log_capture(layer: nn.Module, call: _Call) -> None:
@@ -607,8 +757,9 @@ class _LayerGraphs:
         if is_global_main_process() and shape not in _shapes_logged:
             _shapes_logged.add(shape)
             logger.info(
-                f"Replaying the reentrant checkpoint of {type(layer).__name__} layers as CUDA graphs at hidden state "
-                f"{list(call.hidden.shape)} (HALO_CHECKPOINT_GRAPH_TOKENS={graph_tokens()})"
+                f"Replaying {type(layer).__name__} layers as CUDA graphs at hidden state {list(call.hidden.shape)} "
+                f"(HALO_CHECKPOINT_GRAPH_TOKENS={graph_tokens()}, HALO_GRAPHS_NO_RECOMPUTE={uses_recompute_free_graphs()}, "
+                f"HALO_UNCHECKED_GRAPH_TOKENS={unchecked_graph_tokens()})"
             )
 
 
@@ -624,7 +775,7 @@ def graphed_checkpoint_func(layer: nn.Module, inner: Callable) -> Callable:
     def graphed(function: Callable, *args, **kwargs):
         graphs = layer._checkpoint_graphs
         # Built at most once, and for a layer running collectives only where a decision reads it.
-        build_call = functools.cache(functools.partial(graphs.call, function, args, kwargs))
+        build_call = functools.cache(lambda: graphs.call(function, args, kwargs, graph_tokens()))
         hooks = graphs.prepare(function, args, build_call)
         if hooks is not None:
             if not (graphs.replayable and torch.is_grad_enabled()):
@@ -634,8 +785,25 @@ def graphed_checkpoint_func(layer: nn.Module, inner: Callable) -> Callable:
             return graphs.run_collective(build_call(), hooks, functools.partial(inner, function, *args, **kwargs))
         call = build_call()
         if call is None:
+            if args and isinstance(args[0], torch.Tensor):
+                graphs.drop_recompute_free_capture(args[0])
             return inner(function, *args, **kwargs)
-        return graphs.run(call, inner)
+        return graphs.run(call, functools.partial(inner, function, *args, **kwargs))
 
     graphed._graphed = True
     return graphed
+
+
+def unchecked_graphs_forward(forward: Callable) -> Callable:
+    """``forward``, a registered layer class's, that under :func:`uses_recompute_free_graphs` replays an instance the
+    recompute plan left unchecked as graphs, where its checkpoint function was made graphed; checkpointed and eval calls
+    run ``forward``, the checkpointed ones through their checkpoint's graphs."""
+
+    @functools.wraps(forward)
+    def forward_or_replay(self, *args, **kwargs):
+        graphs = getattr(self, "_checkpoint_graphs", None)
+        if graphs is None or self.gradient_checkpointing or not self.training or not uses_recompute_free_graphs():
+            return forward(self, *args, **kwargs)
+        return graphs.run_unchecked(functools.partial(forward, self, **kwargs), args)
+
+    return forward_or_replay

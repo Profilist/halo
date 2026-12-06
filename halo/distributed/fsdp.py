@@ -3,7 +3,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 
 import functools
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.distributed as dist
@@ -17,6 +17,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import (
     _cast_fp_tensor,
     is_bw,
 )
+from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from torch.distributed.fsdp._fully_shard._fsdp_state import disable_if_config_true
 from torch.distributed.tensor import DTensor
@@ -25,6 +26,11 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag
+from halo.models.checkpoint_graphs import (
+    admits_recompute_free_graphs,
+    register_pinned_parameters,
+    uses_recompute_free_graphs,
+)
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -378,6 +384,30 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _keep_unsharded_storage() -> None:
+    """``free_unsharded_param`` of a kept parameter: the storage stays for the next all-gather to write into."""
+
+
+def _init_and_pin_unsharded_param(fsdp_param: FSDPParam, init: Callable[[], None]) -> None:
+    init()
+    register_pinned_parameters([fsdp_param._unsharded_param])
+
+
+def install_kept_unsharded_storage(group: FSDPParamGroup) -> None:
+    """Keep ``group``'s gathered plain parameters at one address for the run, pinned for CUDA graphs to read in place
+    from their first gather: a reshard leaves their storage allocated and the next all-gather writes into it, where
+    FSDP2 frees it after each backward and may gather the next step's elsewhere. A ZeRO-2 group holds it from forward to
+    backward anyway; this adds the span from a backward's end to the next forward's gather, outside the step's peak. A
+    DTensor parameter (TP), which graphs refuse, keeps FSDP2's free."""
+    for fsdp_param in group.fsdp_params:
+        if fsdp_param.is_dtensor:
+            continue
+        fsdp_param.free_unsharded_param = _keep_unsharded_storage
+        fsdp_param.init_unsharded_param = functools.partial(
+            _init_and_pin_unsharded_param, fsdp_param, fsdp_param.init_unsharded_param
+        )
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -465,6 +495,12 @@ def apply_fsdp2_per_layer(
             _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
+            if (
+                not reshard_after_forward
+                and uses_recompute_free_graphs()
+                and any(map(admits_recompute_free_graphs, unit_layers))
+            ):
+                install_kept_unsharded_storage(unit_layers[0]._get_fsdp_state()._fsdp_param_group)
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])

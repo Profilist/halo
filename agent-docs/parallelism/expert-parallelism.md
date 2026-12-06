@@ -484,7 +484,8 @@ The non-reentrant checkpoint, a `no_grad` forward and a CUDA-graph capture keep 
 the [recompute plan](../training-methods/callbacks.md#recomputeplancallback) marked it from a measured step. The plan
 can also leave a layer unchecked: its checkpointing flag goes off between steps, so it opens no scope, its EP layer
 dispatches and combines as without checkpointing, and its Mamba scan keeps its graph's saved state; a layer replaying
-CUDA graphs never reads a recompute and is never unchecked. On one
+CUDA graphs never reads a recompute and is never unchecked, and an unchecked one replays only
+[without recompute](#cuda-graphs-on-short-forwards). On one
 B200, a Lightning layer's recompute at 6x8192 takes 1.67 ms to rebuild the 1.0 GB `in_proj` output and 2.78 ms for
 the FA4 forward, whose output and log-sum-exp take 0.41 GB. `test_nemotron_h_recompute_keeps.py` (Lightning's Mamba
 and attention widths) and `test_ep_recompute_keeps.py` (EP=2, through the SFT trainer) hold the loss and every
@@ -513,6 +514,18 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   Keyword scalars and every shape belong to the captured key. Outputs are written outside the graphs' one pool per
   device, which then holds only what each graph is done with by its end, since the backward graphs replay in the reverse
   of their capture.
+- **Without recompute** (`HALO_GRAPHS_NO_RECOMPUTE`, off). A layer without collectives replays its forward with grad,
+  whose saved activations stay in the pool, and its backward, so nothing is recomputed: where it is checkpointed within
+  `HALO_CHECKPOINT_GRAPH_TOKENS`, and where the recompute plan left it unchecked within `HALO_UNCHECKED_GRAPH_TOKENS`
+  (8,192), which a Nemotron-H block's forward reaches through `unchecked_graphs_forward`. One capture serves both, as
+  neither recomputes; an unchecked call it refuses runs the plain forward. The activations stay allocated between
+  steps, and a layer the plan checkpoints again past the checkpoint's budget drops its graphs to free them. The
+  captures of one forward share a pool; a capture in a later step takes a new one, as its activations could sit in an
+  earlier graph's temporaries. A ZeRO-2 unit holding such a layer keeps its gathered parameters at one address
+  (`install_kept_unsharded_storage`, `halo/distributed/fsdp.py`): a reshard leaves their storage allocated and the
+  next all-gather writes into it, and from their first gather they are pinned for the graphs, which read them in place
+  with no static copy. An MoE block keeps its recompute graphs. `test_nemotron_h_checkpoint_graphs.py` holds each step's
+  loss and gradients to the eager run's bit for bit, captured on either path and in two steps.
 - **Refused.** Autocast, a hook on a submodule (a replay skips it), a dropout module (the recompute would draw anew), a
   parameter that is not a plain tensor (a sharded DTensor), a non-reentrant checkpoint, and what the family refuses: on
   Nemotron-H a cache, a row of several documents and attention dropout.
