@@ -9,10 +9,12 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from torch.utils.weak import WeakIdKeyDictionary
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
+from halo.env import env_flag
 from halo.kernels.gpu_fallback import supports_gluon
 
 # Rows one forward program normalizes per group. A backward program takes ``_BWD_ROWS`` rows a step for
@@ -23,6 +25,18 @@ _WARPS = 2
 _BWD_ROWS = 2
 _BWD_STEPS = 16
 _BWD_WARPS = 2
+# The backward writes a strided gate's gradient at the gate's row stride (on), which the Mamba mixer's conv-scan backward
+# takes whole as its projection's gradient instead of copying the gate's columns in; 0 writes it contiguous.
+DGATE_AT_GATE_STRIDE = env_flag("HALO_GATED_NORM_DGATE_AT_GATE_STRIDE", True)
+# The gate gradients the backward wrote into rows of their own, wider than the gate: no one else's columns lie beside.
+_dgates_in_own_rows = WeakIdKeyDictionary()
+
+
+def is_dgate_in_own_rows(dgate: torch.Tensor | None) -> bool:
+    """Whether the backward wrote ``dgate`` into fresh rows at the gate's stride, whose other columns are free."""
+    return dgate is not None and dgate in _dgates_in_own_rows
+
+
 # The Gluon backward on the GPUs it was measured on: one program per Triton block of _BWD_STEPS steps, the next step's
 # rows in flight beside the step's own (a ring of 2), and its rstd two steps ahead.
 _GLUON_BWD_RING = 2
@@ -78,6 +92,7 @@ def _gated_norm_bwd_kernel(
     stride_dout,
     stride_x,
     stride_gate,
+    stride_dgate,
     HIDDEN: tl.constexpr,
     GROUP: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -112,7 +127,9 @@ def _gated_norm_bwd_kernel(
             mask=mask,
         )
         dgate = dgated * xf * sigmoid * (1.0 + gate * (1.0 - sigmoid))
-        tl.store(dgate_ptr + row[:, None] * HIDDEN + col[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
+        tl.store(
+            dgate_ptr + row[:, None] * stride_dgate + col[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask
+        )
     tl.store(dweight_ptr + program.to(tl.int64) * HIDDEN + col, dweight, mask=in_group)
 
 
@@ -144,6 +161,7 @@ def _gluon_gated_norm_bwd_kernel(
     stride_dout,
     stride_x,
     stride_gate,
+    stride_dgate,
     HIDDEN: gl.constexpr,
     GROUP: gl.constexpr,
     BLOCK: gl.constexpr,
@@ -212,7 +230,9 @@ def _gluon_gated_norm_bwd_kernel(
         out = row[:, None] * HIDDEN + col[None, :]
         gl.store(dx_ptr + out, (dgated * gate * sigmoid).to(dx_ptr.dtype.element_ty), mask=mask)
         dgate = dgated * xf * sigmoid * (1.0 + gate * (1.0 - sigmoid))
-        gl.store(dgate_ptr + out, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
+        gl.store(
+            dgate_ptr + row[:, None] * stride_dgate + col[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask
+        )
         if item % STEPS == STEPS - 1:
             block = program + (item // STEPS) * programs
             gl.store(dweight_ptr + block.to(gl.int64) * HIDDEN + col, dweight, mask=in_group)
@@ -263,23 +283,29 @@ class _GatedRMSNorm(torch.autograd.Function):
         rows, hidden = x_rows.shape
         dout = _rows_of(dout, hidden)
         dx = torch.empty(x_shape, device=dout.device, dtype=x_rows.dtype)
-        dgate = torch.empty(gate_shape, device=dout.device, dtype=gate_rows.dtype)
+        # A gate that is the leading columns of wider rows (a fused projection's) takes its gradient at their stride, in
+        # rows as wide, so the projection's backward can take those rows whole instead of copying the columns in.
+        width = max(gate_rows.stride(0), hidden) if DGATE_AT_GATE_STRIDE else hidden
+        dgate = torch.empty(rows, width, device=dout.device, dtype=gate_rows.dtype)[:, :hidden]
         programs = triton.cdiv(rows, _BWD_ROWS * _BWD_STEPS)
         dweight = torch.empty(programs, hidden, device=dout.device, dtype=torch.float32)
         groups = hidden // group
         if _uses_gluon_backward(dout, x_rows, gate_rows, group):
             _gluon_gated_norm_bwd_kernel[(programs, groups)](
                 dout, x_rows, gate_rows, weight, rstd, dx, dgate, dweight, rows, programs, dout.stride(0),
-                x_rows.stride(0), gate_rows.stride(0), HIDDEN=hidden, GROUP=group,
+                x_rows.stride(0), gate_rows.stride(0), dgate.stride(0), HIDDEN=hidden, GROUP=group,
                 BLOCK=triton.next_power_of_2(group), ROWS=_BWD_ROWS, STEPS=_BWD_STEPS, RING=_GLUON_BWD_RING,
                 num_warps=_BWD_WARPS,
             )  # fmt: skip
         else:
             _gated_norm_bwd_kernel[(programs, groups)](
                 dout, x_rows, gate_rows, weight, rstd, dx, dgate, dweight, rows, dout.stride(0), x_rows.stride(0),
-                gate_rows.stride(0), HIDDEN=hidden, GROUP=group, BLOCK=triton.next_power_of_2(group),
+                gate_rows.stride(0), dgate.stride(0), HIDDEN=hidden, GROUP=group, BLOCK=triton.next_power_of_2(group),
                 ROWS=_BWD_ROWS, STEPS=_BWD_STEPS, num_warps=_BWD_WARPS,
             )  # fmt: skip
+        dgate = dgate.unflatten(0, gate_shape[:-1])
+        if width > hidden:
+            _dgates_in_own_rows[dgate] = True
         return dx, dgate, dweight.sum(0).to(weight.dtype), None, None, None
 
 
