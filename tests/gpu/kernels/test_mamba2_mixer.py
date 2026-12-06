@@ -17,7 +17,8 @@ from causal_conv1d import causal_conv1d_fn
 from torch.utils.checkpoint import checkpoint
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
-from halo.kernels import mamba2_scan
+import halo.kernels.gated_rms_norm as gated_norm_kernels
+from halo.kernels import mamba2_mixer, mamba2_scan
 from halo.kernels.gated_rms_norm import gated_rms_norm
 from halo.kernels.mamba2_mixer import Mamba2Geometry, mamba2_conv_scan
 from halo.kernels.mamba2_scan import mamba2_chunk_scan
@@ -144,6 +145,31 @@ def test_repeat_calls_are_identical(device, geometry, batch, length) -> None:
         assert torch.equal(output, first_output), "the output changed between identical calls"
         for name, grad in grads.items():
             assert torch.equal(grad, first_grads[name]), f"d{name} changed between identical calls"
+
+
+def test_the_projection_gradient_takes_the_gate_rows_whole(device) -> None:
+    """``HALO_GATED_NORM_DGATE_AT_GATE_STRIDE``: the gated norm writes the gate's gradient into rows of the projection's
+    width, which the conv-scan backward takes whole, copying only dt's columns in, to the copying path's bits."""
+    geometry = _GEOMETRIES["lightning"]
+    inputs = _inputs(2, 333, geometry, device)
+    weights = torch.randn(2, 333, geometry.inner, device=device, dtype=torch.float64)
+    runs, copies = {}, {}
+    for strided in (False, True):
+        calls = []
+        copy = mamba2_mixer._copy_columns
+        with (
+            patch.object(gated_norm_kernels, "DGATE_AT_GATE_STRIDE", strided),
+            patch.object(
+                mamba2_mixer, "_copy_columns", lambda src, dst: (calls.append(src.shape[-1]), copy(src, dst))
+            ),
+        ):
+            runs[strided] = _run(_fused, inputs, weights, geometry)
+        copies[strided] = calls
+    assert copies == {False: [geometry.inner, geometry.heads], True: [geometry.heads]}, copies
+    (output, grads), (strided_output, strided_grads) = runs[False], runs[True]
+    assert torch.equal(output, strided_output)
+    for name, grad in grads.items():
+        assert torch.equal(grad, strided_grads[name]), f"d{name} moved"
 
 
 def _lightning_mixer(device):
@@ -299,6 +325,11 @@ def run(ctx):
     )
     record_check(
         checks, "the_state_walks_keep_the_mixer_bits", lambda: test_the_state_walks_keep_the_mixer_bits(device)
+    )
+    record_check(
+        checks,
+        "the_projection_gradient_takes_the_gate_rows_whole",
+        lambda: test_the_projection_gradient_takes_the_gate_rows_whole(device),
     )
     return {"checks": checks}
 

@@ -13,6 +13,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.causal_conv1d import MAX_WIDTH, causal_conv1d_backward, causal_conv1d_forward
+from halo.kernels.gated_rms_norm import is_dgate_in_own_rows
 from halo.kernels.mamba2_scan import (
     MAX_GRID_YZ,
     ChunkStates,
@@ -76,6 +77,16 @@ def _copy_columns(src: torch.Tensor, dst: torch.Tensor) -> None:
     )
 
 
+def _rows_around(dgate: torch.Tensor | None, projected: torch.Tensor) -> bool:
+    """Whether ``dgate`` is the leading columns of fresh rows shaped and strided as ``projected``."""
+    return (
+        is_dgate_in_own_rows(dgate)
+        and dgate.stride() == projected.stride()
+        and dgate.storage_offset() == 0
+        and dgate.untyped_storage().nbytes() >= projected.numel() * projected.element_size()
+    )
+
+
 def _scan_views(rows: torch.Tensor, geometry: Mamba2Geometry) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``x [batch, length, heads, head_dim]``, ``B`` and ``C [batch, length, groups, state]`` over the conv's channels."""
     batch, length = rows.shape[:2]
@@ -125,12 +136,16 @@ class _ConvScan(torch.autograd.Function):
             dy, None, x, projected[..., inner + channels :], A_log, B, C, D, dt_bias, None, SavedChunkScan(*saved),
             geometry.chunk, True, geometry.dt_limit, ScanGradients(dx, ddt, dB, dC), log_a=True,
         )  # fmt: skip
-        # Allocated once the scan's backward has released its state, as the eager path's joined gradient is.
-        dprojected = torch.empty_like(projected)
-        if dgate is None:
-            dprojected[..., :inner].zero_()
+        if _rows_around(dgate, projected):
+            # The gated norm wrote the gate's gradient into rows of the projection's width (its strided dgate).
+            dprojected = dgate.as_strided(projected.shape, projected.stride())
         else:
-            _copy_columns(dgate if dgate.stride(-1) == 1 else dgate.contiguous(), dprojected[..., :inner])
+            # Allocated once the scan's backward has released its state, as the eager path's joined gradient is.
+            dprojected = torch.empty_like(projected)
+            if dgate is None:
+                dprojected[..., :inner].zero_()
+            else:
+                _copy_columns(dgate if dgate.stride(-1) == 1 else dgate.contiguous(), dprojected[..., :inner])
         _copy_columns(ddt, dprojected[..., inner + channels :])
         dconv_weight, dconv_bias = causal_conv1d_backward(
             dconv_out,
