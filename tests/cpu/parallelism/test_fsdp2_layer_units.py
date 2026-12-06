@@ -519,7 +519,9 @@ def test_each_unit_is_one_group_reduced_once_per_pass(runs, case):
         for unit in (1, *UNIT_SIZES):
             run = _ok(rank_runs["cases"][f"{case.name}|{unit}"], case.name)
             layer_groups = math.ceil(case.layers / unit)
-            assert run["groups"] == run["param_groups"] == layer_groups + 2, (unit, run["groups"], run["param_groups"])
+            # Under ZeRO-2 the output head's own group leaves the root none.
+            groups, param_groups = run["groups"] - (not case.raf), run["param_groups"]
+            assert groups == param_groups == layer_groups + 2, (unit, run["groups"], param_groups)
             hooked_once = case.placement == "call" and case.rows > 1
             after = layer_groups if hooked_once else 0
             inside = layer_groups if case.placement == "call" else layer_groups * case.rows
@@ -537,13 +539,13 @@ def test_nested_groups_leave_their_layers_in_one_unit(runs):
         for unit in (1, *UNIT_SIZES):
             run = _ok(rank_runs["cases"][f"{case.name}|{unit}"], case.name)
             expected = math.ceil(case.layers / unit) + case.layers + 2
-            assert run["groups"] == run["param_groups"] == expected, (unit, run["groups"], run["param_groups"])
+            assert run["groups"] - 1 == run["param_groups"] == expected, (unit, run["groups"], run["param_groups"])
 
 
 def test_a_layer_of_another_dtype_opens_its_own_unit(runs):
     for rank_runs in runs:
         run = _ok(rank_runs["cases"][f"{Case(variant='odd_layer').name}|2"], "odd_layer")
-        assert run["groups"] == 3 + 2, run["groups"]
+        assert run["groups"] == 3 + 3, run["groups"]
 
 
 @pytest.mark.parametrize("case", PARTIAL_GC_CASES, ids=lambda case: case.name)
@@ -605,7 +607,8 @@ def test_the_wrap_groups_layers_under_zero2_and_not_under_zero3(single_rank_mesh
     groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
     states = [layer._get_fsdp_state() for layer in model.model.layers]
     units = [[index for index, state in enumerate(states) if state is each] for each in dict.fromkeys(states)]
-    assert units == expected and groups == len(expected) + 2, (units, groups)
+    # Under ZeRO-2 the output head takes a group of its own.
+    assert units == expected and groups == len(expected) + 2 + (not raf), (units, groups)
 
 
 def test_the_unit_hooks_internals_exist(single_rank_mesh):
