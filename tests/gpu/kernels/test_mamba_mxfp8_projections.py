@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """MXFP8 projections (HALO_MAMBA_MXFP8_PROJECTIONS): cuBLASLt's block-scaled product and input gradient against an fp64
 product of the same quantized operands (the GEMM itself) and within fp8's error of bf16, at Lightning's in and out
-projection shapes; the transposed weight quantization the input gradient reads equal to the plain one's transpose; the
-weight gradient bf16 bit for bit. Then Lightning's Mamba mixer: a middle layer multiplies both projections on MXFP8,
+projection shapes; the same bits with every scale buffer allocated as NaN; the transposed weight quantization the input
+gradient reads equal to the plain one's transpose; the weight gradient bf16 bit for bit. Then Lightning's Mamba mixer: a middle layer multiplies both projections on MXFP8,
 forward and input gradient, within fp8's error of bf16, a scoped reentrant checkpoint (the recompute replaying the
 out projection graph-only) gives the plain run's gradients bit for bit, the model's first Mamba layer stays bf16, and
 the control, scales read from the wrong tile, fails the error bound."""
@@ -60,6 +60,27 @@ def test_the_product_and_input_gradient_match_their_operands(device, out_feature
     log(f"  {out_features}x{in_features} rows {rows}: " + ", ".join(f"{k} {v:.2e}" for k, v in errors.items()))
     assert errors["product_vs_its_operands"] <= _GEMM_TOL and errors["input_grad_vs_its_operands"] <= _GEMM_TOL
     assert errors["product_vs_bf16"] <= _FP8_TOL and errors["input_grad_vs_bf16"] <= _FP8_TOL
+
+
+def _poisoned_scale_buffers(lead, tiles, k, device):
+    shape = (lead, tiles, -(-k // 128), 32, 4, 4)
+    return torch.full(shape, 0xFF, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+
+
+def test_unwritten_scale_bytes_never_reach_an_output(device, out_features, in_features) -> None:
+    """With every scale buffer allocated as 0xFF (e8m0's NaN), the product and the input gradient are finite and the same
+    bits: cuBLASLt reads the bytes no kernel writes (rows past M, a weight's rows past N) only for outputs it drops, and
+    every K-tail pad (in_proj's input gradient contracts over 10,304 = 322 blocks) is written as 2^0."""
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    x = torch.randn(272, in_features, generator=generator, device=device).bfloat16()
+    weight = (torch.randn(out_features, in_features, generator=generator, device=device) / in_features**0.5).bfloat16()
+    grad = torch.randn(272, out_features, generator=generator, device=device).bfloat16()
+    clean = (mxfp8_matmul(x, weight), mxfp8_input_grad(grad, weight))
+    with patch.object(blocked_mxfp8, "_scale_buffer", _poisoned_scale_buffers):
+        poisoned = (mxfp8_matmul(x, weight), mxfp8_input_grad(grad, weight))
+    for name, a, b in zip(("product", "input_grad"), clean, poisoned, strict=True):
+        assert bool(torch.isfinite(b).all()), f"{name}: a NaN scale byte reached it"
+        assert torch.equal(a, b), f"{name} moved with the unwritten scale bytes poisoned"
 
 
 def test_the_transposed_weight_is_the_plain_ones_transpose(device, out_features, in_features) -> None:
@@ -184,6 +205,11 @@ def run(ctx):
                     test_the_product_and_input_gradient_match_their_operands, device, out_features, in_features, rows
                 ),
             )
+        record_check(
+            checks,
+            f"unwritten_scale_bytes_never_reach_an_output[{out_features}x{in_features}]",
+            functools.partial(test_unwritten_scale_bytes_never_reach_an_output, device, out_features, in_features),
+        )
         record_check(
             checks,
             f"transposed_weight_is_the_plain_ones_transpose[{out_features}x{in_features}]",
