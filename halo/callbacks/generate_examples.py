@@ -7,8 +7,6 @@ from contextlib import contextmanager
 import pandas as pd
 import torch
 import torch.distributed as dist
-import wandb
-from clearml import Task
 from datasets import Dataset
 from tabulate import tabulate
 from torch.distributed.tensor import DTensor
@@ -220,7 +218,10 @@ class GenerateExamplesCallback(TrainerCallback):
         return record
 
     def _log_results(self, df: pd.DataFrame, state: TrainerState):
+        # Imported here, not at module level: in the training import chain the two cost 20-30 s per rank.
         if self.logger_backend == "clearml":
+            from clearml import Task  # noqa: PLC0415
+
             task = Task.current_task()
             if task:
                 task_logger = task.get_logger()
@@ -231,4 +232,6 @@ class GenerateExamplesCallback(TrainerCallback):
                     table_plot=df,
                 )
         elif self.logger_backend == "wandb":
+            import wandb  # noqa: PLC0415
+
             wandb.log({f"eval/generated_text_{state.global_step}": wandb.Table(dataframe=df)})
