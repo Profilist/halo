@@ -106,6 +106,10 @@ def configure_training_run(args, training_config, script_name: str, *, overwrite
     # per packed-row width (fla keys on ceil(tokens/1024)) while every peer waits in the next collective.
     ensure_fa4_kernel_cache_env()
     anchor_jit_cache_dir("TRITON_CACHE_DIR", "triton_cache")
+    # DeepEP's JIT kernels, templated on the token capacity so each new shape compiles its own (~20 s in step 1), and
+    # quack's autotune picks live under $HOME by default, which a fresh container loses.
+    anchor_jit_cache_dir("EP_JIT_CACHE_DIR", "deep_ep_jit_cache")
+    anchor_jit_cache_dir("QUACK_HOME", "quack_home")
 
     # Process-global: the embedding script's SentenceTransformer branch skips load_distributed_model, and the image's
     # TF32 default collapses adjacent RoPE positions past 2048 tokens.
