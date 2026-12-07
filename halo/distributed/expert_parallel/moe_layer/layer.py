@@ -26,12 +26,14 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
-from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
+from halo.distributed.grad_reduce import GRAD_HOOK_FUSED, SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag, env_optional_flag
 from halo.hardware import current_device
+from halo.kernels.hook_casts import take_into
 from halo.log import warn_once
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR, has_expert_load_token_weights
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.consensus import rank_consensus
@@ -565,3 +567,27 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
     """This model's EP layers as ``(module path, layer)``. By ``isinstance``, since a PEFT ``modules_to_save`` wrapper
     forwards ``__getattr__`` to the layer it holds and a probe would match it too."""
     return [(name, module) for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
+
+
+# The EP layers' expert kernels (grouped GEMMs, the routing sort and permute, the quack expert FFN and its MXFP8
+# quantizes) and the gradient hooks' fused take compile in the load-time warm-up rather than at step 1's first dispatch.
+# 0 leaves them to the first forward.
+WARM_EP_AT_LOAD = env_flag("HALO_EP_WARM_AT_LOAD", True)
+
+
+def warm_ep_layer_kernels(model: nn.Module) -> None:
+    """Each CUDA EP layer's expert kernels, as its first forward warms them (and latches), and the hooks' fused take.
+    Rank-local, no collective."""
+    layers = [layer for _, layer in named_ep_layers(model)] if WARM_EP_AT_LOAD else []
+    for layer in layers:
+        half = [p for p in layer.parameters() if p.is_cuda and p.dtype in (torch.bfloat16, torch.float16)]
+        if half:
+            layer._warm_expert_kernels(half[0].device, half[0].dtype, layer.hidden_dim, layer.top_k)
+    if layers and GRAD_HOOK_FUSED and torch.cuda.is_available():
+        take_into(
+            torch.zeros(1024, dtype=torch.bfloat16, device=current_device()),
+            torch.empty(1024, device=current_device()),
+        )
+
+
+register_kernel_warmup(warm_ep_layer_kernels)
