@@ -1,18 +1,24 @@
 #!/usr/bin/env python
 """Which Mamba mixers multiply their projections on MXFP8: only under HALO_MAMBA_MXFP8_PROJECTIONS, on forwards of at
 least HALO_MAMBA_MXFP8_MIN_TOKENS tokens, off the model's first and last HALO_MAMBA_MXFP8_EDGE_LAYERS Mamba layers, and
-where both projections are plain ones the kernels take; the MLP's and attention's under their own knobs."""
+where both projections are plain ones the kernels take; the MLP's and attention's under their own knobs. A keep site
+checks its projection only where kernels, a replay or a hold read the answer."""
 
+import functools
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
+from torch import nn
+from torch.utils.checkpoint import checkpoint
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
 from halo.kernels.lowp.mxfp8_linear import LinearKernels
+from halo.models import gradient_checkpointing
 from halo.models.families import nemotron_h
+from halo.models.gradient_checkpointing import layer_recompute, scoped_checkpoint_func
 from tests.common.nemotron_h import tiny_lightning_config
 
 _TYPES = ["mamba", "moe", "mamba", "attention", "mamba", "moe", "mamba", "mamba"]  # Mamba at 0, 2, 4, 6, 7
@@ -109,6 +115,53 @@ def test_the_dense_paths_match_upstream_on_a_plain_product(monkeypatch, kind):
     torch.testing.assert_close(output, reference[0])
     for grad, expected in zip(grads, reference[1], strict=True):
         torch.testing.assert_close(grad, expected)
+
+
+@pytest.mark.parametrize(
+    ("planned", "keeps", "checks", "products"), [(False, False, 0, 1), (True, False, 1, 2), (True, True, 2, 1)]
+)
+def test_a_keep_site_checks_its_projection_only_where_the_answer_is_read(
+    monkeypatch, planned, keeps, checks, products
+):
+    """Unchecked, the product alone; a planned layer's first pass checks it, and a keeping layer's recompute checks it
+    again to replay the held product in place of computing it, with the unchecked output and gradients."""
+    counts = {"checks": 0, "products": 0}
+
+    def counted(name, function):
+        def call(*args):
+            counts[name] += 1
+            return function(*args)
+
+        return call
+
+    monkeypatch.setattr(
+        nemotron_h, "is_plain_projection", counted("checks", gradient_checkpointing.is_plain_projection)
+    )
+    monkeypatch.setattr(nemotron_h, "plain_product", counted("products", gradient_checkpointing.plain_product))
+    torch.manual_seed(0)
+    owner = nn.Linear(16, 16, bias=False)
+    hidden = torch.randn(4, 16)
+
+    def forward(x):
+        return torch.tanh(nemotron_h._kept_projection(forward, owner, x))
+
+    def step(function):
+        owner.weight.grad = None
+        x = hidden.clone().requires_grad_(True)
+        output = function(forward, x) if function is not None else forward(x)
+        output.square().sum().backward()  # the reentrant checkpoint takes no autograd.grad
+        return output.detach(), x.grad, owner.weight.grad
+
+    reference = step(None)
+    counts.update(checks=0, products=0)
+    function = None
+    if planned:
+        layer_recompute(owner).keeps = keeps
+        function = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True), layer_recompute(owner))
+    got = step(function)
+    assert (counts["checks"], counts["products"]) == (checks, products), counts
+    for value, expected in zip(got, reference, strict=True):
+        assert torch.equal(value, expected)
 
 
 if __name__ == "__main__":

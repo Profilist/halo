@@ -3,9 +3,11 @@
 unchecked, its indices, gate weights and both gradients equal a reentrant recompute's bit for bit, and against the dense
 path the layer took unchecked before, the indices, gate weights and weight gradient are bitwise and the input gradient
 is at least as close to fp64; with ``HALO_EP_ROUTER_SPARSE_GRAD`` off it is the dense path's bit for bit. The
-dispatch's gradient, a strided view of the wire rows, sums into the input gradient inside the gather's kernel with the
-bits of autograd's add (``HALO_EP_ROUTER_DISPATCH_GRAD_SUM``), at the test's width and at Lightning's 49,152 x 2,688,
-where the two backwards are timed."""
+selection's product under no_grad, which skips the autograd function, and the expert-load count added into its counter
+(one histogram kernel on CUDA) keep the bits of the function's product and of counting apart. The dispatch's gradient,
+a strided view of the wire rows, sums into the input gradient inside the gather's kernel with the bits of autograd's add
+(``HALO_EP_ROUTER_DISPATCH_GRAD_SUM``), at the test's width and at Lightning's 49,152 x 2,688, where the two backwards
+are timed."""
 
 import torch
 from torch import nn
@@ -15,7 +17,7 @@ from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer import shared_experts_layer
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
-from halo.kernels import fp32_matmul
+from halo.kernels import fp32_matmul, histogram
 from halo.models.gradient_checkpointing import RecomputeScope
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.harness import gpu_test_main, record_check
@@ -109,6 +111,33 @@ def test_against_the_dense_path() -> None:
         assert torch.equal(got, want), "with the knob off the unchecked router left the dense path's bits"
 
 
+def test_the_selection_product_is_the_functions() -> None:
+    layer, flat, _ = _case()
+    with torch.no_grad():
+        selection = fp32_matmul.linear_fp32(flat, layer.gate.weight)
+    assert torch.equal(selection, fp32_matmul._LinearFp32.apply(flat, layer.gate.weight).detach())
+
+
+def test_the_load_count_in_place_keeps_the_counted_apart_bits() -> None:
+    layer, flat, _ = _case()
+    layer.train().enable_bias_balancing()
+    with torch.no_grad():
+        selections = [layer._route_hidden_states(flat.roll(shift, 0))[0] for shift in range(8)]
+    counters = {}
+    for in_place in (False, True):
+        histogram.LOAD_COUNT_IN_PLACE = in_place
+        layer.expert_load_counter = None
+        try:
+            with torch.enable_grad():
+                for indices in selections:
+                    layer._record_expert_load(indices)
+        finally:
+            histogram.LOAD_COUNT_IN_PLACE = True
+        counters[in_place] = layer.expert_load_counter
+    assert counters[True].sum().item() == 8 * flat.shape[0] * CONFIG["num_experts_per_tok"]
+    assert torch.equal(counters[True], counters[False]), "the in-place count left the counted-apart bits"
+
+
 def _summed(layer, flat, grad, dispatch_grad):
     """``(input gradient, router weight gradient)`` with the dispatch's gradient arriving beside the gate weights'."""
     layer.gate.weight.grad = None
@@ -183,6 +212,8 @@ def run(ctx) -> dict:
     metrics: dict[str, float] = {}
     record_check(checks, "unchecked_equals_the_recompute", test_unchecked_equals_the_recompute)
     record_check(checks, "against_the_dense_path", test_against_the_dense_path)
+    record_check(checks, "selection_product_is_the_functions", test_the_selection_product_is_the_functions)
+    record_check(checks, "load_count_in_place", test_the_load_count_in_place_keeps_the_counted_apart_bits)
     record_check(
         checks, "dispatch_gradient_sums_in_the_gather_kernel", test_the_dispatch_gradient_sums_in_the_gather_kernel
     )

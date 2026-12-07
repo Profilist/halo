@@ -7,6 +7,13 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag
+
+# Unweighted counts go straight into a live counter, the same fp32 integers while each count stays below 2**24, where
+# every partial sum is exact: on CUDA one kernel adds each program's histogram into it, without a scatter of ones
+# contending on its bins; elsewhere a scatter of ones, two launches where counting apart and adding takes four. 0 counts
+# apart.
+LOAD_COUNT_IN_PLACE = env_flag("HALO_MOE_LOAD_COUNT_IN_PLACE", True)
 # Ids one program counts, and the most bins its histogram holds in registers.
 _HISTOGRAM_BLOCK = 4096
 _HISTOGRAM_MAX_BINS = 1024
@@ -36,18 +43,23 @@ def sync_free_bincount(
 def accumulate_bincount(
     counter: torch.Tensor | None, indices: torch.Tensor, size: int, *, weights: torch.Tensor | None = None
 ) -> torch.Tensor:
-    """``counter`` is ``None`` until the first forward that routes and is added into in place afterwards. Unweighted
-    CUDA counts add each program's histogram into the fp32 counter in one pass instead of a scatter of ones contending
-    on ``size`` addresses: whole counts below 2^24 sum exactly in any order, so the counter holds the same values."""
-    if weights is None and indices.is_cuda and size <= _HISTOGRAM_MAX_BINS:
-        counter = torch.zeros(size, device=indices.device) if counter is None else counter
-        if counter.dtype == torch.float32 and counter.is_contiguous():
+    """``counter`` is ``None`` until the first forward that routes and is added into in place afterwards
+    (:data:`LOAD_COUNT_IN_PLACE`)."""
+    if weights is None and LOAD_COUNT_IN_PLACE:
+        if (
+            indices.is_cuda
+            and size <= _HISTOGRAM_MAX_BINS
+            and (counter is None or (counter.dtype == torch.float32 and counter.is_contiguous()))
+        ):
+            counter = torch.zeros(size, device=indices.device) if counter is None else counter
             flat = indices.reshape(-1)
-            bins = triton.next_power_of_2(size)
             _histogram_add_kernel[(triton.cdiv(flat.numel(), _HISTOGRAM_BLOCK),)](
-                flat, counter, flat.numel(), SIZE=size, BINS=bins, BLOCK=_HISTOGRAM_BLOCK
+                flat, counter, flat.numel(), SIZE=size, BINS=triton.next_power_of_2(size), BLOCK=_HISTOGRAM_BLOCK
             )
             return counter
+        if counter is not None:
+            flat = indices.flatten().long()
+            return counter.scatter_add_(0, flat, torch.ones_like(flat, dtype=counter.dtype))
     counts = sync_free_bincount(indices, size, weights=weights)
     return counts if counter is None else counter.add_(counts)
 

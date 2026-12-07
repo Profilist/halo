@@ -125,9 +125,12 @@ class _LinearFp32(torch.autograd.Function):
 def linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``F.linear(x.float(), weight.float())`` for a 2-D ``x``: on the tensor cores where both are the same half dtype
     on CUDA with widths on :data:`GEMM_ALIGNMENT`, else in fp32."""
-    if _takes_tensor_cores(x, weight):
-        return _LinearFp32.apply(x, weight)
-    return F.linear(x.float(), weight.float())
+    if not _takes_tensor_cores(x, weight):
+        return F.linear(x.float(), weight.float())
+    if not torch.is_grad_enabled():
+        # The function's apply records nothing here (a router's selection) and costs the host more than the launch.
+        return torch.mm(x, weight.t(), out_dtype=torch.float32)
+    return _LinearFp32.apply(x, weight)
 
 
 # ``n_rows`` (the step's tokens) changes every step, so neither kernel specializes on it.
