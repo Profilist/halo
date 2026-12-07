@@ -205,7 +205,7 @@ class EPExpertComputeMixin:
             return
         self._expert_kernels_warmed = True
         self._quack_expert_ffn = self._takes_quack_expert_ffn(device, dtype)
-        self._quack_expert_mxfp8 = self._quack_expert_ffn and EXPERT_FFN_MXFP8
+        self._quack_expert_mxfp8 = self._quack_expert_ffn and EXPERT_FFN_MXFP8 and self._mxfp8_widths(hidden)
         width = 2 * self._expert_intermediate_width()
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
@@ -250,6 +250,12 @@ class EPExpertComputeMixin:
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+
+    def _mxfp8_widths(self, hidden: int) -> bool:
+        """Whether every axis the MXFP8 GEMMs contract over (the hidden width, the expert width and the combine's
+        width) holds whole 32-element scale blocks, as their row quantize requires."""
+        widths = (hidden, self._expert_intermediate_width(), self._combine_width() or hidden)
+        return all(width % 32 == 0 for width in widths)
 
     def _takes_quack_expert_ffn(self, device: torch.device, dtype: torch.dtype) -> bool:
         """Whether the grouped path may run on :func:`expert_ffn`: bf16, the experts out of FSDP2, a GPU and activation

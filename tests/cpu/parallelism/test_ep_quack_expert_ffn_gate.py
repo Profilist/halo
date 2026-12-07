@@ -47,5 +47,15 @@ def test_mxfp8_takes_receives_from_the_rows_threshold(monkeypatch, latched, recv
     assert layer._runs_mxfp8(experts, recv_counts, valid_rows) is takes
 
 
+@pytest.mark.parametrize(("hidden", "expert", "takes"), [(2688, 1856, True), (16, 1856, False), (2688, 48, False)])
+def test_mxfp8_latches_only_on_whole_scale_blocks(monkeypatch, hidden, expert, takes):
+    """Lightning's widths take MXFP8; a tiny model's 16-wide hidden state or an expert width off 32 keeps bf16, as the
+    row quantize takes whole 32-element blocks."""
+    layer = _layer(1)
+    monkeypatch.setattr(layer, "_expert_intermediate_width", lambda: expert, raising=False)
+    monkeypatch.setattr(layer, "_combine_width", lambda: None, raising=False)
+    assert layer._mxfp8_widths(hidden) is takes
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
