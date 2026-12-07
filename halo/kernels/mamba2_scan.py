@@ -1465,11 +1465,18 @@ def mamba2_chunk_scan(
 
 
 def warm_mamba2_scan_kernels(
-    device: torch.device, dtype: torch.dtype, heads: int, head_dim: int, groups: int, state: int, chunk_size: int
+    device: torch.device,
+    dtype: torch.dtype,
+    heads: int,
+    head_dim: int,
+    groups: int,
+    state: int,
+    chunk_size: int,
+    state_walk: bool = True,
 ) -> None:
     """Compile every forward and backward kernel for one layer geometry, with and without an entering state, on ragged
-    two-chunk rows, one row and as many as the dCB kernel's bands take, and the state walk, so no step compiles one.
-    Rank-local."""
+    two-chunk rows, one row and as many as the dCB kernel's bands take, and the state walk (``state_walk``), so no
+    step compiles one. Rank-local."""
     length = chunk_size + chunk_size // 2 + 1
     banded_rows = triton.cdiv(_BANDED_PROGRAMS, groups * 2)
     for batch, initial in ((1, False), (1, True), (banded_rows, False)):
@@ -1485,4 +1492,5 @@ def warm_mamba2_scan_kernels(
         y, final = mamba2_chunk_scan(x, dt, A, B, C, chunk_size, D, dt_bias, entering, True)
         leaves = [x, dt, A, B, C, D, dt_bias] + ([entering] if initial else [])
         torch.autograd.grad((y.float().sum() + final.sum()) if initial else y.float().sum(), leaves)
-    warm_state_walk(device, dtype, heads, head_dim, groups, state, chunk_size)
+    if state_walk:
+        warm_state_walk(device, dtype, heads, head_dim, groups, state, chunk_size)
