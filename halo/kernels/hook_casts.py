@@ -42,9 +42,9 @@ def write_back(part: torch.Tensor, grad: torch.Tensor, divisor: float | None) ->
     """``grad.copy_(part.div_(divisor))`` (``part`` where ``divisor`` is None) with torch's bits on CUDA, without
     writing the quotient; both contiguous, ``part`` fp32 of ``grad``'s size."""
     n = grad.numel()
-    _write_back_kernel[(triton.cdiv(n, _BLOCK),)](
-        part, grad, n, 1.0 if divisor is None else divisor, BLOCK=_BLOCK, HAS_DIVISOR=divisor is not None
-    )
+    # A float either way: an int divisor (an EP group size) would compile an int32 argument the IEEE division refuses.
+    scalar = 1.0 if divisor is None else float(divisor)
+    _write_back_kernel[(triton.cdiv(n, _BLOCK),)](part, grad, n, scalar, BLOCK=_BLOCK, HAS_DIVISOR=divisor is not None)
 
 
 def warm_hook_casts(device: torch.device) -> None:
