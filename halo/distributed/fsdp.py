@@ -402,12 +402,15 @@ def _init_and_pin_unsharded_param(fsdp_param: FSDPParam, init: Callable[[], None
     register_pinned_parameters([fsdp_param._unsharded_param])
 
 
-def install_kept_unsharded_storage(group: FSDPParamGroup) -> None:
+def install_kept_unsharded_storage(group: FSDPParamGroup | None) -> None:
     """Keep ``group``'s gathered plain parameters at one address for the run, pinned for CUDA graphs to read in place
     from their first gather: a reshard leaves their storage allocated and the next all-gather writes into it, where
     FSDP2 frees it after each backward and may gather the next step's elsewhere. A ZeRO-2 group holds it from forward to
     backward anyway; this adds the span from a backward's end to the next forward's gather, outside the step's peak. A
-    DTensor parameter (TP), which graphs refuse, keeps FSDP2's free."""
+    DTensor parameter (TP), which graphs refuse, keeps FSDP2's free. A unit with no parameters of its own to shard has
+    no group, and nothing to keep."""
+    if group is None:
+        return
     for fsdp_param in group.fsdp_params:
         if fsdp_param.is_dtensor:
             continue

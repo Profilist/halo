@@ -515,7 +515,7 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   Keyword scalars and every shape belong to the captured key. Outputs are written outside the graphs' one pool per
   device, which then holds only what each graph is done with by its end, since the backward graphs replay in the reverse
   of their capture.
-- **Without recompute** (`HALO_GRAPHS_NO_RECOMPUTE`, off). A layer without collectives replays its forward with grad,
+- **Without recompute** (`HALO_GRAPHS_NO_RECOMPUTE`, on; +5.1-5.7% on 8x B200 at 1024x1 to 8192x1). A layer without collectives replays its forward with grad,
   whose saved activations stay in the pool, and its backward, so nothing is recomputed: where it is checkpointed within
   `HALO_CHECKPOINT_GRAPH_TOKENS`, and where the recompute plan left it unchecked within `HALO_UNCHECKED_GRAPH_TOKENS`
   (8,192), which a Nemotron-H block's forward reaches through `unchecked_graphs_forward`. One capture serves both, as
