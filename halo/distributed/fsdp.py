@@ -26,6 +26,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_flag
+from halo.kernels.chunk_cat import chunk_cat_into
 from halo.models.checkpoint_graphs import (
     admits_recompute_free_graphs,
     register_pinned_parameters,
@@ -77,6 +78,12 @@ FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 # accumulates at the start of backward rather than at the root final callback (overlaps its 1.41 GB RS across all
 # decoder layers and frees ~1.31 GiB during backward). 0 restores the deferred root-callback reduce.
 EARLY_LM_HEAD_REDUCE = env_flag("HALO_FSDP_EARLY_LM_HEAD_REDUCE", True)
+# FSDP2's reduce-scatter copy-in (``fsdp::chunk_cat``) on CUDA as one Triton pass, the same values at about three times
+# torch's bandwidth; it runs on the compute stream at every reduce of every step (on). 0 keeps torch's.
+CHUNK_CAT_KERNEL = env_flag("HALO_FSDP_CHUNK_CAT_KERNEL", True)
+
+# The ``fsdp`` library's override of ``chunk_cat`` on CUDA, once installed.
+_chunk_cat_library: torch.library.Library | None = None
 
 
 class IdentityParamSet:
@@ -91,6 +98,20 @@ class IdentityParamSet:
 
     def __bool__(self):
         return bool(self._ids)
+
+
+def _chunk_cat(tensors: list[torch.Tensor], dim: int, num_chunks: int, *, out: torch.Tensor) -> None:
+    if dim != 0 or not chunk_cat_into(tensors, num_chunks, out):
+        torch._chunk_cat(tensors, dim, num_chunks, out=out)
+
+
+def ensure_chunk_cat_kernel() -> None:
+    """Under ``HALO_FSDP_CHUNK_CAT_KERNEL``, ``fsdp::chunk_cat`` on CUDA takes :func:`chunk_cat_into` where it applies
+    and torch's kernel elsewhere, for the rest of the process."""
+    global _chunk_cat_library
+    if CHUNK_CAT_KERNEL and _chunk_cat_library is None:
+        _chunk_cat_library = torch.library.Library("fsdp", "IMPL")
+        _chunk_cat_library.impl("chunk_cat", _chunk_cat, "CUDA", allow_override=True)
 
 
 def mixed_precision_policy(
@@ -591,6 +612,7 @@ def _apply_fsdp2(
         fp32_reduce=fp32_reduce,
         cast_forward_inputs=_should_cast_forward_inputs(model),
     )
+    ensure_chunk_cat_kernel()
     label = "FULL_SHARD" if reshard_after_forward else "SHARD_GRAD_OP"
 
     if is_global_main_process():
