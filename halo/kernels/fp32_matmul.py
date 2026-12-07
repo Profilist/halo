@@ -17,6 +17,9 @@ GEMM_ALIGNMENT = 8
 # kernel, the input gradient as a gather of the selected weight rows; off, the scatter into the full product's gradient
 # and its four GEMMs.
 SPARSE_COLUMN_GRAD = env_flag("HALO_EP_ROUTER_SPARSE_GRAD", True)
+# The router's input gradient and the gradient of the same input's other reader (the EP dispatch, whose combine hands
+# it back as a strided view of the wire buffer) summed in the gather's kernel, not by an unvectorized autograd add.
+DISPATCH_GRAD_SUM = env_flag("HALO_EP_ROUTER_DISPATCH_GRAD_SUM", True)
 # Rows and width of one program of the input-gradient gather.
 _GATHER_ROWS = 32
 _GATHER_WIDTH = 128
@@ -162,15 +165,19 @@ def _column_rows_grad_kernel(
     grad_ptr,
     columns_ptr,
     weight_ptr,
+    add_ptr,
     out_ptr,
     n_rows,
     width,
     weight_stride,
+    add_stride,
     K: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    HAS_ADD: tl.constexpr,
 ):
-    # out[t] = sum_j grad[t, j] * weight[columns[t, j]], products and sum in fp32, rounded once.
+    # out[t] = sum_j grad[t, j] * weight[columns[t, j]], products and sum in fp32, rounded once; plus add[t] as
+    # autograd adds two gradients of the out dtype (in fp32, rounded once more).
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     cols = tl.program_id(1) * BLOCK_W + tl.arange(0, BLOCK_W)
     row_live = rows < n_rows
@@ -181,7 +188,11 @@ def _column_rows_grad_kernel(
         g = tl.load(grad_ptr + rows * K + j, mask=row_live, other=0.0)
         w = tl.load(weight_ptr + column[:, None] * weight_stride + cols[None, :], mask=mask, other=0.0)
         acc += g[:, None] * w.to(tl.float32)
-    tl.store(out_ptr + rows[:, None] * width + cols[None, :], acc.to(out_ptr.dtype.element_ty), mask=mask)
+    out = acc.to(out_ptr.dtype.element_ty)
+    if HAS_ADD:
+        other = tl.load(add_ptr + rows[:, None] * add_stride + cols[None, :], mask=mask, other=0.0)
+        out = (other.to(tl.float32) + out.to(tl.float32)).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + rows[:, None] * width + cols[None, :], out, mask=mask)
 
 
 def _split_columns(grad: torch.Tensor, columns: torch.Tensor, n_cols: int, dtype: torch.dtype):
@@ -199,42 +210,72 @@ def _split_columns(grad: torch.Tensor, columns: torch.Tensor, n_cols: int, dtype
     return high, low
 
 
-def _column_rows_grad(grad: torch.Tensor, columns: torch.Tensor, weight: torch.Tensor, dtype: torch.dtype):
-    """``sum_j grad[:, j, None] * weight[columns[:, j]]`` as ``dtype``, accumulated in fp32."""
+def _column_rows_grad(
+    grad: torch.Tensor,
+    columns: torch.Tensor,
+    weight: torch.Tensor,
+    dtype: torch.dtype,
+    add: torch.Tensor | None = None,
+):
+    """``sum_j grad[:, j, None] * weight[columns[:, j]]`` as ``dtype``, accumulated in fp32, plus ``add``, the bits of
+    autograd's sum of the two: in the kernel where ``add`` is ``dtype`` rows of unit column stride."""
     n_rows, k = grad.shape
     width = weight.shape[1]
     out = torch.empty((n_rows, width), device=grad.device, dtype=dtype)
+    fused = add is not None and add.dtype == dtype and add.stride(-1) == 1
     if n_rows:
         grid = (triton.cdiv(n_rows, _GATHER_ROWS), triton.cdiv(width, _GATHER_WIDTH))
         _column_rows_grad_kernel[grid](
-            grad, columns, weight, out, n_rows, width, weight.stride(0), K=k, ROWS=_GATHER_ROWS, BLOCK_W=_GATHER_WIDTH
+            grad,
+            columns,
+            weight,
+            add if fused else out,
+            out,
+            n_rows,
+            width,
+            weight.stride(0),
+            add.stride(0) if fused else 0,
+            K=k,
+            ROWS=_GATHER_ROWS,
+            BLOCK_W=_GATHER_WIDTH,
+            HAS_ADD=fused,
         )
-    return out
+    return out if add is None or fused else add + out
 
 
 class _ReplayedLinearFp32Columns(torch.autograd.Function):
     """Columns of :func:`linear_fp32`'s output given their values. On the tensor cores the backward reads the selected
     columns' gradient alone (:data:`SPARSE_COLUMN_GRAD`): the weight gradient takes the same split GEMMs as the full
     product's, the input gradient sums the selected weight rows in fp32. Otherwise it scatters the gradient into the
-    full output's and runs that product's backward."""
+    full output's and runs that product's backward. With ``through`` it also returns ``x`` as a view whose gradient its
+    backward adds to the input gradient."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, columns: torch.Tensor, values: torch.Tensor):
+    def forward(
+        ctx, x: torch.Tensor, weight: torch.Tensor, columns: torch.Tensor, values: torch.Tensor, through: bool
+    ):
         ctx.save_for_backward(x, weight, columns)
-        return values
+        ctx.through = through
+        if not through:
+            return values
+        ctx.set_materialize_grads(False)
+        return x.view_as(x), values
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad: torch.Tensor):
+    def backward(ctx, *grads: torch.Tensor | None):
+        grad_through, grad = grads if ctx.through else (None, grads[0])
         x, weight, columns = ctx.saved_tensors
         needs_x, needs_weight = ctx.needs_input_grad[:2]
+        if grad is None:
+            return grad_through, None, None, None, None
         if SPARSE_COLUMN_GRAD and _takes_tensor_cores(x, weight) and weight.stride(-1) == 1:
             grad, columns = grad.float().contiguous(), columns.contiguous()
-            grad_x = _column_rows_grad(grad, columns, weight, x.dtype) if needs_x else None
+            grad_x = _column_rows_grad(grad, columns, weight, x.dtype, grad_through) if needs_x else None
             grad_weight = None
             if needs_weight:
                 grad_weight = _split_weight_grad(*_split_columns(grad, columns, weight.shape[0], x.dtype), x, weight)
-            return grad_x, grad_weight, None, None
+            return grad_x, grad_weight, None, None, None
         full = grad.new_zeros(x.shape[0], weight.shape[0]).scatter_add_(1, columns, grad)
         if _takes_tensor_cores(x, weight):
             grad_x, grad_weight = _linear_fp32_grads(full, x, weight, needs_x, needs_weight)
@@ -242,16 +283,19 @@ class _ReplayedLinearFp32Columns(torch.autograd.Function):
             # In the operand order of the fp32 ``F.linear``'s own backward, whose weight is column-major as transposed.
             grad_x = full.mm(weight.float()).to(x.dtype) if needs_x else None
             grad_weight = full.t().mm(x.float()).to(weight.dtype) if needs_weight else None
-        return grad_x, grad_weight, None, None
+        if grad_through is not None and grad_x is not None:
+            grad_x = grad_through + grad_x
+        return grad_x, grad_weight, None, None, None
 
 
 def replayed_linear_fp32_columns(
-    x: torch.Tensor, weight: torch.Tensor, columns: torch.Tensor, values: torch.Tensor
-) -> torch.Tensor:
+    x: torch.Tensor, weight: torch.Tensor, columns: torch.Tensor, values: torch.Tensor, through: bool = False
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """``linear_fp32(x, weight).gather(1, columns)`` handed back as the ``values`` an earlier pass computed, with no
     product: the gradient reaches ``x`` and ``weight`` as the full product's would, zero off ``columns``, whose entries
-    in a row are distinct."""
-    return _ReplayedLinearFp32Columns.apply(x, weight, columns, values)
+    in a row are distinct. ``through`` returns ``(x's view, values)``: a reader of the view hands its gradient to this
+    backward, which adds it to the input gradient (:data:`DISPATCH_GRAD_SUM`), the bits of autograd's sum."""
+    return _ReplayedLinearFp32Columns.apply(x, weight, columns, values, through)
 
 
 def warm_replayed_linear_fp32_columns(
@@ -264,3 +308,5 @@ def warm_replayed_linear_fp32_columns(
     columns = torch.arange(k, device=device).unsqueeze(0)
     values = replayed_linear_fp32_columns(x, weight, columns, torch.zeros((1, k), device=device))
     torch.autograd.grad(values.sum(), (x, weight))
+    through, values = replayed_linear_fp32_columns(x, weight, columns, torch.zeros((1, k), device=device), True)
+    torch.autograd.grad((values, through), (x, weight), (torch.ones_like(values), torch.zeros_like(through)))
