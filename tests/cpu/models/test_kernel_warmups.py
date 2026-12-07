@@ -54,5 +54,15 @@ def test_each_warm_up_logs_its_time(monkeypatch, caplog):
     assert [r.getMessage().rsplit(":", 1)[0] for r in caplog.records] == ["Kernel warm-up warm_failing_0"]
 
 
+def test_a_share_logs_what_it_built_and_the_wait(monkeypatch, caplog):
+    monkeypatch.setattr(kernel_warmups, "_warmups", {})
+    register_kernel_warmup(_Warmup(0))
+    met = []
+    with caplog.at_level("INFO", logger="halo.models.kernel_warmups"):
+        warm_registered_kernels(nn.Linear(1, 1), share=(0, 1, lambda: met.append(True)))
+    first = caplog.records[0].getMessage()
+    assert met == [True] and first.startswith("Kernel warm-up share 0/1: warm_failing_0 ") and "; waited " in first
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

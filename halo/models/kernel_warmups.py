@@ -34,11 +34,22 @@ def warm_registered_kernels(model: nn.Module, share: tuple[int, int, Callable[[]
     built."""
     with torch.inference_mode(False), torch.enable_grad():
         if share is not None:
+            built = []
             for warmup in list(_warmups)[share[0] :: share[1]]:
+                start = time.perf_counter()
                 # Only to fill the caches: the full pass raises or falls back on every rank alike.
                 with contextlib.suppress(Exception):
                     warmup(model)
+                if torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
+                built.append(f"{warmup.__name__} {time.perf_counter() - start:.1f} s")
+            start = time.perf_counter()
             share[2]()
+            # Every rank's line: the cold compile time of each warm-up, wherever the split put it.
+            waited = time.perf_counter() - start
+            logger.info(
+                f"Kernel warm-up share {share[0]}/{share[1]}: {', '.join(built) or 'none'}; waited {waited:.1f} s"
+            )
         for warmup, fallback in _warmups.items():
             start = time.perf_counter()
             if fallback is None or not warm_or_fall_back(
