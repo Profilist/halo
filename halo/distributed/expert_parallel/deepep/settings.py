@@ -50,5 +50,5 @@ EP_GATHER_AT_WIRE_WIDTH = env_flag("HALO_EP_GATHER_AT_WIRE_WIDTH", True)
 # An EP layer whose experts take MXFP8 operands (HALO_EP_QUACK_EXPERT_FFN_MXFP8) sends its tokens over the dispatch as
 # MXFP8 rows (e4m3 and one e8m0 scale per 32, half of bf16's bytes) where its group agrees on at least
 # HALO_EP_MXFP8_DISPATCH_MIN_TOKENS tokens per rank; the receiving rank widens them back to bf16 rows. Elastic backend.
-EP_MXFP8_DISPATCH = env_flag("HALO_EP_MXFP8_DISPATCH", False)
+EP_MXFP8_DISPATCH = env_flag("HALO_EP_MXFP8_DISPATCH", True)
 EP_MXFP8_DISPATCH_MIN_TOKENS = env_non_negative_int("HALO_EP_MXFP8_DISPATCH_MIN_TOKENS", 16384)

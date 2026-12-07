@@ -58,9 +58,10 @@ logger = logging.getLogger(__name__)
 _RESIDUAL_NORM_MIN_TOKENS = 8192
 # MXFP8 operands for the Mamba mixers' in and out projections, forward and input gradient (the weight gradient stays
 # bf16), on forwards of at least HALO_MAMBA_MXFP8_MIN_TOKENS tokens, in every Mamba layer but the first and last
-# HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision costs the most.
-MAMBA_MXFP8_PROJECTIONS = env_flag("HALO_MAMBA_MXFP8_PROJECTIONS", False)
-MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 8192)
+# HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision costs the most. The threshold is 32,768: on 8x B200
+# Lightning lost 1.66% at 8192x1 with them on, and 16,384 is unmeasured.
+MAMBA_MXFP8_PROJECTIONS = env_flag("HALO_MAMBA_MXFP8_PROJECTIONS", True)
+MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 32768)
 MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1)
 # The same for each MLP's up and down projections (a MoE's shared expert, or a block's own MLP) and for attention's Q, K
 # and V (one product over their stacked weights) and output projection, on forwards of at least 4,096 tokens.
