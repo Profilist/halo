@@ -273,8 +273,9 @@ launched on another stream fills the SMs the transfer leaves, whether it was lau
 call waits only for its own inputs) or after an asynchronous one (`async_with_compute_stream`). The image's
 `CUDA_DEVICE_MAX_CONNECTIONS=1` does not serialize the two streams on B200. Under an overlap the compute runs on the SMs
 DeepEP leaves, so the most it saves is the shorter of the two minus that slowdown. Two overlaps run by default on a
-layer that dispatches at least `HALO_EP_OVERLAP_MIN_TOKENS` tokens per rank (8,192), below which a step is bound by
-the host:
+layer that dispatches at least `HALO_EP_OVERLAP_MIN_TOKENS` tokens per rank (4,096). From there the backward is bound
+by the GPU with every DeepEP pass exposed, even where the forward is bound by the host; shorter forwards dispatch
+sync-free:
 
 - The shared expert (`HALO_EP_SHARED_OVERLAP`) on the current stream under the combine
   (`HALO_EP_SHARED_UNDER_COMBINE`, the default): the combine starts asynchronously, the shared expert's forward runs
