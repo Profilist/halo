@@ -870,4 +870,9 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
         )
+    if torch.cuda.is_available():
+        # The clip's sum of squares compiles here, before step 1, over local shards laid out as the gradients will be.
+        shards = [to_local(p).detach() for g in grouped for p in g["params"] if p.requires_grad and p.is_cuda]
+        for dtype in {shard.dtype for shard in shards}:
+            sum_of_squares([shard for shard in shards if shard.dtype == dtype])
     return optimizer
