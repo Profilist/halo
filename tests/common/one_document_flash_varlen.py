@@ -9,6 +9,7 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 from halo.data.collators.collator_rules import supports_one_document_varlen_set
 from halo.data.collators.factory import select_data_collator
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.models.segment_markers import UNPADDED_MARKER
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.packed_flash_varlen import (
     GC_MODES,
@@ -49,8 +50,8 @@ def one_document_batch(config, attn_implementation: str) -> dict:
 
 
 def without_set(batch: dict) -> dict:
-    """``batch`` without the varlen set, as a caller that does not opt in collates it."""
-    return {key: value for key, value in batch.items() if key not in VARLEN_KEYS}
+    """``batch`` without the varlen set and the unpadded marker, as a caller that does not opt in collates it."""
+    return {key: value for key, value in batch.items() if key not in {*VARLEN_KEYS, UNPADDED_MARKER}}
 
 
 def wrong_boundary(batch: dict) -> dict:

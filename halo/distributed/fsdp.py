@@ -78,6 +78,9 @@ FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 # accumulates at the start of backward rather than at the root final callback (overlaps its 1.41 GB RS across all
 # decoder layers and frees ~1.31 GiB during backward). 0 restores the deferred root-callback reduce.
 EARLY_LM_HEAD_REDUCE = env_flag("HALO_FSDP_EARLY_LM_HEAD_REDUCE", True)
+# The root group's all-gather for the next step is issued under the trainer's log, after the step's sync, where the GPU
+# idles; 0 issues it at the next forward.
+UNSHARD_UNDER_LOG = env_flag("HALO_FSDP_UNSHARD_UNDER_LOG", True)
 # FSDP2's reduce-scatter copy-in (``fsdp::chunk_cat``) on CUDA as one Triton pass, the same values at about three times
 # torch's bandwidth; it runs on the compute stream at every reduce of every step (on). 0 keeps torch's.
 CHUNK_CAT_KERNEL = env_flag("HALO_FSDP_CHUNK_CAT_KERNEL", True)
@@ -775,6 +778,12 @@ def apply_fsdp2_for_tp(
 def fsdp2_modules(model: nn.Module) -> list[FSDPModule]:
     """Every ``fully_shard``-wrapped module under ``model``, as a list so the per-window toggle can cache it."""
     return [module for module in model.modules() if isinstance(module, FSDPModule)]
+
+
+def unshard_ahead(model: nn.Module) -> None:
+    """Start an FSDP2 root's all-gather for its next forward, whose pre-forward waits on it."""
+    if UNSHARD_UNDER_LOG and isinstance(model, FSDPModule):
+        model.unshard(async_op=True)
 
 
 def reshard_fsdp2_modules(model: nn.Module) -> None:

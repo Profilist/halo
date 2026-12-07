@@ -22,7 +22,9 @@ BUSY_CYCLES = 2**31
 def _device_guard(dtype: torch.dtype = torch.bfloat16) -> Guarded:
     """A pass after each step logs, evaluates and saves nothing."""
     me = guarded(optimizer_cls=AdamWBF16, device="cuda", dtype=dtype)
-    me.control = SimpleNamespace(should_log=False, should_evaluate=False, should_save=False)
+    me.control = SimpleNamespace(
+        should_log=False, should_evaluate=False, should_save=False, should_training_stop=False
+    )
     me._globalstep_last_logged = 0
     return me
 
