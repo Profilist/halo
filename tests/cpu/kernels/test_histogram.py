@@ -1,12 +1,15 @@
 #!/usr/bin/env python
 """The sync-free routing histogram replacing ``torch.bincount``, whose read-back costs a sync per MoE layer per
-forward. Miscounts mis-slice experts silently; DeepEP hands back int32 ids."""
+forward. Miscounts mis-slice experts silently; DeepEP hands back int32 ids. An unweighted count scatters straight into
+its live counter, with the bits of counting apart."""
 
 from __future__ import annotations
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
+from halo.kernels import histogram
 from halo.kernels.histogram import accumulate_bincount, sync_free_bincount
 
 
@@ -64,6 +67,32 @@ def test_weights_count_an_occurrence_that_many_times():
     assert sync_free_bincount(indices, 4, weights=weights).tolist() == [3.0, 1.0, 4.0, 0.0]
     counter = accumulate_bincount(torch.ones(4), indices, 4, weights=weights)
     assert counter.tolist() == [4.0, 2.0, 5.0, 1.0]
+
+
+class _Ops(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.names: list[str] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.names.append(func.overloadpacket.__name__)
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_an_unweighted_count_scatters_into_the_counter_with_the_counted_apart_bits(monkeypatch, in_place):
+    """No zeroed buffer and no add where the knob is on, and the counts-apart fp32 integers up to the last one fp32
+    holds exactly; ``HALO_MOE_LOAD_COUNT_IN_PLACE=0`` counts apart and adds."""
+    indices = torch.randint(0, 8, (512, 6), generator=torch.Generator().manual_seed(0))
+    start = torch.full((8,), 2.0**24 - 2048) - torch.arange(8.0)
+    monkeypatch.setattr(histogram, "LOAD_COUNT_IN_PLACE", False)
+    expected = accumulate_bincount(start.clone(), indices, 8)
+    monkeypatch.setattr(histogram, "LOAD_COUNT_IN_PLACE", in_place)
+    counter = start.clone()
+    with _Ops() as ops:
+        assert accumulate_bincount(counter, indices, 8) is counter
+    assert torch.equal(counter, expected) and counter.max() < 2**24
+    assert ("add_" in ops.names) is not in_place and ("scatter_add_" in ops.names), ops.names
 
 
 if __name__ == "__main__":

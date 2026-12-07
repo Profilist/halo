@@ -2,7 +2,7 @@
 """Which EP layers latch the quack expert FFN: expert tensor parallelism keeps the torch path, as its sharded FFN (a
 partial down projection and routing-weight gradient per shard, summed outside) has no quack test. Which receives take
 its MXFP8 operands: only with the knob latched, and from the rows-per-expert threshold, a sync-free receive judged by
-its agreed capacity."""
+its agreed capacity. The pinned GEMM configs follow each device's capability, read once per device."""
 
 from types import SimpleNamespace
 
@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from halo.distributed.expert_parallel.moe_layer import compute
+from halo.kernels import moe_expert_ffn
 from tests.common.ep_stubs import StubEPLayerBase
 
 
@@ -45,6 +46,28 @@ def test_mxfp8_takes_receives_from_the_rows_threshold(monkeypatch, latched, recv
     layer.experts_per_rank, layer.ep_size = 16, 8
     experts = torch.zeros((8 * 256 if valid_rows is not None else 256, 4), dtype=torch.long)
     assert layer._runs_mxfp8(experts, recv_counts, valid_rows) is takes
+
+
+def test_the_pinned_configs_read_each_devices_capability_once(monkeypatch):
+    """The forward looks its configs up per call: the same objects every time, as quack keys their plans by identity,
+    and a device of another capability gets its own answer."""
+    capabilities, reads = {0: (10, 0), 1: (9, 0)}, []
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device: reads.append(device.index) or capabilities[device.index]
+    )
+    monkeypatch.setattr(moe_expert_ffn, "_quack", lambda: SimpleNamespace(config_cls=SimpleNamespace))
+    monkeypatch.setattr(moe_expert_ffn, "_disabled", [])
+    moe_expert_ffn._configs.cache_clear()
+    blackwell, hopper = torch.device("cuda", 0), torch.device("cuda", 1)
+    try:
+        first = moe_expert_ffn._configs(blackwell)
+        for _ in range(3):
+            assert moe_expert_ffn._configs(blackwell) is first and first["up"].tile_n == 256
+            assert moe_expert_ffn.supports_quack_expert_ffn(blackwell, "relu_sq")
+            assert not moe_expert_ffn.supports_quack_expert_ffn(hopper, "relu_sq")
+        assert reads == [0, 1], "a config lookup read the device capability again"
+    finally:
+        moe_expert_ffn._configs.cache_clear()
 
 
 if __name__ == "__main__":

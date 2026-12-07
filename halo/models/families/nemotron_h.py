@@ -349,7 +349,10 @@ def _kept_projection(
     where a plain projection's backward takes it in place of the product; a measured recompute times the product.
     ``kernels`` multiply a plain projection, both ways."""
     keep = recompute_keep(owner, unit)
-    plain = is_plain_projection(linear, hidden_states)
+    # Checked only where kernels, a replay or a hold read it: outside a planned checkpoint the product alone runs.
+    plain = (kernels is not None or keep.kept is not None or keep.first_pass) and is_plain_projection(
+        linear, hidden_states
+    )
     kernels = kernels if plain else None
     if keep.kept is not None and plain:
         return replayed_projection(linear, hidden_states, keep.kept, kernels)
