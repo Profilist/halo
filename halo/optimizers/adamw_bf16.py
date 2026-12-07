@@ -101,7 +101,8 @@ def _stage_to_device(rows: Sequence[Sequence[int | float]], dtype: torch.dtype, 
     buf, event = slots[cursor]
     if event is not None and not event.query():
         event.synchronize()
-    view = buf[:, :ncols]
+    # A contiguous prefix, so the copy reads pinned memory: a strided slice goes through a pageable temporary.
+    view = buf.view(-1)[: nrows * ncols].view(nrows, ncols)
     view.copy_(torch.tensor(rows, dtype=dtype))
     out = view.to(device, non_blocking=True)
     done = torch.cuda.Event()

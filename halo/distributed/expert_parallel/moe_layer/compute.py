@@ -19,6 +19,8 @@ from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.gpu_fallback import warm_or_fall_back
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.histogram import warm_bincount
+from halo.kernels.hook_casts import warm_hook_casts
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
@@ -250,6 +252,10 @@ class EPExpertComputeMixin:
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+        if device.type == "cuda":
+            # The load counter's and the router/shared gradient hooks' kernels.
+            warm_bincount(self.num_experts, device)
+            warm_hook_casts(device)
 
     def _takes_quack_expert_ffn(self, device: torch.device, dtype: torch.dtype) -> bool:
         """Whether the grouped path may run on :func:`expert_ffn`: bf16, the experts out of FSDP2, a GPU and activation

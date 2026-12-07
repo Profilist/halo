@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from halo.kernels.histogram import accumulate_bincount, sync_free_bincount
+from tests.common.repo import probe_findings
 
 
 def test_counts_match_bincount():
@@ -64,6 +65,33 @@ def test_weights_count_an_occurrence_that_many_times():
     assert sync_free_bincount(indices, 4, weights=weights).tolist() == [3.0, 1.0, 4.0, 0.0]
     counter = accumulate_bincount(torch.ones(4), indices, 4, weights=weights)
     assert counter.tolist() == [4.0, 2.0, 5.0, 1.0]
+
+
+_MARKER = "HISTOGRAM_MISMATCHES:"
+_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import triton
+from halo.kernels.histogram import _HISTOGRAM_BLOCK, _histogram_add_kernel
+findings = []
+generator = torch.Generator().manual_seed(0)
+for n, size, dtype in ((1, 128, torch.int64), (4097, 128, torch.int64), (10_000, 128, torch.int32), (5_000, 100, torch.int64)):
+    ids = torch.randint(0, size, (n,), generator=generator, dtype=dtype)
+    counter = torch.arange(size, dtype=torch.float32)
+    want = counter + torch.bincount(ids.long(), minlength=size).float()
+    grid = (triton.cdiv(n, _HISTOGRAM_BLOCK),)
+    _histogram_add_kernel[grid](ids, counter, n, SIZE=size, BINS=triton.next_power_of_2(size), BLOCK=_HISTOGRAM_BLOCK)
+    if not torch.equal(counter, want):
+        findings.append(f"{{n}} ids into {{size}} bins")
+print({_MARKER!r} + "|".join(findings))
+"""
+
+
+def test_the_cuda_counter_adds_each_programs_histogram_as_the_scatter_counts():
+    """The one-pass kernel under Triton's interpreter: per-program histograms added into an existing counter equal
+    ``torch.bincount`` added to it, across block boundaries, int32 ids and a bin count off a power of two."""
+    assert probe_findings(_PROBE, _MARKER) == []
 
 
 if __name__ == "__main__":

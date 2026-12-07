@@ -4,6 +4,21 @@ reads that value back to the host, a full device sync per MoE layer per forward.
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
+
+# Ids one program counts, and the most bins its histogram holds in registers.
+_HISTOGRAM_BLOCK = 4096
+_HISTOGRAM_MAX_BINS = 1024
+
+
+@triton.jit(do_not_specialize=["n"])
+def _histogram_add_kernel(indices_ptr, counter_ptr, n, SIZE: tl.constexpr, BINS: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    live = offsets < n
+    counts = tl.histogram(tl.load(indices_ptr + offsets, mask=live, other=0).to(tl.int32), BINS, mask=live)
+    bins = tl.arange(0, BINS)
+    tl.atomic_add(counter_ptr + bins, counts.to(counter_ptr.dtype.element_ty), mask=bins < SIZE, sem="relaxed")
 
 
 def sync_free_bincount(
@@ -21,6 +36,22 @@ def sync_free_bincount(
 def accumulate_bincount(
     counter: torch.Tensor | None, indices: torch.Tensor, size: int, *, weights: torch.Tensor | None = None
 ) -> torch.Tensor:
-    """``counter`` is ``None`` until the first forward that routes and is added into in place afterwards."""
+    """``counter`` is ``None`` until the first forward that routes and is added into in place afterwards. Unweighted
+    CUDA counts add each program's histogram into the fp32 counter in one pass instead of a scatter of ones contending
+    on ``size`` addresses: whole counts below 2^24 sum exactly in any order, so the counter holds the same values."""
+    if weights is None and indices.is_cuda and size <= _HISTOGRAM_MAX_BINS:
+        counter = torch.zeros(size, device=indices.device) if counter is None else counter
+        if counter.dtype == torch.float32 and counter.is_contiguous():
+            flat = indices.reshape(-1)
+            bins = triton.next_power_of_2(size)
+            _histogram_add_kernel[(triton.cdiv(flat.numel(), _HISTOGRAM_BLOCK),)](
+                flat, counter, flat.numel(), SIZE=size, BINS=bins, BLOCK=_HISTOGRAM_BLOCK
+            )
+            return counter
     counts = sync_free_bincount(indices, size, weights=weights)
     return counts if counter is None else counter.add_(counts)
+
+
+def warm_bincount(size: int, device: torch.device) -> None:
+    """Compile :func:`accumulate_bincount`'s kernel for ``size`` bins, so no forward compiles it."""
+    accumulate_bincount(None, torch.zeros(1, dtype=torch.long, device=device), size)

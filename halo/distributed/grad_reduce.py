@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 
 from halo.env import env_flag, env_positive_int
-from halo.kernels.hook_casts import take_into
+from halo.kernels.hook_casts import take_into, write_back
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.runtime.collectives import collective_device
 
@@ -123,15 +123,20 @@ class _HookBucket:
         with self._on_home():
             self.work.wait()
             reduced = self.flat[: self.used]
-            if divisor is not None:
+            # Every gradient zeroed by its fused take, each once: one pass per gradient divides and writes it back.
+            ids = [id(grad) for grad, _ in self.grads]
+            fused = GRAD_HOOK_FUSED and reduced.is_cuda and len(set(ids)) == len(ids) and set(ids) <= _zeroed
+            if divisor is not None and not fused:
                 reduced.div_(divisor)
             for grad, offset in self.grads:
                 part = reduced[offset : offset + grad.numel()].view(grad.shape)
-                if id(grad) in _zeroed:
-                    _zeroed.discard(id(grad))
+                if fused:
+                    write_back(part, grad, divisor)
+                elif id(grad) in _zeroed:
                     grad.copy_(part)
                 else:
                     grad.add_(part)
+                _zeroed.discard(id(grad))
 
     def _on_home(self):
         return torch.cuda.stream(self.home) if self.home is not None else contextlib.nullcontext()

@@ -5,7 +5,8 @@ per gradient bit for bit, with at most one all-reduce per layer, and inside ``de
 with one per bucket across the layers, finished as the context exits. With the shared expert on its side stream, whose
 hooks then fire there, or under the combine, whose backward hooks fire while the output gradient's dispatch transfers,
 and buckets small enough to start and finish inside the backward, they still match. Under fp32 reduces, the fused
-Triton take and copy-back (``HALO_GRAD_HOOK_FUSED``) match torch's casting copy and add bit for bit.
+Triton take and the write-back that divides in the same pass (``HALO_GRAD_HOOK_FUSED``) match torch's casting copy,
+divide and add bit for bit.
 
 The negative control never adds a bucket's average back, which the gradient check must catch.
 """
@@ -78,6 +79,7 @@ def _step(
         stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_BUCKETS", buckets))
         stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_FUSED", fused))
         stack.enter_context(mock.patch.object(grad_reduce, "take_into", counted(grad_reduce.take_into)))
+        stack.enter_context(mock.patch.object(grad_reduce, "write_back", counted_write_back(grad_reduce.write_back)))
         stack.enter_context(
             mock.patch.object(ep_layer, "_SHARED_OVERLAP", True if side_stream or under_combine else None)
         )
@@ -110,12 +112,21 @@ def _step(
 
 
 _fused_takes = []
+_fused_write_backs = []
 
 
 def counted(take_into):
     def wrapper(grad, slot):
         _fused_takes.append(grad.numel())
         return take_into(grad, slot)
+
+    return wrapper
+
+
+def counted_write_back(write_back):
+    def wrapper(part, grad, divisor):
+        _fused_write_backs.append(divisor)
+        return write_back(part, grad, divisor)
 
     return wrapper
 
@@ -186,10 +197,15 @@ def run(ctx):
     fp32_loss, fp32_grads, _, _ = _step(ctx, ARGS.family, buckets=False, deferred=False, fp32=True)
     for fused in (True, False):
         _fused_takes.clear()
+        _fused_write_backs.clear()
         loss, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, fp32=True, fused=fused)
         differing = _differing(grads, fp32_grads)
         log(f"{ARGS.family} fp32 buckets, fused={fused}: {len(_fused_takes)} fused takes, {len(differing)} differ")
         checks[f"fp32_fused_{fused}_takes_its_path"] = bool(_fused_takes) == fused
+        # The divide moves into the write-back only where the hooks divide, as EP's do.
+        checks[f"fp32_fused_{fused}_writes_back_dividing"] = (
+            bool(_fused_write_backs) and all(d is not None for d in _fused_write_backs)
+        ) == fused
         checks[f"fp32_fused_{fused}_loss_matches_bitwise"] = torch.equal(loss, fp32_loss)
         checks[f"fp32_fused_{fused}_grads_match_bitwise"] = not differing
     _, grads, _, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, control=True)
