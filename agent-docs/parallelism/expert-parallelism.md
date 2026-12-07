@@ -334,6 +334,10 @@ squared expert gradient norm; the TP shard norms are batch-`all_reduce(SUM)`ed v
 the expert norms are `all_reduce(SUM)`ed over the expert-TP group, then over the dispatch group; the
 total is `sqrt(expert² + non_expert² + tp_shard²)`. Replicas
 across EP groups need no reduce: the clip runs the deferred sweep first, which leaves them identical.
+With one EP group the expert squared norm is summed as the window's last backward ends
+(`HALO_EP_CLIP_EARLY_EXPERT_NORM`): a hook the clip prepends on the root's outputs queues a final callback ahead
+of FSDP2's, which queues the default stream behind the last reduce-scatters, so the sum runs on a side stream beside
+them, and the clip takes it where the sweep deferred its divide, over the same gradients.
 The [striped checkpoint save](../reference/checkpoints.md) relies on it: its writers take layers from different EP groups, so a
 change to the sweep's cadence that leaves the groups unequal at a save writes a mixed checkpoint.
 
