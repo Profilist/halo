@@ -4,6 +4,7 @@
 counted routing, recorded in the optimizer meta and restored on resume; and the runs that keep their experts
 contiguous."""
 
+import contextlib
 import datetime
 import json
 import logging
@@ -340,6 +341,53 @@ def test_counting_takes_the_selections_of_a_training_pass_with_gradients_only():
     assert counts.tolist() == [1, 3] + [0] * 9 + [1]
     assert layer._placement_counts is None, "counting went on past the decision"
     assert torch.equal(layer._count_and_place_routing(selections), selections), "an armed layer's table moved ids"
+
+
+class _DispatchRecorder:
+    """DeepEP's stand-in: keeps the ids each dispatch was handed and passes the rows through."""
+
+    def __init__(self):
+        self.experts: list[torch.Tensor] = []
+
+    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False):
+        self.experts.append(experts.clone())
+        return flat, experts, weights, None, None
+
+    def combine(self, output, recv_topk_weights, handle, *, owner, output_unused_in_recompute=False):
+        return output
+
+    def is_combine_input_unused(self) -> bool:
+        return False
+
+
+class _DispatchingLayer(_PlacedLayer):
+    """The layer's own dispatch -> compute -> combine around the recorder, with balancing biases (so the expert-load
+    count runs), routing capture on and an identity expert compute."""
+
+    def __init__(self):
+        super().__init__(0)
+        self.dispatcher = _DispatchRecorder()
+        self.balancing_biases = torch.zeros(EXPERTS)
+        self.expert_load_counter = None
+        self._capture_routing, self._captured_routing_chunks = True, []
+        self._expert_kernels_warmed, self._use_grouped_mm = True, True
+        self._perf = lambda _label: contextlib.nullcontext()
+
+    def _compute_experts(self, tokens, experts, weights, output_dtype, **kwargs):
+        return tokens.to(output_dtype)
+
+
+def test_the_dispatch_takes_physical_ids_after_the_load_count_and_capture_took_logical_ones():
+    layer = _DispatchingLayer().train()
+    layer._expert_table, layer._expert_placement = layer._table_of(FIRST, torch.device("cpu")), tuple(FIRST)
+    layer.arm_placement_counts()
+    selections = torch.tensor([[0, 11], [5, 3], [7, 0]])
+    layer._dispatch_compute_combine(torch.randn(3, 4), selections, torch.ones(3, 2), torch.float32)
+    logical = torch.bincount(selections.flatten(), minlength=EXPERTS)
+    assert layer.dispatcher.experts[0].tolist() == [[FIRST[e] for e in row] for row in selections.tolist()]
+    assert layer.expert_load_counter.tolist() == logical.float().tolist(), "the balancing count saw physical ids"
+    assert torch.equal(layer._captured_routing_chunks[0], selections.to(torch.int16)), "the capture saw physical ids"
+    assert torch.equal(layer.take_placement_counts(), logical), "the placement count saw physical ids"
 
 
 def test_the_fingerprint_tells_placements_apart_and_reads_metas_without_one():
