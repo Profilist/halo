@@ -118,6 +118,35 @@ def test_layers_leave_checkpointing_off_by_recompute_time_per_added_byte():
     assert resolve_unchecked_layers(readings, {}, 0) == []
 
 
+def test_an_uncheck_saves_only_the_recompute_time_its_keeps_do_not():
+    """Layer 1's keeps already save 280 of its 300 us: 20 us for its 20 added bytes is 1 per byte, below layer 0's 1.5,
+    where the whole recompute time would rank it first at 15. A layer whose keeps save more than its recompute took
+    saves nothing but still fits last."""
+    readings = [LayerUncheckReading(0, 100, 150), LayerUncheckReading(1, 100, 300)]
+    held = {1: 80}
+    assert resolve_unchecked_layers(readings, held, 100) == [1]
+    assert resolve_unchecked_layers(readings, held, 100, saved={1: 280}) == [0]
+    readings.append(LayerUncheckReading(2, 10, 50))
+    assert resolve_unchecked_layers(readings, held, 130, saved={1: 280, 2: 60}) == [0, 1, 2]
+    assert resolve_unchecked_layers(readings, held, 129, saved={1: 280, 2: 60}) == [0, 1]
+
+
+def test_the_callback_prices_an_uncheck_net_of_its_kept_entries_time(monkeypatch):
+    """Layer 1's own keep (entry 1, 80 bytes, 280 us) and its unit (entry 2, 10 bytes, 20 us) fit the 190-byte budget;
+    the 100 left uncheck layer 0, as layer 1's 300 us recompute leaves nothing its keeps do not save.
+    ``HALO_RECOMPUTE_PLAN_NET_UNCHECK=0`` prices the whole 300 us and unchecks layer 1, which then keeps nothing."""
+    callback = RecomputePlanCallback(expected_tokens=1, total_device_bytes=GIB, margin=0.1, reader=_reader(0, 0, 0))
+    callback._entries = [(0, "0", None), (1, "1", None), (1, "1.states", None)]
+    keeps = [LayerKeepReading(0, 0, 0), LayerKeepReading(1, 80, 1, 280), LayerKeepReading(2, 10, 1, 20)]
+    recomputes = [LayerUncheckReading(0, 100, 150), LayerUncheckReading(1, 100, 300)]
+    monkeypatch.delenv("HALO_RECOMPUTE_PLAN_NET_UNCHECK", raising=False)
+    callback._choose(keeps, recomputes, 190)
+    assert (callback.kept, callback.unchecked) == ([1, 2], [0])
+    monkeypatch.setenv("HALO_RECOMPUTE_PLAN_NET_UNCHECK", "0")
+    callback._choose(keeps, recomputes, 190)
+    assert (callback.kept, callback.unchecked) == ([], [1])
+
+
 def test_the_check_trips_in_the_last_half_of_the_margin():
     assert not is_over_check_headroom(800, 100, 1000, 0.2)
     assert is_over_check_headroom(801, 100, 1000, 0.2)

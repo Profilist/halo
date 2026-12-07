@@ -32,6 +32,7 @@ from halo.models.recompute_plan import (
     resolve_predicted_peak_bytes,
     resolve_second_round_budget_bytes,
     resolve_unchecked_layers,
+    uses_net_uncheck_time,
     uses_unchecked_layers,
 )
 from halo.runtime.consensus import (
@@ -229,11 +230,14 @@ class RecomputePlanCallback(TrainerCallback):
             # An unchecked layer frees every keep it held, its units' too: what it adds is its recompute's bytes past
             # all of them, from what the new keeps left.
             held: dict[int, int] = {}
+            saved: dict[int, int] = {}
             for entry in kept:
                 layer = self._entries[entry][0]
                 held[layer] = held.get(layer, 0) + keeps[entry].nbytes
+                saved[layer] = saved.get(layer, 0) + keeps[entry].microseconds
             left = budget - sum(keeps[entry].nbytes for entry in kept if entry not in chosen_keeps)
-            unchecked = resolve_unchecked_layers(recomputes, held, left, chosen_unchecked)
+            saved = saved if uses_net_uncheck_time() else {}
+            unchecked = resolve_unchecked_layers(recomputes, held, left, chosen_unchecked, saved)
         # An unchecked layer has no recompute to hand anything to.
         self.kept = [entry for entry in kept if self._entries[entry][0] not in unchecked]
         self.unchecked = unchecked

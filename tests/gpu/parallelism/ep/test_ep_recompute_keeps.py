@@ -105,6 +105,7 @@ def _model_arm(ctx, keeps: bool = False, checkpointing: str = "on") -> dict:
             loss = model(input_ids=ids, labels=labels).loss
             loss.backward()
             if not counted:
+                torch.cuda.synchronize()  # the readings' CUDA events
                 readings = [layer_recompute(layer).reading for layer in layers]
                 for layer in layers:
                     layer_recompute(layer).reading = None
@@ -116,6 +117,7 @@ def _model_arm(ctx, keeps: bool = False, checkpointing: str = "on") -> dict:
             "grads": {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None},
             "counts": {name: counter.call_count for name, counter in counts.items()},
             "readings": [(r.tokens, r.keep_bytes, r.keep_flops) for r in readings],
+            "times": [(r.keep_microseconds(), r.recompute_microseconds()) for r in readings],
             "kinds": [layer.block_type for layer in layers],
         }
     del model
@@ -219,6 +221,13 @@ def run(ctx):
     checks["a_measured_step_reads_every_layer_and_each_keep"] = all(
         tokens == BATCH * SEQ and (nbytes > 0 and flops > 0) == (index in keeping)
         for index, (tokens, nbytes, flops) in enumerate(kept["readings"])
+    )
+    # The plan prices an uncheck by the recompute time past what the layer's kept entries save, so each MoE layer's
+    # timed rebuild (its routed up projection, rebuilt under the full recompute) must lie inside its recompute's time.
+    log(f"full recompute (keep us, recompute us): {full['times']}")
+    checks["a_measured_step_times_each_rebuild_inside_its_recompute"] = all(
+        (0 < keep_us < recompute_us) if index in keeping else (keep_us == 0 and recompute_us > 0)
+        for index, (keep_us, recompute_us) in enumerate(full["times"])
     )
     checks["the_loss_is_the_same"] = torch.equal(kept["loss"], full["loss"])
     checks["every_gradient_is_the_same"] = same_grads

@@ -56,6 +56,10 @@ def uses_unchecked_layers() -> bool:
     return env_flag("HALO_RECOMPUTE_PLAN_UNCHECKED", True)
 
 
+def uses_net_uncheck_time() -> bool:
+    return env_flag("HALO_RECOMPUTE_PLAN_NET_UNCHECK", True)
+
+
 def resolve_plan_margin() -> float:
     """``HALO_RECOMPUTE_PLAN_MARGIN``, the device share no plan fills; a value outside ``[0, 1)`` raises."""
     margin = env_float("HALO_RECOMPUTE_PLAN_MARGIN", DEFAULT_MARGIN)
@@ -102,18 +106,27 @@ def resolve_kept_layers(
 
 
 def resolve_unchecked_layers(
-    readings: list[LayerUncheckReading], held: dict[int, int], budget_bytes: int, chosen: tuple[int, ...] = ()
+    readings: list[LayerUncheckReading],
+    held: dict[int, int],
+    budget_bytes: int,
+    chosen: tuple[int, ...] = (),
+    saved: dict[int, int] | None = None,
 ) -> list[int]:
     """The layers that leave checkpointing off, in decoder order: ``chosen`` (already unchecked), then from what the
     keeps left of the budget, each adding what its recompute left allocated beyond the bytes ``held[index]`` it
-    already keeps, taken by recompute time a byte saves, most first, then by layer, while the added bytes fit
+    already keeps, taken by recompute time a byte saves past the microseconds ``saved[index]`` its keeps already save
+    (a kept layer's recompute is measured before any keep), most first, then by layer, while the added bytes fit
     ``budget_bytes``."""
+    saved = saved or {}
 
     def added(reading: LayerUncheckReading) -> int:
         return max(reading.nbytes - held.get(reading.index, 0), 0)
 
+    def gained(reading: LayerUncheckReading) -> int:
+        return max(reading.microseconds - saved.get(reading.index, 0), 0)
+
     candidates = [r for r in readings if r.nbytes > 0 and r.microseconds > 0 and r.index not in chosen]
-    order = sorted(candidates, key=lambda r: (-r.microseconds / max(added(r), 1), r.index))
+    order = sorted(candidates, key=lambda r: (-gained(r) / max(added(r), 1), r.index))
     unchecked, used = list(chosen), 0
     for reading in order:
         if used + added(reading) <= budget_bytes:
