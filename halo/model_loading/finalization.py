@@ -111,14 +111,18 @@ def drop_dequantized_quantization_config(model: nn.Module) -> None:
 
 
 def finalize_loaded_model(
-    model: nn.Module, weights_dir: str | None = None, checkpoint_name: Callable[[str], str] | None = None
+    model: nn.Module,
+    weights_dir: str | None = None,
+    checkpoint_name: Callable[[str], str] | None = None,
+    warmup_share: tuple[int, int, Callable[[], None]] | None = None,
 ) -> None:
     """Post-load repair every load path must run. transformers 5 re-materializes non-persistent buffers as
     ``torch.empty_like``, and a remote-code ``_init_weights`` without ``super()`` never repairs them: a zero inv_freq
     degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options (naming a torch gated backward on rank
     0), attaches external tables and warms the kernels the model's family registered and the q/k norm of its
     gated-delta-rule layers (rank-local, unfenced). A config claiming experts the load dequantized loses its
-    ``quantization_config``."""
+    ``quantization_config``. ``warmup_share``: how the ranks split the warm-ups' compiles, as
+    :func:`warm_registered_kernels` takes it."""
     apply_buffer_repairs(model)
     drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
@@ -126,5 +130,5 @@ def finalize_loaded_model(
     apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
-    warm_registered_kernels(model)
+    warm_registered_kernels(model, warmup_share)
     warm_fla_l2norm(model)
