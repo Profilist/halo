@@ -58,15 +58,15 @@ def run(ctx):
     kernel_warmups.warm_registered_kernels(nn.Linear(1, 1), ep.kernel_warmup_share())
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
-    after_warm = _entries(cache)
+    order, after_warm = list(calls), _entries(cache)
     # One more full pass: every kernel is cached, so nothing new is written.
     for warmup in kernel_warmups._warmups:
         warmup(None)
     torch.cuda.synchronize()
-    log(f"rank {ctx.rank}: calls {calls}, {after_warm} cached kernels, {elapsed:.2f} s")
+    log(f"rank {ctx.rank}: calls {order}, {after_warm} cached kernels, {elapsed:.2f} s")
     own = [2, 5] if ctx.rank == 0 else [3, 7]
     checks = {
-        "each_rank_compiles_its_share_first": calls[: len(own)] == own and calls[len(own) :] == [2, 3, 5, 7],
+        "each_rank_compiles_its_share_first": order == [*own, 2, 3, 5, 7],
         "every_kernel_is_cached": after_warm >= 4,
         "a_later_pass_compiles_nothing": _entries(cache) == after_warm,
     }
