@@ -30,8 +30,8 @@ GRAD_HOOK_ASYNC = env_flag("HALO_GRAD_HOOK_ASYNC", True)
 # Hook buckets reducing while the next one fills: the hooks hold at most two buckets' worth beyond the gradients.
 HOOK_BUCKETS_IN_FLIGHT = 1
 # An fp32 hook bucket takes a bf16 gradient in one Triton pass, and writes its reduced value back by a cast copy where
-# nothing accumulated into the gradient since its take, in place of torch's unvectorized casting copy and mixed-dtype
-# add. The same values (a zero gradient plus x is x; the copy keeps the sign of a -0.0 the add would make +0.0) (on);
+# nothing accumulated into the gradient since its take (dividing in the same pass where all of the bucket's do), in
+# place of torch's divide, unvectorized casting copy and mixed-dtype add. The same values (a zero gradient plus x is x; the copy keeps the sign of a -0.0 the add would make +0.0) (on);
 # 0 keeps torch's.
 GRAD_HOOK_FUSED = env_flag("HALO_GRAD_HOOK_FUSED", True)
 
