@@ -11,6 +11,7 @@ import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
+from halo.kernels.lowp import mxfp8_linear
 from halo.kernels.lowp.mxfp8_linear import LinearKernels
 from halo.models.families import nemotron_h
 from tests.common.nemotron_h import tiny_lightning_config
@@ -70,6 +71,21 @@ def test_the_warm_up_takes_attentions_stacked_product(monkeypatch):
     assert nemotron_h._mxfp8_products(attention) == (("q", "k", "v"), ("o",))
     monkeypatch.setattr(nemotron_h, "ATTENTION_MXFP8_PROJECTIONS", False)
     assert nemotron_h._mxfp8_products(attention) == ()
+
+
+def test_the_warm_up_skips_what_the_kernels_do_not_take(monkeypatch):
+    """A shape off whole MX blocks (a tiny model's 64 x 168), or a GPU off SM100/SM103 (a Hopper rerun), warms nothing,
+    as the forward never multiplies it on MXFP8; a shape the kernels take still warms."""
+    warmed = []
+    monkeypatch.setattr(
+        mxfp8_linear, "mxfp8_linear", lambda x, weight: warmed.append(tuple(weight.shape)) or x @ weight.t()
+    )
+    monkeypatch.setattr(mxfp8_linear, "supports_mxfp8_linear", lambda x, weight: weight.shape[1] % 32 == 0)
+    mxfp8_linear.warm_mxfp8_linear(torch.device("cpu"), {(64, 168), (10304, 2688)})
+    assert warmed == [(10304, 2688)]
+    monkeypatch.setattr(mxfp8_linear, "supports_mxfp8_linear", lambda x, weight: False)
+    mxfp8_linear.warm_mxfp8_linear(torch.device("cpu"), {(10304, 2688)})
+    assert warmed == [(10304, 2688)]
 
 
 @pytest.mark.parametrize("kind", ["shared_expert", "attention"])

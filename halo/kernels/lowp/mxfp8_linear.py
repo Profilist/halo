@@ -101,9 +101,12 @@ def supports_mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 def warm_mxfp8_linear(device: torch.device, shapes: set[tuple[int, int]]) -> None:
     """Compile the quantize kernels :data:`MXFP8_LINEAR` launches and load cuBLASLt's block-scaled GEMMs for each
-    ``(out_features, in_features)`` of ``shapes``, forward and backward, so no step compiles one. Call with grad on."""
+    ``(out_features, in_features)`` of ``shapes`` it takes on ``device`` (:func:`supports_mxfp8_linear`: none off
+    SM100/SM103, none off whole MX blocks), forward and backward, so no step compiles one. Call with grad on."""
     for out_features, in_features in sorted(shapes):
         x = torch.zeros(_ROW_MULTIPLE * 8, in_features, device=device, dtype=torch.bfloat16, requires_grad=True)
         weight = torch.zeros(out_features, in_features, device=device, dtype=torch.bfloat16, requires_grad=True)
+        if not supports_mxfp8_linear(x, weight):
+            continue
         out = mxfp8_linear(x, weight)
         torch.autograd.grad(out, (x, weight), torch.zeros_like(out))
