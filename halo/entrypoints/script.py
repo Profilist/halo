@@ -16,6 +16,7 @@ from transformers import TrainingArguments
 
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
+from halo.callbacks.expert_placement import build_expert_placement_callback
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
 from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
 from halo.callbacks.recompute_plan import build_recompute_plan_callback
@@ -235,9 +236,10 @@ def configure_balancing_and_build_callbacks(
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
-    the callback roster, the checkpointing plan last (``gradient_checkpointing_plan: auto``, else the recompute plan
-    under ``HALO_RECOMPUTE_PLAN``). ``packed_rows`` and ``multimodal_rows`` describe the collator.
-    ``teacher_is_student_checkpoint`` warns on a resolved bias update, ``auto`` included."""
+    the callback roster, the expert placement under ``HALO_EP_EXPERT_PLACEMENT``, and the checkpointing plan last
+    (``gradient_checkpointing_plan: auto``, else the recompute plan under ``HALO_RECOMPUTE_PLAN``). ``packed_rows``
+    and ``multimodal_rows`` describe the collator. ``teacher_is_student_checkpoint`` warns on a resolved bias update,
+    ``auto`` included."""
     balancing_mode = configure_moe_balancing(
         args,
         model,
@@ -256,6 +258,11 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
+    expert_placement = build_expert_placement_callback(
+        model, context.parallelism_config, save_sharded_ep=args.save_sharded_ep
+    )
+    if expert_placement is not None:
+        callbacks.append(expert_placement)
     if args.gradient_checkpointing_plan == "auto":
         callbacks.append(
             build_gradient_checkpointing_plan_callback(

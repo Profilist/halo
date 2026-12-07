@@ -36,7 +36,10 @@ row needs ``--unsharded-ep1-experts``: managed EP1 experts cannot combine with `
 ``--eager-loading`` selects the non-lazy EP loader. Each master row checks live dtypes and that
 trained values outside BF16's representable set survive resume bit for bit. ``--fused-adamw`` (with
 ``--fp32-masters``) turns AdamWBF16 off, so the trainer builds its tensor-type-grouped optimizer under the default
-``optim: adamw_torch_fused``: every group must step fused, and the same phases hold for it.
+``optim: adamw_torch_fused``: every group must step fused, and the same phases hold for it. ``--placement`` (with
+``--mode ep``) places the experts by measured load at every run's first step (``HALO_EP_EXPERT_PLACEMENT``'s callback):
+both runs decide the same placement, the checkpoint's meta records it, and the resume restores it before the shards
+load, so the phases hold bit for bit; the ep_size=1 resume of phase 4 drops it with the optimizer state.
 
 Usage:
     torchrun --nproc_per_node=2 \
@@ -54,8 +57,14 @@ from transformers.trainer_callback import TrainerCallback
 from trl import SFTConfig
 
 import halo.checkpoint.parallel.optimizer as optimizer_store_mod
+from halo.callbacks.expert_placement import ExpertPlacementCallback
 from halo.checkpoint.parallel.optimizer_meta import OptimizerStateFingerprint
 from halo.checkpoint.reading import load_full_state_dict
+from halo.distributed.expert_parallel.placement import (
+    expert_placement_digest,
+    expert_placement_tables,
+    resolve_expert_placement_refusal,
+)
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
@@ -108,6 +117,7 @@ def optimizer_resume_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fused-adamw", action="store_true", help="AdamWBF16 off: the grouped fused torch AdamW (with --fp32-masters)"
     )
+    parser.add_argument("--placement", action="store_true", help="place experts by measured load (with --mode ep)")
     return parser
 
 
@@ -157,7 +167,9 @@ def _sft_config(output_dir: str, max_steps: int, save_at: int | None) -> SFTConf
     )
 
 
-def _make_trainer(model_path, pc, tokenizer, train_dataset, config, *, preserve_checkpoint_precision=False):
+def _make_trainer(
+    model_path, pc, tokenizer, train_dataset, config, *, preserve_checkpoint_precision=False, placement=False
+):
     # CP rejects sdpa (Ulysses needs a Flash kernel), so CP auto-detects; the other modes keep the cheaper sdpa path.
     model, _ = load_distributed_model(
         model_name_or_path=model_path,
@@ -168,13 +180,19 @@ def _make_trainer(model_path, pc, tokenizer, train_dataset, config, *, preserve_
         use_liger_kernel=False,
         preserve_checkpoint_precision=preserve_checkpoint_precision,
     )
-    return DistributedSFTTrainer(
+    trainer = DistributedSFTTrainer(
         model=model,
         args=config,
         train_dataset=train_dataset,
         processing_class=tokenizer,
         parallelism_config=pc,
     )
+    if placement:
+        refusal = resolve_expert_placement_refusal(model, pc)
+        if refusal is not None:
+            raise ValueError(f"--placement: this run keeps its experts contiguous ({refusal})")
+        trainer.add_callback(ExpertPlacementCallback())
+    return trainer
 
 
 def _snapshot_values(snapshot: dict) -> list[tuple[str, object]]:
@@ -190,6 +208,7 @@ class _ResumeCapture(TrainerCallback):
     def on_train_begin(self, args, state, control, **kwargs):
         trainer = self.trainer_ref["trainer"]
         self.trainer_ref["capture"] = {
+            "placement": expert_placement_tables(trainer.model),
             "snapshot": local_optimizer_state(trainer.model, trainer.optimizer),
             "optimizer_state_len": len(trainer.optimizer.state),
             "sched_last_epoch": int(trainer.lr_scheduler.last_epoch),
@@ -232,8 +251,10 @@ def _unequal(expected: dict[str, torch.Tensor], actual: dict[str, torch.Tensor])
     )
 
 
-def _verify_checkpoint_files(ckpt_dir: str, world_size: int, pc: ParallelismConfig, optimizer) -> tuple[bool, str]:
-    """Rank 0: per-rank shards present, no stale optimizer.pt, meta fingerprint matches the run."""
+def _verify_checkpoint_files(
+    ckpt_dir: str, world_size: int, pc: ParallelismConfig, optimizer, placement: list[list[int]]
+) -> tuple[bool, str]:
+    """Rank 0: per-rank shards present, no stale optimizer.pt, meta fingerprint and expert placement match the run."""
     files = set(os.listdir(ckpt_dir))
     problems = []
     for r in range(world_size):
@@ -249,10 +270,14 @@ def _verify_checkpoint_files(ckpt_dir: str, world_size: int, pc: ParallelismConf
         if not isinstance(saved_fp, dict):
             problems.append("optimizer_meta.pt carries no fingerprint")
         else:
-            expected = OptimizerStateFingerprint.capture(pc, optimizer, world_size)
+            expected = OptimizerStateFingerprint.capture(
+                pc, optimizer, world_size, expert_placement=expert_placement_digest(placement)
+            )
             mismatched = expected.mismatches(saved_fp)
             if mismatched:
                 problems.append(f"fingerprint mismatch vs live run: {mismatched}")
+        if meta.get("expert_placement", []) != placement:
+            problems.append("optimizer_meta.pt's expert placement is not the run's")
     if "scheduler.pt" not in files:
         problems.append("missing scheduler.pt")
     return not problems, "; ".join(problems) or "ok"
@@ -317,6 +342,8 @@ def run(ctx):
         build_tied_qwen3_checkpoint(tiny_dir, release_tokenizer, moe=mode in MOE_MODES, seed=SEED)
     ctx.barrier()
 
+    if args.placement and mode != "ep":
+        raise ValueError("--placement applies only to --mode ep")
     pc = _parallelism_config(
         mode,
         ctx.world_size,
@@ -333,9 +360,14 @@ def run(ctx):
     train_dataset = create_sft_dataset(64, tokenizer, seed=SEED)
 
     log(f"\n--- Phase 1 ({mode}): continuous {TOTAL_STEPS}-step reference ---")
-    trainer = _make_trainer(tiny_dir, pc, tokenizer, train_dataset, _sft_config(train_out, TOTAL_STEPS, None))
+    trainer = _make_trainer(
+        tiny_dir, pc, tokenizer, train_dataset, _sft_config(train_out, TOTAL_STEPS, None), placement=args.placement
+    )
     ctx.on_teardown(trainer.cleanup_ep)
     trainer.train()
+    continuous_placement = expert_placement_tables(trainer.model)
+    if args.placement:
+        checks["continuous_placed_experts"] = bool(continuous_placement)
     continuous_losses = step_losses(trainer)
     continuous_final = _trainable_weights(trainer.model)
     log(f"continuous losses: {[f'{loss:.4f}' for loss in continuous_losses]}")
@@ -345,9 +377,19 @@ def run(ctx):
     ctx.barrier()
 
     log(f"\n--- Phase 2 ({mode}): train {SAVE_AT_STEP} steps + checkpoint ---")
-    trainer = _make_trainer(tiny_dir, pc, tokenizer, train_dataset, _sft_config(train_out, SAVE_AT_STEP, SAVE_AT_STEP))
+    trainer = _make_trainer(
+        tiny_dir,
+        pc,
+        tokenizer,
+        train_dataset,
+        _sft_config(train_out, SAVE_AT_STEP, SAVE_AT_STEP),
+        placement=args.placement,
+    )
     ctx.on_teardown(trainer.cleanup_ep)
     trainer.train()
+    saved_placement = expert_placement_tables(trainer.model)
+    if args.placement:
+        checks["saved_run_decided_the_same_placement"] = saved_placement == continuous_placement
     saved_losses = step_losses(trainer)
     snapshot_ref = local_optimizer_state(trainer.model, trainer.optimizer)
     saved_weights = _trainable_weights(trainer.model)
@@ -366,7 +408,7 @@ def run(ctx):
     )
     ctx.barrier()
     if ctx.rank == 0:
-        files_ok, detail = _verify_checkpoint_files(ckpt_dir, ctx.world_size, pc, trainer.optimizer)
+        files_ok, detail = _verify_checkpoint_files(ckpt_dir, ctx.world_size, pc, trainer.optimizer, saved_placement)
         log(f"checkpoint files: {detail}")
         weights_ok, weights_detail = _verify_checkpoint_weights(ckpt_dir, tiny_dir, mode)
         log(f"checkpoint weights: {weights_detail}")
@@ -386,6 +428,7 @@ def run(ctx):
         train_dataset,
         _sft_config(train_out, TOTAL_STEPS, None),
         preserve_checkpoint_precision=True,
+        placement=args.placement,
     )
     ctx.on_teardown(trainer.cleanup_ep)
     trainer_ref: dict = {"trainer": trainer, "capture": None}
@@ -399,6 +442,7 @@ def run(ctx):
         if not equal:
             log(f"OPTIMIZER STATE MISMATCH after restore: {why}")
         checks["optimizer_state_restored_exactly"] = world_all(equal, device)
+        checks["expert_placement_restored"] = capture["placement"] == saved_placement
         checks["scheduler_restored"] = capture["sched_last_epoch"] == SAVE_AT_STEP
         unrestored = _unequal(saved_weights, capture["weights"])
         if unrestored:

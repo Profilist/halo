@@ -707,6 +707,35 @@ The sum leaves out heads initialized for keys the checkpoint lacks, storage a pi
 copies, and memory already on the device: other processes' and, for an [MTP head](../optimization/mtp-heads.md)'s
 lazy load, which runs the same check under EP and FSDP2 alike, the trunk loaded before it.
 
+## Expert placement by measured load
+
+`HALO_EP_EXPERT_PLACEMENT=1` lays each EP layer's experts across its dispatch group by the rows they route, rather
+than expert `e` on rank `e // experts_per_rank`, so the busiest rank's expert GEMMs and DeepEP receive shrink
+(`halo/distributed/expert_parallel/placement.py`, `moe_layer/placement.py`).
+
+- **When.** Every EP layer counts its routed rows per expert over the run's first optimizer step (every
+  microbatch, the original pass only). At that step's `on_pre_optimizer_step` one SUM all-reduce gives every rank
+  the same counts, and each rank decides the same placement: longest-processing-time first at an equal expert count
+  per rank, then single swaps off the busiest rank. A layer whose busiest rank would not lighten stays contiguous.
+- **What moves.** Each expert weight and its gradient, all-gathered over the dispatch group's ring (an all-to-all
+  would keep point-to-point buffers for the rest of the run), each rank copying in its new rows: parameters keep their
+  storage, so the optimizer, kernel plans and CUDA graphs keep them. No optimizer state exists yet; where it does (a
+  resume of an unplaced checkpoint) every layer stays contiguous, and a layer does where a rank holds no gradient for
+  experts its peers hold one for.
+- **What stays logical.** The router, its balancing bias and counts, routing capture and replay. The dispatch
+  maps the selected ids through the layer's table (one gather), and the experts receive local physical ids as
+  before. The table exists from the start of the count and changes in place, so a block captured as CUDA graphs
+  before the placement replays it; a capture counts nothing, and its warm-up's counts are put back.
+- **Checkpoints.** `gather_expert_tensors` reorders every gathered expert tensor in place into the model's order,
+  so gathered saves, PP saves and the RL weight sync export as if contiguous. The sharded save refuses a placed model,
+  at resume as at save. The optimizer shards hold expert state in placed order: `optimizer_meta.pt` keeps each layer's
+  placement and its digest in the fingerprint, and a resume on the saving topology places the freshly loaded experts
+  as saved before the gate.
+- **Numerics.** Each token meets the same experts and weights; the combine and the weight gradients sum in another
+  order, so a placed run matches an unplaced one to bf16 rounding, not bit for bit.
+- **Kept contiguous**, logged once: one EP rank, expert TP, FSDP2-sharded experts, expert adapters, frozen or
+  low-precision banks, pipeline parallelism, and `save_sharded_ep`.
+
 ## Checkpointing
 
 | Mode | Writers | Output | Loading |
@@ -760,6 +789,7 @@ the save) whenever any of these holds:
   through transformers' save-side revert (Step-3.7 Flash, a SigLIP tower, a vendor namespace; the
   merge streams key by key and cannot apply it);
 - a model holding external tables (Qwen3.8-Flash-Next's n-gram tables), which the merge has no model to read from;
+- experts placed by measured load, whose shards hold them in placed order (checked at the save);
 - a non-shared multi-node filesystem;
 - no EP layers at all (dense, or an MoE without EP layers): every save would be an ordinary
   gathered checkpoint while a planned merge waits for shards that never appear.

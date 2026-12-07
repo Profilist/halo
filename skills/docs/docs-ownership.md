@@ -206,6 +206,7 @@ changes.
 | `halo/callbacks/` | `agent-docs/training-methods/callbacks.md` |
 | `halo/callbacks/gradient_checkpointing_plan.py`, `halo/models/gradient_checkpointing_plan.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/data/filesystem-handling.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/callbacks/recompute_plan.py`, `halo/models/recompute_plan.py`, `halo/models/attention/fa4_output_keep.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md` |
+| `halo/callbacks/expert_placement.py`, `halo/distributed/expert_parallel/placement.py`, `halo/distributed/expert_parallel/moe_layer/placement.py` | `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/training-methods/callbacks.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/checkpoints.md` |
 | `halo/callbacks/factory.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/optimization/throughput-benchmarks.md` |
 | `halo/callbacks/torch_profiler.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/reference/debugging.md` |
 | `halo/models/moe/{balancing,config_fields,router_logits,router_aux_gradient}.py`, `halo/callbacks/balancing.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/models/README.md` |

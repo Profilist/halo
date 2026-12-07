@@ -145,9 +145,10 @@ def signed_zero_nan(values: torch.Tensor) -> torch.Tensor:
 
 
 class GatherStubLayer(EPGatherMixin, nn.Module):
-    """A fused-layout expert layer holding the given frozen ``gate_up_proj`` and ``down_proj`` shards."""
+    """A fused-layout expert layer holding the given frozen ``gate_up_proj`` and ``down_proj`` shards, contiguous."""
 
     has_expert_lora = False
+    _expert_placement = None
 
     def __init__(
         self, family: MoEFamilySpec, gate_up_proj, down_proj, *, process_group, dispatch_ep_group, ep_size: int

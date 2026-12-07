@@ -34,6 +34,7 @@ class _Trainer(DistributedTrainerMixin, BaseTrainerSave):
         )
         self.state = TrainerState(global_step=0)
         self.parallelism_config = SimpleNamespace(is_tp_mode=False, merge_expert_lora_on_save=False)
+        self.save_sharded_ep = False
         self.is_deepspeed_enabled = self.is_fsdp_enabled = False
         torch.manual_seed(0)
         self.model = torch.nn.Linear(4, 4)

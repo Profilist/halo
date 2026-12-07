@@ -680,7 +680,7 @@ Exact resume saves per-rank optimizer shards via `torch.distributed.checkpoint.s
 to rank 0, and restores them with `set_optimizer_state_dict`, gated on the `optimizer_meta.pt` fingerprint:
 **`world_size`, `pp_size`, `ep_size`, `cp_size`, `tp_size`, `expert_tp_size`, `ep_scope`,
 `nvlink_domain_size`, `use_hsdp` (saved as `hsdp`), `use_grouped_gemm`, `fsdp_shard_ep1_experts`,
-`expert_replica_size`, and the optimizer class**. Before the shard save, and before the FSDP2 weight load,
+`expert_replica_size`, `expert_placement`, and the optimizer class**. Before the shard save, and before the FSDP2 weight load,
 every FSDP2 module is resharded (`reshard_fsdp2_modules`): an eval-only forward (HF evaluates right before
 the end-of-training save under `eval_strategy: steps`) leaves transient unsharded params that the torch APIs
 cannot map to FQNs, and the save would hold no optimizer state.
@@ -710,7 +710,9 @@ Every restore verdict is rank-uniform, so all ranks restore, warm-restart or rai
 
 - **Fingerprint mismatch** → warm restart, with a warning naming each differing key (`saved='<absent>'` for
   a key the meta lacks). A meta without `expert_replica_size` holds every rank's own expert moments in its
-  shards, so they restore under any replica size.
+  shards, so they restore under any replica size. `expert_placement` is the digest of the experts' placement by
+  measured load, absent while contiguous; the meta keeps the placement itself, which the resume applies to the
+  experts before this gate ([Expert Parallelism](../parallelism/expert-parallelism.md#expert-placement-by-measured-load)).
 - **Shards absent on every rank** → warm restart, unless the directory still proves state was written
   (other ranks' shards, or a fingerprint-matched meta — a non-shared filesystem whose restart permuted the
   rank→node placement), which raises. **Shards on a subset** under a matching fingerprint raise (torn).

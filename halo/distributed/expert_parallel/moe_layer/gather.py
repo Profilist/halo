@@ -21,6 +21,26 @@ from halo.runtime.dtensor import full_cpu_tensor, materialize_dtensor
 from halo.runtime.ranks import get_global_rank
 
 
+def _reorder_to_logical(rows: torch.Tensor, placement: tuple[int, ...]) -> torch.Tensor:
+    """``rows``, one per physical slot, rearranged in place so row ``e`` holds logical expert ``e`` (the row at slot
+    ``placement[e]``), one cycle of the permutation at a time through one row of scratch: the gathered tensor carries
+    most of a fine-grained MoE's parameters, so a reordered copy would hold it twice."""
+    done = [False] * len(placement)
+    scratch = None
+    for start, slot in enumerate(placement):
+        if done[start] or slot == start:
+            continue
+        scratch = rows[start].clone() if scratch is None else scratch.copy_(rows[start])
+        expert = start
+        while placement[expert] != start:
+            rows[expert].copy_(rows[placement[expert]])
+            done[expert] = True
+            expert = placement[expert]
+        rows[expert].copy_(scratch)
+        done[expert] = True
+    return rows
+
+
 class ExpertGather:
     """An expert export whose collectives are issued; :meth:`finish` hands it over in the hub layout on the caller's
     stream, ordered after this gather alone."""
@@ -59,6 +79,7 @@ class EPGatherMixin:
     expert_lora_scaling: float
     has_expert_lora: bool
     _expert_lora_attrs: frozenset[str]
+    _expert_placement: tuple[int, ...] | None
     _base_expert_named_params: Callable[[], list]
     expert_named_params: Callable[[], list]
 
@@ -75,7 +96,8 @@ class EPGatherMixin:
         self, local: Mapping[str, torch.Tensor], *, retain: bool = True, dst: int | None = None
     ) -> dict:
         """COLLECTIVE over the expert-TP and dispatch-EP groups. ``local`` (this rank's tensors by runtime attribute,
-        matmul convention) with every expert and expert-TP shard, in ``local``'s order; ``{}`` without ``retain``.
+        matmul convention) with every expert and expert-TP shard, in ``local``'s order and the model's own expert order
+        (under a placement by measured load too); ``{}`` without ``retain``.
         With ``dst`` (a global rank) only that rank receives, and a rank outside the EP group holding it joins
         nothing; within it the expert-TP shards still gather across their group.
 
@@ -117,7 +139,10 @@ class EPGatherMixin:
             elif get_global_rank() != dst:
                 tensor = None
             if retain and failure is None and tensor is not None:
-                gathered[attr] = tensor
+                # The dispatch group's rows arrive in physical slot order, in a buffer of the gather's own.
+                gathered[attr] = (
+                    tensor if self._expert_placement is None else _reorder_to_logical(tensor, self._expert_placement)
+                )
         if failure is not None:
             raise failure
         return gathered

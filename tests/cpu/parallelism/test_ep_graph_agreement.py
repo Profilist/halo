@@ -90,12 +90,20 @@ def test_the_agreement_hands_back_the_digest_only_where_every_rank_sent_it(monke
     assert not uneven.tokens_uniform and uneven.capacity == 1024
 
 
-def _replayable(monkeypatch, agreed: AgreedDispatch, local_digest: int) -> bool:
+def _graph_call(monkeypatch, agreed: AgreedDispatch, local_digest: int, **placement) -> tuple[tuple, bool]:
+    """``placement``: the layer's expert placement state, contiguous and not counting by default."""
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", 2048)
     layer = SimpleNamespace(
-        expert_load_counter=None, top_k=2, dispatcher=SimpleNamespace(agree_dispatch=lambda *a, **k: agreed)
+        expert_load_counter=None,
+        top_k=2,
+        dispatcher=SimpleNamespace(agree_dispatch=lambda *a, **k: agreed),
+        **{"_placement_counts": None, "_expert_table": None, **placement},
     )
-    return ep_layer.EPMoELayerBase._agree_graph_call(layer, 1024, lambda: local_digest)[1]
+    return ep_layer.EPMoELayerBase._agree_graph_call(layer, 1024, lambda: local_digest)
+
+
+def _replayable(monkeypatch, agreed: AgreedDispatch, local_digest: int) -> bool:
+    return _graph_call(monkeypatch, agreed, local_digest)[1]
 
 
 @pytest.mark.cpu
@@ -120,6 +128,18 @@ def test_a_layer_replays_only_its_forwards_agreed_call(monkeypatch):
     assert not _replayable(monkeypatch, agreed._replace(call_digest=None), 7)
     assert not _replayable(monkeypatch, agreed._replace(capacity=4096), 7), "a call past the budget replayed"
     assert not _replayable(monkeypatch, agreed._replace(tokens_uniform=False), 7)
+
+
+@pytest.mark.cpu
+def test_a_layer_counting_for_its_expert_placement_still_replays_and_keys_the_table_it_maps_through(monkeypatch):
+    """Counting leaves a capture's timing alone, as a capture counts nothing; the table a placed layer's dispatch reads
+    in place is part of what a capture holds."""
+    agreed = AgreedDispatch(buffer=object(), capacity=1024, tokens_uniform=True, call_digest=7)
+    table = torch.arange(5)
+    key, replayable = _graph_call(
+        monkeypatch, agreed, 7, _placement_counts=torch.zeros(4, dtype=torch.int64), _expert_table=table
+    )
+    assert replayable and key[-1] is table
 
 
 if __name__ == "__main__":

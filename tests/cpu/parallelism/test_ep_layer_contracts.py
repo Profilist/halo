@@ -372,7 +372,7 @@ def test_the_gptoss_wrapper_stores_its_router_under_the_declared_attribute():
 def test_the_layer_mixins_define_no_init():
     """A mixin ``__init__`` would run out of order or be skipped by the ``nn.Module.__init__`` the base calls."""
     mixins = [base for base in EPMoELayerBase.__bases__ if base not in (nn.Module, ABC)]
-    assert len(mixins) == 6, f"premise: EPMoELayerBase composes its six concerns as mixins, got {mixins}"
+    assert len(mixins) == 7, f"premise: EPMoELayerBase composes its seven concerns as mixins, got {mixins}"
     assert [m.__name__ for m in mixins if "__init__" in vars(m)] == []
 
 

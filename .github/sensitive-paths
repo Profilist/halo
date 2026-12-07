@@ -40,6 +40,7 @@ halo/model_loading/lazy_safetensors/conversion_selection.py
 halo/entrypoints/model_setup.py
 halo/callbacks/balancing.py
 halo/callbacks/recompute_plan.py
+halo/callbacks/expert_placement.py
 
 # Rollout-engine weight sync
 halo/weight_sync/**
