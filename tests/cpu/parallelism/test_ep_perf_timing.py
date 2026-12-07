@@ -4,10 +4,12 @@ full-device sync on every step, a regression with no error message."""
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.profiler import ProfilerActivity, profile
 
 import halo.distributed.expert_parallel.moe_layer.layer as layer_module
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
@@ -45,12 +47,17 @@ def _ep_layer(monkeypatch: pytest.MonkeyPatch) -> EPMoELayerBase:
 
 
 def test_the_spans_are_profiler_labels(monkeypatch: pytest.MonkeyPatch):
+    """A phase is a label in a profiler's trace, and outside one no RecordFunction is built."""
     layer = _ep_layer(monkeypatch)
 
-    assert layer._perf is torch.profiler.record_function, (
-        f"an EP layer labels its phases with {layer._perf!r} instead of torch.profiler.record_function: "
+    assert layer._perf is layer_module._perf_span, (
+        f"an EP layer labels its phases with {layer._perf!r} instead of the profiler's label: "
         f"every EP run now pays the timer's per-phase torch.cuda.synchronize() on every forward"
     )
+    with profile(activities=[ProfilerActivity.CPU]) as prof, layer._perf("ep.dispatch"):
+        torch.randn(8, 8) @ torch.randn(8, 8)
+    assert "ep.dispatch" in {event.name for event in prof.events() or []}, "a profiled phase lost its label"
+    assert isinstance(layer._perf("ep.dispatch"), contextlib.nullcontext)
 
 
 def test_warmup_spans_do_not_reach_the_reported_average():
