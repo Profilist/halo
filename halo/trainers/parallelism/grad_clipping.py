@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
+from torch.utils._pytree import tree_flatten
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.env import env_flag
@@ -25,6 +26,10 @@ EP_CLIP_HOST_CACHE = env_flag("HALO_EP_CLIP_HOST_CACHE", True)
 # AdamWBF16's step reaches, where torch's per-tensor norms run at about a third of it (on). It sums in another order
 # than torch's norm of norms, so the norm moves in its last bits; it repeats bit for bit. 0 keeps torch's norms.
 CLIP_SUM_OF_SQUARES = env_flag("HALO_CLIP_SUM_OF_SQUARES", True)
+# The EP clip's expert squared norm summed on a side stream as the window's last backward ends, ahead of FSDP2's final
+# callback, which queues the default stream behind the last reduce-scatters: the sum runs beside them, where the SMs
+# idle, and the clip adds it (on). The same kernels over the same gradients. 0 sums it in the clip.
+EP_CLIP_EARLY_EXPERT_NORM = env_flag("HALO_EP_CLIP_EARLY_EXPERT_NORM", True)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -133,6 +138,12 @@ class GradientClippingMixin:
             return expert_divisor
 
         self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
+        ep_cfg = self._ep_config
+        # Only where the sweep leaves the expert gradients as the backward left them, or divides them in place.
+        early = ep_cfg.runs_post_backward_sweep and not ep_cfg.sweep_reduces_across_replicas
+        if EP_CLIP_EARLY_EXPERT_NORM and early and is_clipping_enabled(self.args.max_grad_norm):
+            # Prepended, so the outputs' hooks fire, and queue, ahead of those FSDP2's root registers after it.
+            self._top_level_model().register_forward_hook(self._hook_outputs_for_expert_norm, prepend=True)
 
     def _install_tp_clip(self) -> None:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
@@ -229,7 +240,9 @@ class GradientClippingMixin:
             total_norm_sq = total_norm_sq + fsdp_norm_sq
 
         if ep_cfg is not None:
-            expert_norm_sq = local_grad_norm_sq(shards["expert"], device=device)
+            expert_norm_sq = self._take_early_expert_norm_sq(shards["expert"], expert_divisor)
+            if expert_norm_sq is None:
+                expert_norm_sq = local_grad_norm_sq(shards["expert"], device=device)
             if expert_divisor > 1:
                 # A power-of-two scale is exact, so this is the squared norm of the divided grads in the normal range.
                 expert_norm_sq = expert_norm_sq / expert_divisor**2
@@ -248,6 +261,46 @@ class GradientClippingMixin:
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()
+
+    def _hook_outputs_for_expert_norm(self, module, args, output) -> None:
+        if torch.is_grad_enabled():
+            for tensor in tree_flatten(output)[0]:
+                if isinstance(tensor, torch.Tensor) and tensor.requires_grad:
+                    tensor.register_hook(self._queue_early_expert_norm)
+
+    def _queue_early_expert_norm(self, grad: torch.Tensor) -> None:
+        if self.accelerator.sync_gradients and not getattr(self, "_early_expert_norm_queued", False):
+            self._early_expert_norm_queued = True
+            torch.autograd.Variable._execution_engine.queue_callback(self._sum_expert_squares_early)
+
+    def _sum_expert_squares_early(self) -> None:
+        """A final callback of the window's last backward: the expert bucket's squared norm, over the gradients the
+        clip will read in its order, on a side stream that waits for the backward's work."""
+        self._early_expert_norm_queued = False
+        expert_ids = self._get_sharded_expert_param_ids()
+        params = (p for p in self._top_level_model().parameters() if p.requires_grad and id(p) in expert_ids)
+        shards = [g._local_tensor if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
+        stream = getattr(self, "_expert_norm_stream", None)
+        if stream is None and torch.cuda.is_available():
+            stream = self._expert_norm_stream = torch.cuda.Stream()
+        if stream is not None:
+            stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            norm_sq = local_grad_norm_sq(shards, device=current_device())
+        self._early_expert_norm = (norm_sq, [id(shard) for shard in shards], stream)
+
+    def _take_early_expert_norm_sq(self, shards: list[torch.Tensor], expert_divisor: int) -> torch.Tensor | None:
+        """The squared norm :meth:`_sum_expert_squares_early` summed, once the current stream waits for it; ``None``
+        where it summed none or over other gradients than ``shards``, or where the sweep may have divided them in place
+        since, which only its deferred divide (``expert_divisor`` above 1) rules out."""
+        early, self._early_expert_norm = getattr(self, "_early_expert_norm", None), None
+        if early is None:
+            return None
+        norm_sq, grad_ids, stream = early
+        if stream is not None:
+            torch.cuda.current_stream().wait_stream(stream)
+            norm_sq.record_stream(torch.cuda.current_stream())
+        return norm_sq if expert_divisor > 1 and grad_ids == [id(shard) for shard in shards] else None
 
     def _fsdp_norm_group(self) -> dist.ProcessGroup | None:
         """The ``fsdp_full`` bucket's group, off the first non-expert DTensor *parameter*, which exists in identical
