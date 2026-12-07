@@ -30,7 +30,8 @@ EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
 EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
 # MXFP8 operands for the up projection, the down projection and the input gradient (the activation gradient and both
 # weight gradients stay bf16), where a layer receives at least EXPERT_FFN_MXFP8_MIN_ROWS rows per expert on average.
-EXPERT_FFN_MXFP8 = env_flag("HALO_EP_QUACK_EXPERT_FFN_MXFP8", False)
+# On by default with the MXFP8 dispatch and Mamba projections: +8.41% at 8192x6 and +7.17% at 32768x1 on 8x B200.
+EXPERT_FFN_MXFP8 = env_flag("HALO_EP_QUACK_EXPERT_FFN_MXFP8", True)
 EXPERT_FFN_MXFP8_MIN_ROWS = env_non_negative_int("HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS", 4096)
 # Per GEMM, (tile N, whether TMA gathers the rows) on SM100/SM103 (B200, B300), every one on 256-row tiles of a 2-CTA
 # cluster: measured on one B200 at Lightning's shapes (16 local experts, 2688 -> 1856 -> 2688) over eight tiles of

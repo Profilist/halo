@@ -142,8 +142,9 @@ def graph_tokens() -> int:
 
 def uses_recompute_free_graphs() -> bool:
     """Whether a layer without collectives replays its forward with grad and its backward, keeping its activations,
-    instead of its first pass and its recompute: on the checkpoint's short forwards and on unchecked layers."""
-    return env_flag("HALO_GRAPHS_NO_RECOMPUTE", False)
+    instead of its first pass and its recompute: on the checkpoint's short forwards and on unchecked layers. On by
+    default: +5.1-5.7% on 8x B200 at 1024x1 to 8192x1 (Lightning, losses in band)."""
+    return env_flag("HALO_GRAPHS_NO_RECOMPUTE", True)
 
 
 def unchecked_graph_tokens() -> int:

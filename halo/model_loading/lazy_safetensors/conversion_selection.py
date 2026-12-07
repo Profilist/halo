@@ -9,7 +9,6 @@ import copy
 import torch.nn as nn
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.core_model_loading import PrefixChange, WeightConverter
-from transformers.integrations.bitsandbytes import Bnb4bitDeserialize
 
 from halo.model_loading.checkpoint_keys import build_key_plan, resolve_model_conversions
 from halo.model_loading.dtype import is_packed_4bit_parameter
@@ -78,6 +77,9 @@ def family_key_mapping(
     conversions an eager load recorded. ``native_mxfp4`` adds the dequantize entries ``from_pretrained`` takes for a
     native MXFP4 release, which a shell built without its ``quantization_config`` does not carry."""
     if replay_loaded:
+        # Here, not at module level: the module imports bitsandbytes, ~1 s of every rank's start.
+        from transformers.integrations.bitsandbytes import Bnb4bitDeserialize  # noqa: PLC0415
+
         # transformers records the broad Bnb4bitDeserialize template (target "weight"), which also matches
         # ordinary norms and embeddings as an identity; packed Params4bit are never masters, so it is skipped.
         conversions = [

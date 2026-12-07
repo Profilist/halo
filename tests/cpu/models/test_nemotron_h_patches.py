@@ -330,6 +330,20 @@ def test_a_relu2_mlp_takes_the_kernel_between_its_projections(patched, monkeypat
     assert calls == [torch.Size([10, 24])]
 
 
+def test_an_mlp_built_before_the_patch_runs_under_it(stock):
+    """A composite's tower can be built before the family patch, as the varlen probe builds the omni model: its MLPs
+    latch relu2 at their first call and the warm-up's, with upstream's bits."""
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    torch.manual_seed(0)
+    mlp, warmed = (nemotron_modeling.NemotronHMLP(config, intermediate_size=24) for _ in range(2))
+    x = torch.randn(2, 5, config.hidden_size)
+    expected = mlp(x)
+    apply_nemotron_h_patches()
+    assert torch.equal(mlp(x), expected) and mlp._relu_squared
+    nemotron_h.warm_moe_kernels(warmed)
+    assert warmed._relu_squared
+
+
 def test_a_packed_row_under_reentrant_checkpointing_matches_the_plain_row(patched):
     """The recompute re-reads the memo and the conv, with gradients into every Mamba tensor."""
     row = _packed_row(_LENGTHS)

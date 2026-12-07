@@ -58,9 +58,10 @@ logger = logging.getLogger(__name__)
 _RESIDUAL_NORM_MIN_TOKENS = 8192
 # MXFP8 operands for the Mamba mixers' in and out projections, forward and input gradient (the weight gradient stays
 # bf16), on forwards of at least HALO_MAMBA_MXFP8_MIN_TOKENS tokens, in every Mamba layer but the first and last
-# HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision costs the most.
-MAMBA_MXFP8_PROJECTIONS = env_flag("HALO_MAMBA_MXFP8_PROJECTIONS", False)
-MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 8192)
+# HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision costs the most. The threshold is 32,768: on 8x B200
+# Lightning lost 1.66% at 8192x1 with them on, and 16,384 is unmeasured.
+MAMBA_MXFP8_PROJECTIONS = env_flag("HALO_MAMBA_MXFP8_PROJECTIONS", True)
+MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 32768)
 MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1)
 # The same for each MLP's up and down projections (a MoE's shared expert, or a block's own MLP) and for attention's Q, K
 # and V (one product over their stacked weights) and output projection, on forwards of at least 4,096 tokens.
@@ -611,10 +612,19 @@ def warm_block_norm_kernels(model: nn.Module) -> None:
                 warm_residual_rms_norm(device, dtype, hidden)
 
 
+def _is_relu_squared_mlp(mlp: nn.Module) -> bool:
+    """Whether ``mlp`` runs relu2, latched at its init; one built before the patch, as a composite's tower can be,
+    latches it at its first call."""
+    latched = getattr(mlp, "_relu_squared", None)
+    if latched is None:
+        latched = mlp._relu_squared = is_relu_squared_activation(mlp.act_fn)
+    return latched
+
+
 def _takes_relu_squared_kernel(mlp: nn.Module, hidden: torch.Tensor) -> bool:
     """A relu2 MLP's CUDA up projection with autocast off, whose torch relu2 returns the input's dtype."""
     return (
-        mlp._relu_squared
+        _is_relu_squared_mlp(mlp)
         and hidden.is_cuda
         and uses_mlp_relu_squared_kernel()
         and not torch.is_autocast_enabled(hidden.device.type)
@@ -692,7 +702,7 @@ def warm_moe_kernels(model: nn.Module) -> None:
                 warm_replayed_linear_fp32_columns(module.hidden_dim, module.num_experts, module.top_k, device, dtype)
         if (
             isinstance(module, nemotron_modeling.NemotronHMLP)
-            and module._relu_squared
+            and _is_relu_squared_mlp(module)
             and module.up_proj.weight.device.type == "cuda"
             and uses_mlp_relu_squared_kernel()
         ):
