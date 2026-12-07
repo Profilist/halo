@@ -8,8 +8,9 @@ another runs eagerly, and still match the eager run; so do steps whose rows hold
 one rank, and a no-grad forward at another capacity leaves the graphs in place.
 
 ``--expert-path`` picks torch's grouped GEMMs or the quack expert FFN, which then runs over the padded receive too.
-The MoE blocks' graphs run their forward with grad and their backward, holding the activations
-(``HALO_GRAPHS_NO_RECOMPUTE``, the default), or with ``--graphs-recompute`` their first pass and their recompute.
+The MoE blocks' graphs run their forward with grad and their backward, holding the activations (the default), with
+every run's recompute computing the expert output (``HALO_EP_RECOMPUTE_OUTPUT_SKIP=0``) as a recompute-free backward
+does; or with ``--graphs-recompute`` (``HALO_EP_GRAPHS_NO_RECOMPUTE=0``) their first pass and their recompute.
 
 The negative control replays the forward graph of one step's first pass for the next step's input, which the loss check
 must catch.
@@ -70,8 +71,9 @@ def _train(ctx, mode: str, *, shape_by_step=None, no_grad_before=None, control: 
     parameters."""
     records = []
     with contextlib.ExitStack() as stack:
-        recompute_free = not ARGS.graphs_recompute
-        stack.enter_context(mock.patch.object(checkpoint_graphs, "uses_recompute_free_graphs", lambda: recompute_free))
+        stack.enter_context(mock.patch.object(ep_layer, "EP_GRAPHS_NO_RECOMPUTE", not ARGS.graphs_recompute))
+        if not ARGS.graphs_recompute:
+            stack.enter_context(mock.patch.object(compute, "RECOMPUTE_OUTPUT_SKIP", False))
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", mode == "graphs"))
         stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", mode != "synced"))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.expert_path == "quack"))
