@@ -45,5 +45,14 @@ def test_a_warm_up_it_cannot_recover_fails_the_load(monkeypatch, fallback):
         warm_registered_kernels(nn.Linear(1, 1))
 
 
+@pytest.mark.cpu
+def test_each_warm_up_logs_its_time(monkeypatch, caplog):
+    monkeypatch.setattr(kernel_warmups, "_warmups", {})
+    register_kernel_warmup(_Warmup(0))
+    with caplog.at_level("INFO", logger="halo.models.kernel_warmups"):
+        warm_registered_kernels(nn.Linear(1, 1))
+    assert [r.getMessage().rsplit(":", 1)[0] for r in caplog.records] == ["Kernel warm-up warm_failing_0"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
