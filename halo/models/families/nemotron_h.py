@@ -62,6 +62,11 @@ _RESIDUAL_NORM_MIN_TOKENS = 8192
 MAMBA_MXFP8_PROJECTIONS = env_flag("HALO_MAMBA_MXFP8_PROJECTIONS", False)
 MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 8192)
 MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1)
+# The same for each MLP's up and down projections (a MoE's shared expert, or a block's own MLP) and for attention's Q, K
+# and V (one product over their stacked weights) and output projection, on forwards of at least 4,096 tokens.
+MLP_MXFP8_PROJECTIONS = env_flag("HALO_MLP_MXFP8_PROJECTIONS", False)
+ATTENTION_MXFP8_PROJECTIONS = env_flag("HALO_ATTENTION_MXFP8_PROJECTIONS", False)
+_DENSE_MXFP8_MIN_TOKENS = 4096
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
@@ -356,25 +361,32 @@ def _kept_projection(
     return projected
 
 
-def _projection_kernels(mixer: nn.Module, hidden_states: torch.Tensor) -> LinearKernels | None:
-    """:data:`MXFP8_LINEAR` for both of ``mixer``'s projections under ``HALO_MAMBA_MXFP8_PROJECTIONS``, on a forward of
-    at least ``HALO_MAMBA_MXFP8_MIN_TOKENS`` tokens, off the model's first and last ``HALO_MAMBA_MXFP8_EDGE_LAYERS``
-    Mamba layers, where both are plain projections the kernels take; None keeps them bf16. It reads only the layer and
-    the input's shape, so a recompute multiplies as its first pass did."""
-    if not MAMBA_MXFP8_PROJECTIONS or hidden_states.numel() < MAMBA_MXFP8_MIN_TOKENS * hidden_states.shape[-1]:
+def _mxfp8_kernels(
+    on: bool, hidden_states: torch.Tensor, min_tokens: int, *linears: nn.Module
+) -> LinearKernels | None:
+    """:data:`MXFP8_LINEAR` where ``on``, on a forward of at least ``min_tokens`` tokens, and every one of ``linears`` is a
+    plain projection of ``hidden_states``'s dtype the kernels take; None keeps them bf16. It reads only the layer and the
+    input's shape, so a recompute multiplies as its first pass did."""
+    if not on or hidden_states.numel() < min_tokens * hidden_states.shape[-1]:
         return None
+    takes = all(
+        is_plain_projection(linear, hidden_states) and supports_mxfp8_linear(hidden_states, linear.weight)
+        for linear in linears
+    )
+    return MXFP8_LINEAR if takes else None
+
+
+def _projection_kernels(mixer: nn.Module, hidden_states: torch.Tensor) -> LinearKernels | None:
+    """:func:`_mxfp8_kernels` for both of ``mixer``'s projections under ``HALO_MAMBA_MXFP8_PROJECTIONS``, off the model's
+    first and last ``HALO_MAMBA_MXFP8_EDGE_LAYERS`` Mamba layers."""
     types, own = getattr(mixer.config, "layers_block_type", None), mixer.layer_idx
-    if types is None or own is None:
+    if not MAMBA_MXFP8_PROJECTIONS or types is None or own is None:
         return None
     positions = [index for index, block in enumerate(types) if block == types[own]]
     rank = positions.index(own)
     if rank < MAMBA_MXFP8_EDGE_LAYERS or rank >= len(positions) - MAMBA_MXFP8_EDGE_LAYERS:
         return None
-    takes = all(
-        is_plain_projection(linear, hidden_states) and supports_mxfp8_linear(hidden_states, linear.weight)
-        for linear in (mixer.in_proj, mixer.out_proj)
-    )
-    return MXFP8_LINEAR if takes else None
+    return _mxfp8_kernels(True, hidden_states, MAMBA_MXFP8_MIN_TOKENS, mixer.in_proj, mixer.out_proj)
 
 
 def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -553,17 +565,29 @@ def _patch_block() -> None:
     patch_layer_forward(block_cls, unchecked_graphs_forward(forward))
 
 
-def warm_mamba_mxfp8_projections(model: nn.Module) -> None:
-    """Compile and load what each CUDA Mamba mixer's projections run on MXFP8 (:func:`warm_mxfp8_linear`), forward and
-    backward, so no step does. Rank-local, no collective; a no-op with ``HALO_MAMBA_MXFP8_PROJECTIONS`` off."""
-    if not MAMBA_MXFP8_PROJECTIONS:
-        return
+def _mxfp8_products(module: nn.Module) -> tuple[tuple[nn.Linear, ...], ...]:
+    """The products ``module`` multiplies on MXFP8 under its knob, each a tuple of the projections whose weights it
+    stacks; none with the knob off."""
+    if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and MAMBA_MXFP8_PROJECTIONS:
+        return (module.in_proj,), (module.out_proj,)
+    if isinstance(module, nemotron_modeling.NemotronHMLP) and MLP_MXFP8_PROJECTIONS:
+        return (module.up_proj,), (module.down_proj,)
+    if isinstance(module, nemotron_modeling.NemotronHAttention) and ATTENTION_MXFP8_PROJECTIONS:
+        return (module.q_proj, module.k_proj, module.v_proj), (module.o_proj,)
+    return ()
+
+
+def warm_mxfp8_projections(model: nn.Module) -> None:
+    """Compile and load what each CUDA Mamba mixer's, MLP's and attention's projections run on MXFP8 under their knobs
+    (:func:`warm_mxfp8_linear`), forward and backward, so no step does. Rank-local, no collective; a no-op with the
+    knobs off."""
     shapes: dict[torch.device, set[tuple[int, int]]] = {}
     for module in model.modules():
-        if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and module.D.device.type == "cuda":
-            for linear in (module.in_proj, module.out_proj):
-                if linear.weight.dtype == torch.bfloat16:
-                    shapes.setdefault(module.D.device, set()).add(tuple(linear.weight.shape))
+        for linears in _mxfp8_products(module):
+            weight = linears[0].weight
+            if weight.is_cuda and weight.dtype == torch.bfloat16:
+                rows = sum(linear.weight.shape[0] for linear in linears)
+                shapes.setdefault(weight.device, set()).add((rows, weight.shape[1]))
     for device, device_shapes in shapes.items():
         warm_mxfp8_linear(device, device_shapes)
 
@@ -608,14 +632,49 @@ def _patch_mlp() -> None:
 
     @functools.wraps(mlp_cls.forward)
     def forward(self, x):
+        kernels = _mxfp8_kernels(MLP_MXFP8_PROJECTIONS, x, _DENSE_MXFP8_MIN_TOKENS, self.up_proj, self.down_proj)
         # Its own keep unit: the up projection saves less recompute a byte than the layer's other keeps.
-        hidden = _kept_projection(forward, self.up_proj, x, unit="mlp_up_projection")
+        hidden = _kept_projection(forward, self.up_proj, x, unit="mlp_up_projection", kernels=kernels)
         if _takes_relu_squared_kernel(self, hidden):
-            return self.down_proj(relu_squared(hidden.reshape(-1, hidden.shape[-1])).view(hidden.shape))
-        return self.down_proj(self.act_fn(hidden))
+            hidden = relu_squared(hidden.reshape(-1, hidden.shape[-1])).view(hidden.shape)
+        else:
+            hidden = self.act_fn(hidden)
+        return output_projection(self.down_proj, hidden, kernels)
 
     mlp_cls.__init__ = __init__
     patch_layer_forward(mlp_cls, forward)
+
+
+def _patch_attention() -> None:
+    """Attention's Q, K and V as one product over their stacked weights, and its output projection, on MXFP8 under
+    ``HALO_ATTENTION_MXFP8_PROJECTIONS``; the parameters stay three, each taking its slice of the stacked gradient."""
+    attention_cls = nemotron_modeling.NemotronHAttention
+    stock = attention_cls.forward
+
+    @functools.wraps(stock)
+    def forward(self, hidden_states, attention_mask=None, cache=None, **kwargs):
+        qkv = (self.q_proj, self.k_proj, self.v_proj)
+        # Training only: a cache, under either name, takes upstream's forward.
+        on = ATTENTION_MXFP8_PROJECTIONS and cache is None and kwargs.get("past_key_values") is None
+        kernels = _mxfp8_kernels(on, hidden_states, _DENSE_MXFP8_MIN_TOKENS, *qkv, self.o_proj)
+        if kernels is None:
+            return stock(self, hidden_states, attention_mask=attention_mask, cache=cache, **kwargs)
+        stacked = kernels.product(hidden_states, torch.cat([linear.weight for linear in qkv]))
+        heads = (*hidden_states.shape[:-1], -1, self.head_dim)
+        query, key, value = (
+            part.view(heads).transpose(1, 2) for part in stacked.split([linear.out_features for linear in qkv], -1)
+        )
+        interface = nemotron_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, nemotron_modeling.eager_attention_forward
+        )
+        dropout = self.attention_dropout if self.training else 0.0
+        output, weights = interface(
+            self, query, key, value, attention_mask, dropout=dropout, scaling=self.scaling, **kwargs
+        )
+        output = output.reshape(*hidden_states.shape[:-1], -1).contiguous()
+        return output_projection(self.o_proj, output, kernels), weights
+
+    patch_layer_forward(attention_cls, forward)
 
 
 def warm_moe_kernels(model: nn.Module) -> None:
@@ -781,6 +840,11 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     verify_upstream_parameters(nemotron_modeling.NemotronHAttention.__init__, ("self", "config", "layer_idx"), patch)
     verify_upstream_parameters(
+        nemotron_modeling.NemotronHAttention.forward,
+        ("self", "hidden_states", "attention_mask", "cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
         nemotron_modeling.NemotronHMLP.__init__, ("self", "config", "intermediate_size", "kwargs"), patch
     )
     verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
@@ -798,12 +862,13 @@ def apply_nemotron_h_patches() -> None:
     _patch_gated_norm()
     _patch_output_projections()
     _patch_mlp()
+    _patch_attention()
     _patch_block()
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels, fallback=disable_gluon_kernels)
-    register_kernel_warmup(warm_mamba_mxfp8_projections)
+    register_kernel_warmup(warm_mxfp8_projections)
     register_kernel_warmup(warm_block_norm_kernels, fallback=disable_gluon_kernels)
     register_kernel_warmup(warm_moe_kernels)
     if is_global_main_process():

@@ -1,11 +1,13 @@
 #!/usr/bin/env python
-"""MXFP8 projections (HALO_MAMBA_MXFP8_PROJECTIONS): cuBLASLt's block-scaled product and input gradient against an fp64
+"""MXFP8 projections (HALO_MAMBA_MXFP8_PROJECTIONS, HALO_MLP_ and HALO_ATTENTION_MXFP8_PROJECTIONS): cuBLASLt's block-scaled product and input gradient against an fp64
 product of the same quantized operands (the GEMM itself) and within fp8's error of bf16, at Lightning's in and out
 projection shapes; the same bits with every scale buffer allocated as NaN; the transposed weight quantization the input
 gradient reads equal to the plain one's transpose; the weight gradient bf16 bit for bit. Then Lightning's Mamba mixer: a middle layer multiplies both projections on MXFP8,
 forward and input gradient, within fp8's error of bf16, a scoped reentrant checkpoint (the recompute replaying the
 out projection graph-only) gives the plain run's gradients bit for bit, the model's first Mamba layer stays bf16, and
-the control, scales read from the wrong tile, fails the error bound."""
+the control, scales read from the wrong tile, fails the error bound. Lightning's shared expert and attention (Q, K and V
+stacked into one product) the same way: within fp8's error of bf16 with every parameter's gradient, and bit for bit
+under the recompute."""
 
 import functools
 from unittest.mock import patch
@@ -115,12 +117,13 @@ def _lightning_mixer(device, position):
     return mixer, torch.randn(2, 4096, config.hidden_size, device=device, dtype=torch.bfloat16)
 
 
-def _mixer_step(mixer, hidden, wrap):
+def _mixer_step(mixer, hidden, wrap, owner=None):
+    owner = mixer if owner is None else owner
     x = hidden.clone().requires_grad_(True)
     output = wrap(lambda h: h + mixer(h), x)
     (output.float() * torch.linspace(-1.0, 1.0, output.numel(), device=output.device).view_as(output)).sum().backward()
-    grads = {"hidden": x.grad} | {name: parameter.grad.clone() for name, parameter in mixer.named_parameters()}
-    mixer.zero_grad(set_to_none=True)
+    grads = {"hidden": x.grad} | {name: parameter.grad.clone() for name, parameter in owner.named_parameters()}
+    owner.zero_grad(set_to_none=True)
     return output.detach(), grads
 
 
@@ -165,6 +168,58 @@ def test_the_recompute_keeps_the_plain_runs_gradients(device) -> None:
             results.append(_mixer_step(mixer, hidden, wrap))
         calls.append(scaled_mm.call_count)
     # The checkpoint's first pass and its recompute each multiply in_proj; the recompute skips out_proj's product.
+    assert calls == [4, 5], f"MXFP8 GEMMs per run: {calls}"
+    (plain, plain_grads), (recomputed, recomputed_grads) = results
+    assert torch.equal(plain, recomputed)
+    for name, grad in recomputed_grads.items():
+        assert torch.equal(grad, plain_grads[name]), f"d{name} moved under the recompute"
+
+
+def _lightning_dense(device, kind):
+    """Lightning's shared expert or attention, and a hidden batch of 1 x 4096 (the dense projections' threshold)."""
+    nemotron_h.apply_nemotron_h_patches()
+    config = NemotronHConfig(**nemotron_h_lightning_config())
+    torch.manual_seed(_SEED)
+    if kind == "shared_expert":
+        module = nemotron_modeling.NemotronHMLP(config, intermediate_size=config.moe_shared_expert_intermediate_size)
+    else:
+        module = nemotron_modeling.NemotronHAttention(config, layer_idx=0)
+    return module.to(device, torch.bfloat16), torch.randn(1, 4096, config.hidden_size, device=device).bfloat16()
+
+
+def _dense_knob(kind):
+    flag = "MLP_MXFP8_PROJECTIONS" if kind == "shared_expert" else "ATTENTION_MXFP8_PROJECTIONS"
+    return patch.object(nemotron_h, flag, True), patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm)
+
+
+def _dense_call(module):
+    return module if isinstance(module, nemotron_modeling.NemotronHMLP) else (lambda h: module(h)[0])
+
+
+def test_the_shared_expert_and_attention_multiply_on_mxfp8(device, kind) -> None:
+    module, hidden = _lightning_dense(device, kind)
+    bf16 = _mixer_step(_dense_call(module), hidden, _direct, module)
+    knob = _dense_knob(kind)
+    with knob[0], knob[1] as scaled_mm:
+        mxfp8 = _mixer_step(_dense_call(module), hidden, _direct, module)
+    # Two products (attention's Q, K and V one of them) and their input gradients.
+    assert scaled_mm.call_count == 4, f"MXFP8 GEMMs: {scaled_mm.call_count}"
+    errors = {"output": fro_rel_err(mxfp8[0], bf16[0])}
+    errors |= {f"d{name}": fro_rel_err(grad, bf16[1][name]) for name, grad in mxfp8[1].items()}
+    log(f"  mxfp8 vs bf16 {kind}: " + ", ".join(f"{name} {error:.2e}" for name, error in errors.items()))
+    for name, error in errors.items():
+        assert 0 < error <= _FP8_TOL, f"{name}: rel-L2 {error:.3e}"
+
+
+def test_the_dense_recompute_keeps_the_plain_runs_gradients(device, kind) -> None:
+    module, hidden = _lightning_dense(device, kind)
+    results, calls = [], []
+    for wrap in (_direct, scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))):
+        knob = _dense_knob(kind)
+        with knob[0], knob[1] as scaled_mm:
+            results.append(_mixer_step(_dense_call(module), hidden, wrap, module))
+        calls.append(scaled_mm.call_count)
+    # The recompute multiplies the first product again and the output projection graph-only.
     assert calls == [4, 5], f"MXFP8 GEMMs per run: {calls}"
     (plain, plain_grads), (recomputed, recomputed_grads) = results
     assert torch.equal(plain, recomputed)
@@ -221,13 +276,35 @@ def run(ctx):
             ),
         )
     record_check(checks, "weight_gradient_stays_bf16", functools.partial(test_the_weight_gradient_stays_bf16, device))
-    for name, test in (
-        ("a_middle_mamba_layer_multiplies_on_mxfp8", test_a_middle_mamba_layer_multiplies_on_mxfp8),
-        ("the_recompute_keeps_the_plain_runs_gradients", test_the_recompute_keeps_the_plain_runs_gradients),
-        ("the_first_mamba_layer_stays_bf16", test_the_first_mamba_layer_stays_bf16),
-        ("the_control_with_scales_one_tile_off_fails", test_the_control_with_scales_one_tile_off_fails),
-    ):
-        record_check(checks, name, functools.partial(test, device))
+    record_check(
+        checks,
+        "a_middle_mamba_layer_multiplies_on_mxfp8",
+        functools.partial(test_a_middle_mamba_layer_multiplies_on_mxfp8, device),
+    )
+    record_check(
+        checks,
+        "the_recompute_keeps_the_plain_runs_gradients",
+        functools.partial(test_the_recompute_keeps_the_plain_runs_gradients, device),
+    )
+    record_check(
+        checks, "the_first_mamba_layer_stays_bf16", functools.partial(test_the_first_mamba_layer_stays_bf16, device)
+    )
+    record_check(
+        checks,
+        "the_control_with_scales_one_tile_off_fails",
+        functools.partial(test_the_control_with_scales_one_tile_off_fails, device),
+    )
+    for kind in ("shared_expert", "attention"):
+        record_check(
+            checks,
+            f"{kind}_multiplies_on_mxfp8",
+            functools.partial(test_the_shared_expert_and_attention_multiply_on_mxfp8, device, kind),
+        )
+        record_check(
+            checks,
+            f"{kind}_recompute_keeps_the_plain_runs_gradients",
+            functools.partial(test_the_dense_recompute_keeps_the_plain_runs_gradients, device, kind),
+        )
     return {"checks": checks}
 
 
