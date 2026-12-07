@@ -16,19 +16,39 @@ from halo.kernels.lowp.blocked_mxfp8 import MX_BLOCK, quantize_rows, quantize_we
 _ROW_MULTIPLE = 16
 
 
+def product_operand(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``weight`` ``[N, K]`` as the MXFP8 operand of ``x @ weight.T``: quantized along ``K``, ``[K, N]`` contraction-major,
+    with its scales, for :func:`mxfp8_mm`."""
+    q, scales = quantize_rows(weight)
+    return q.t(), scales.view(-1)
+
+
+def input_grad_operand(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``weight`` ``[N, K]`` as the MXFP8 operand of ``grad @ weight``: quantized along ``N``, stored transposed so it is
+    ``[N, K]`` contraction-major, with its scales, for :func:`mxfp8_mm`."""
+    q, scales = quantize_weights(weight.unsqueeze(0), dim=-2, transposed=True)
+    return q[0].t(), scales.view(-1)
+
+
+def mxfp8_mm(
+    a: torch.Tensor, operand: tuple[torch.Tensor, torch.Tensor], out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``a @ b`` for ``a`` ``[M, K]`` quantized along ``K`` and ``operand`` a weight's (:func:`product_operand`,
+    :func:`input_grad_operand`), quantized once for any number of products, in ``a``'s dtype (into ``out``)."""
+    rows, rows_scales = quantize_rows(a)
+    b, b_scales = operand
+    return torch._scaled_mm(rows, b, rows_scales.view(-1), b_scales, out_dtype=a.dtype, out=out)
+
+
 def mxfp8_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``x @ weight.T`` for ``x`` ``[M, K]`` and ``weight`` ``[N, K]``, both quantized along ``K``, in ``x``'s dtype."""
-    rows, rows_scales = quantize_rows(x)
-    w, w_scales = quantize_rows(weight)
-    return torch._scaled_mm(rows, w.t(), rows_scales.view(-1), w_scales.view(-1), out_dtype=x.dtype)
+    return mxfp8_mm(x, product_operand(weight))
 
 
 def mxfp8_input_grad(grad: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``grad @ weight`` for ``grad`` ``[M, N]`` and ``weight`` ``[N, K]``, both quantized along ``N``, in ``grad``'s
     dtype: the input gradient of ``x @ weight.T``."""
-    rows, rows_scales = quantize_rows(grad)
-    w, w_scales = quantize_weights(weight.unsqueeze(0), dim=-2, transposed=True)
-    return torch._scaled_mm(rows, w[0].t(), rows_scales.view(-1), w_scales.view(-1), out_dtype=grad.dtype)
+    return mxfp8_mm(grad, input_grad_operand(weight))
 
 
 class _MXFP8Linear(torch.autograd.Function):
