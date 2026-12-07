@@ -7,7 +7,7 @@ hooks then fire there, or under the combine, whose backward hooks fire while the
 and buckets small enough to start and finish inside the backward, they still match. Under fp32 reduces, the fused
 Triton take and the write-back that divides in the same pass (``HALO_GRAD_HOOK_FUSED``) match torch's casting copy,
 divide and add bit for bit. Where a layer's end leaves room in a bucket, the first step starts it at the next hook,
-which does not fit, and the second, which knows the first's gradients, at the last hook that fits.
+which does not fit, and a step that takes the gradients as the one before it did starts it at the last hook that fits.
 
 The negative control never adds a bucket's average back, which the gradient check must catch.
 """
@@ -52,8 +52,9 @@ def _step(
     delay_side_stream=False,
     fp32=False,
     fused=True,
+    steps=2,
 ):
-    """The loss, every gradient, and the sizes of the all-reduces the backward's hooks ran, on the second of two steps
+    """The loss, every gradient, and the sizes of the all-reduces the backward's hooks ran, on the last of ``steps``
     (the first warms the kernels). ``side_stream`` forces the shared expert onto its stream, ``under_combine`` under the
     combine; ``cap_bytes`` sizes the
     buckets; ``delay_side_stream`` queues a long kernel on any stream but the default one before each hook's take."""
@@ -104,7 +105,7 @@ def _step(
         )
         stack.enter_context(mock.patch.object(grad_reduce, "_take_into_bucket", late(grad_reduce._take_into_bucket)))
         _late_starts.clear()
-        for _ in range(2):
+        for _ in range(steps):
             model.zero_grad(set_to_none=True)
             reduces.clear()
             _started.clear()
@@ -221,12 +222,16 @@ def run(ctx):
     checks["under_combine_small_buckets_start_inside_the_backward"] = len(reduces) > 1
     checks["under_combine_small_buckets_loss_matches_bitwise"] = torch.equal(loss, side_loss)
     checks["under_combine_small_buckets_grads_match_bitwise"] = not differing
-    # Buckets of a layer and a half: the first step waits for the next hook to start one, the second does not.
-    loss, grads, reduces, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, cap_bytes=3 * cap // layers)
+    # Buckets of a layer and a half: the first step waits for the next hook to start one, and the last, which takes
+    # the gradients in the order the one before it did, does not. A graphed block captures on the second step, and its
+    # replay may accumulate them in another order than its eager first step.
+    loss, grads, reduces, _ = _step(
+        ctx, ARGS.family, buckets=True, deferred=True, cap_bytes=3 * cap // layers, steps=3
+    )
     differing = _differing(grads, ref_grads)
     log(f"{ARGS.family} layer-and-a-half buckets: {len(reduces)} all-reduces, late starts {_late_starts}")
     checks["first_step_starts_a_bucket_at_the_hook_after"] = bool(_late_starts[0])
-    checks["second_step_starts_each_bucket_at_its_last_hook"] = len(reduces) > 1 and not _late_starts[1]
+    checks["last_step_starts_each_bucket_at_its_last_hook"] = len(reduces) > 1 and not _late_starts[-1]
     checks["layer_end_starts_loss_matches_bitwise"] = torch.equal(loss, ref_loss)
     checks["layer_end_starts_grads_match_bitwise"] = not differing
     # fp32 reduces: the fused take and add-back, and torch's, each against one fp32 reduce per gradient.
