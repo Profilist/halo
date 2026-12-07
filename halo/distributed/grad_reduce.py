@@ -41,12 +41,12 @@ _pending_grads: list[_PendingGrad] = []
 # is in flight, oldest first.
 _filling_buckets: dict[tuple, _HookBucket] = {}
 _reducing_buckets: list[_HookBucket] = []
-# Elements the hooks took per key since the last finish, and in the window before it, which sizes the next window's
-# buckets: a window's hooked gradients are the same from step to step.
-_window_numel: dict[tuple, int] = defaultdict(int)
+# Elements of each gradient the hooks took per key since the last finish, in order, and in the window before it, which
+# sizes and starts the next window's buckets: a window's hooked gradients are the same from step to step.
+_window_takes: dict[tuple, list[int]] = defaultdict(list)
 # The gradients a fused take zeroed and nothing has written since, by id: their add-back is a copy.
 _zeroed: set[int] = set()
-_last_window_numel: dict[tuple, int] = {}
+_last_window_takes: dict[tuple, list[int]] = {}
 # Open deferred_grad_reductions() contexts: inside one, a backward's end leaves its hook reduces in flight.
 _deferring = 0
 
@@ -192,15 +192,15 @@ def _finish_hook_buckets() -> None:
         _start_bucket(bucket)
     while _reducing_buckets:
         _reducing_buckets.pop(0).finish()
-    _last_window_numel.update(_window_numel)
-    _window_numel.clear()
+    _last_window_takes.update(_window_takes)
+    _window_takes.clear()
 
 
 def _drop_hook_buckets() -> None:
     """Forget every hook bucket and window without waiting: a step that raised may leave a peer's reduces unstarted."""
     _filling_buckets.clear()
     _reducing_buckets.clear()
-    _window_numel.clear()
+    _window_takes.clear()
     _zeroed.clear()
 
 
@@ -211,15 +211,19 @@ def _take_into_bucket(grad: torch.Tensor, op, divisor: float | None, group, fp32
     if bucket is not None and bucket.used + grad.numel() > bucket.flat.numel():
         _start_bucket(bucket)
         bucket = None
+    takes, last = _window_takes[key], _last_window_takes.get(key, [])
     if bucket is None:
         # Sized for what the last window's hooks took beyond this one's so far, up to the cap, which also stands in
         # before any window ended and once this one outgrows the last; a gradient above it takes a bucket of its own.
         cap = BUCKET_MAX_BYTES // torch.empty(0, dtype=dtype).element_size()
-        rest = _last_window_numel.get(key, cap) - _window_numel[key]
+        rest = (sum(last) if key in _last_window_takes else cap) - sum(takes)
         bucket = _filling_buckets[key] = _HookBucket(key, max(min(cap, rest if rest > 0 else cap), grad.numel()))
     bucket.take(grad)
-    _window_numel[key] += grad.numel()
-    if bucket.used == bucket.flat.numel():
+    takes.append(grad.numel())
+    # Started once full, or once the last window's next gradient would not fit where this window took the same so far:
+    # at a layer's last hook, beside the backward's compute, rather than at the next layer's first, beside its dispatch.
+    room = bucket.flat.numel() - bucket.used
+    if not room or (len(takes) < len(last) and last[len(takes)] > room and last[: len(takes)] == takes):
         _start_bucket(bucket)
 
 
@@ -259,7 +263,8 @@ def reduce_grad_after_backward(
     itself, as with ``HALO_GRAD_HOOK_ASYNC=0`` everywhere.
 
     Under ``HALO_GRAD_HOOK_BUCKETS`` the copies pack into flat buffers of that size, each reduced in one collective
-    once full or as the backward ends (inside :func:`deferred_grad_reductions`, as it exits), with
+    once full, or once the last window's next gradient would not fit, or as the backward ends (inside
+    :func:`deferred_grad_reductions`, as it exits), with
     :data:`HOOK_BUCKETS_IN_FLIGHT` in flight: the same divides per element, and on two ranks the same sums. Every rank
     must hook the same gradients in the same order, as a bucket's boundaries follow them."""
     if not GRAD_HOOK_ASYNC or not in_backward_pass():

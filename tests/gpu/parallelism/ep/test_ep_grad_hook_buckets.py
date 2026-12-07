@@ -6,7 +6,8 @@ with one per bucket across the layers, finished as the context exits. With the s
 hooks then fire there, or under the combine, whose backward hooks fire while the output gradient's dispatch transfers,
 and buckets small enough to start and finish inside the backward, they still match. Under fp32 reduces, the fused
 Triton take and the write-back that divides in the same pass (``HALO_GRAD_HOOK_FUSED``) match torch's casting copy,
-divide and add bit for bit.
+divide and add bit for bit. Where a layer's end leaves room in a bucket, the first step starts it at the next hook,
+which does not fit, and the second, which knows the first's gradients, at the last hook that fits.
 
 The negative control never adds a bucket's average back, which the gradient check must catch.
 """
@@ -86,7 +87,7 @@ def _step(
         stack.enter_context(mock.patch.object(ep_layer, "_SHARED_UNDER_COMBINE", under_combine))
         if cap_bytes is not None:
             stack.enter_context(mock.patch.object(grad_reduce, "BUCKET_MAX_BYTES", cap_bytes))
-            stack.enter_context(mock.patch.object(grad_reduce, "_last_window_numel", {}))
+            stack.enter_context(mock.patch.object(grad_reduce, "_last_window_takes", {}))
         if control:
             stack.enter_context(mock.patch.object(grad_reduce._HookBucket, "finish", lambda self: self.work.wait()))
         if delay_side_stream:
@@ -98,9 +99,16 @@ def _step(
                 return take(bucket, grad)
 
             stack.enter_context(mock.patch.object(grad_reduce._HookBucket, "take", delayed_take))
+        stack.enter_context(
+            mock.patch.object(grad_reduce._HookBucket, "start", recorded(grad_reduce._HookBucket.start))
+        )
+        stack.enter_context(mock.patch.object(grad_reduce, "_take_into_bucket", late(grad_reduce._take_into_bucket)))
+        _late_starts.clear()
         for _ in range(2):
             model.zero_grad(set_to_none=True)
             reduces.clear()
+            _started.clear()
+            _late_starts.append([])
             with contextlib.ExitStack() as step:
                 step.enter_context(mock.patch.object(grad_reduce, "dist", _CountingDist()))
                 if deferred:
@@ -113,6 +121,26 @@ def _step(
 
 _fused_takes = []
 _fused_write_backs = []
+# Buckets started inside the backward, and per step those started at a hook whose gradient they did not take.
+_started = []
+_late_starts = []
+
+
+def recorded(start):
+    def wrapper(bucket):
+        _started.append(bucket)
+        return start(bucket)
+
+    return wrapper
+
+
+def late(take_into_bucket):
+    def wrapper(grad, *args):
+        before = len(_started)
+        take_into_bucket(grad, *args)
+        _late_starts[-1].extend(bucket.used for bucket in _started[before:] if bucket.grads[-1][0] is not grad)
+
+    return wrapper
 
 
 def counted(take_into):
@@ -193,6 +221,14 @@ def run(ctx):
     checks["under_combine_small_buckets_start_inside_the_backward"] = len(reduces) > 1
     checks["under_combine_small_buckets_loss_matches_bitwise"] = torch.equal(loss, side_loss)
     checks["under_combine_small_buckets_grads_match_bitwise"] = not differing
+    # Buckets of a layer and a half: the first step waits for the next hook to start one, the second does not.
+    loss, grads, reduces, _ = _step(ctx, ARGS.family, buckets=True, deferred=True, cap_bytes=3 * cap // layers)
+    differing = _differing(grads, ref_grads)
+    log(f"{ARGS.family} layer-and-a-half buckets: {len(reduces)} all-reduces, late starts {_late_starts}")
+    checks["first_step_starts_a_bucket_at_the_hook_after"] = bool(_late_starts[0])
+    checks["second_step_starts_each_bucket_at_its_last_hook"] = len(reduces) > 1 and not _late_starts[1]
+    checks["layer_end_starts_loss_matches_bitwise"] = torch.equal(loss, ref_loss)
+    checks["layer_end_starts_grads_match_bitwise"] = not differing
     # fp32 reduces: the fused take and add-back, and torch's, each against one fp32 reduce per gradient.
     fp32_loss, fp32_grads, _, _ = _step(ctx, ARGS.family, buckets=False, deferred=False, fp32=True)
     for fused in (True, False):
