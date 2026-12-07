@@ -525,7 +525,8 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   earlier graph's temporaries. A ZeRO-2 unit holding such a layer keeps its gathered parameters at one address
   (`install_kept_unsharded_storage`, `halo/distributed/fsdp.py`): a reshard leaves their storage allocated and the
   next all-gather writes into it, and from their first gather they are pinned for the graphs, which read them in place
-  with no static copy. An MoE block keeps its recompute graphs. `test_nemotron_h_checkpoint_graphs.py` holds each step's
+  with no static copy. An MoE block replays without recompute too, within its checkpoint
+  ([MoE blocks](#moe-blocks-as-cuda-graphs)). `test_nemotron_h_checkpoint_graphs.py` holds each step's
   loss and gradients to the eager run's bit for bit, captured on either path and in two steps.
 - **Refused.** Autocast, a hook on a submodule (a replay skips it), a dropout module (the recompute would draw anew), a
   parameter that is not a plain tensor (a sharded DTensor), a non-reentrant checkpoint, and what the family refuses: on
@@ -562,13 +563,18 @@ The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HA
 - Its ranks agree (`rank_consensus` over the dispatch group) to capture at the same replayable call, as the warm-up
   runs DeepEP's collectives. A capture that raises on any rank leaves every rank on the eager checkpoint, since a
   capture runs no collective; a warm-up that raises ends the run, as its peers wait in the warm-up's collectives.
-- The two graphs share one recompute scope, so the backward graph replays the first pass's dispatch and combine as the
-  eager reentrant recompute does; those results stay alive outside the pool's reuse.
+- Under `HALO_GRAPHS_NO_RECOMPUTE` and `HALO_EP_GRAPHS_NO_RECOMPUTE` (both on) the graphs are the block's forward with grad, which dispatches with the
+  receive counts on the device as the first pass would, and its backward, DeepEP's backward passes included; the
+  saved activations and DeepEP's handle stay in the recompute-free pool the forward's Mamba and attention captures
+  share, the worst-case receive's among them, for the step.
+  The block stays checkpointed: with every block replaying, the recompute plan plans nothing. Off, the two graphs are
+  the first pass and the recompute, which share one recompute scope, so the backward graph replays the first pass's
+  dispatch and combine as the eager reentrant recompute does; those results stay alive outside the pool's reuse.
 - The EP layer's parameters, which FSDP2 leaves out, are read in place; the expert-load counter is put back after the
   warm-up. Routing replay or capture, expert adapters and per-token expert-load weights are refused.
 
-`test_ep_checkpoint_graphs.py` holds six steps of fresh routings, with an optimizer step between them, to the eager
-checkpoint on the same dispatch bit for bit (loss, gradients and expert-load counts) and to the host-counted dispatch,
+`test_ep_checkpoint_graphs.py` holds six steps of fresh routings, with an optimizer step between them, on either
+kind of graphs, to the eager checkpoint on the same dispatch bit for bit (loss, gradients and expert-load counts) and to the host-counted dispatch,
 and checks that steps whose rows differ in length across ranks run eagerly on every rank.
 
 `test_nemotron_h_checkpoint_graphs.py` holds every step's loss and gradients to the eager checkpoint's bit for bit,

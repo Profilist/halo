@@ -1062,7 +1062,12 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))),
         timeout=1200,
-        args_matrix=("--expert-path torch", "--expert-path quack"),
+        args_matrix=(
+            "--expert-path torch",
+            "--expert-path quack",
+            "--expert-path torch --graphs-recompute",
+            "--expert-path quack --graphs-recompute",
+        ),
     ),
     "parallelism/ep/test_ep_grad_hook_buckets.py": TestSpec(
         nproc=2,
