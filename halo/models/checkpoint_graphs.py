@@ -65,6 +65,8 @@ class CollectiveGraphHooks:
     :func:`call_geometry_digest`, a refusal, its parameters, the capture's state), for the collectives to carry: a call
     replays only where every rank's is the same, so no rank runs eagerly a call its peers replay. ``state()`` lists the tensors the forward updates in place, put back after the warm-up; ``scope()``
     opens the recompute scope the two passes share, whose first-pass results stay alive for the backward graph;
+    ``forward()``, where given, opens the context a recompute-free forward with grad runs in, as no scope does, and
+    without it the layer's graphs recompute;
     ``pinned`` names the parameters whose storage never moves, which the graphs read in place."""
 
     agree: Callable[[bool], bool]
@@ -72,6 +74,7 @@ class CollectiveGraphHooks:
     state: Callable[[], list[torch.Tensor]]
     scope: Callable[[], contextlib.AbstractContextManager]
     pinned: frozenset[int]
+    forward: Callable[[], contextlib.AbstractContextManager] | None = None
 
 
 def _no_hooks(_layer: nn.Module) -> None:
@@ -141,8 +144,8 @@ def graph_tokens() -> int:
 
 
 def uses_recompute_free_graphs() -> bool:
-    """Whether a layer without collectives replays its forward with grad and its backward, keeping its activations,
-    instead of its first pass and its recompute: on the checkpoint's short forwards and on unchecked layers. On by
+    """Whether a layer replays its forward with grad and its backward, keeping its activations, instead of its first
+    pass and its recompute: on the checkpoint's short forwards and, without collectives, on unchecked layers. On by
     default: +5.1-5.7% on 8x B200 at 1024x1 to 8192x1 (Lightning, losses in band)."""
     return env_flag("HALO_GRAPHS_NO_RECOMPUTE", True)
 
@@ -346,6 +349,7 @@ class _CapturedLayer:
         self.swapped = [self.parameters[index] for index in swapped]
         self.trainable = [index for index, parameter in enumerate(call.parameters) if parameter.requires_grad]
         self.new_scope = hooks.scope if hooks is not None else contextlib.nullcontext
+        self.forward_context = getattr(hooks, "forward", None) or contextlib.nullcontext
         self.scope: contextlib.AbstractContextManager = contextlib.nullcontext()
         # The first pass's results the backward graph reads, kept out of the pool's reuse.
         self.kept: list = []
@@ -431,7 +435,7 @@ class _CapturedLayer:
                         self.held_output = self._forward()
                         with torch.no_grad():
                             self.output.copy_(self.held_output)
-                self.kept = self.scope.held() if collective else []
+                self.kept = self.scope.held() if collective and self.recomputes else []
                 with torch.cuda.graph(
                     self.backward_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"
                 ):
@@ -473,7 +477,7 @@ class _CapturedLayer:
 
     def _forward(self) -> torch.Tensor:
         """The forward with grad, as the layer runs unchecked: no recompute scope, so it keeps nothing for one."""
-        with torch.enable_grad(), _parameters_swapped(self.slots, self.swapped):
+        with torch.enable_grad(), _parameters_swapped(self.slots, self.swapped), self.forward_context():
             return self.function(self.hidden)
 
     def _backward(self, output: torch.Tensor, *, retain_graph: bool = True) -> tuple[torch.Tensor | None, ...]:
@@ -695,7 +699,8 @@ class _LayerGraphs:
             _log_refusal(layer, "a rank's first two calls differ, and a layer running collectives captures on all")
             return eager()
         try:
-            self.captured = _CapturedLayer(call, self.slots, hooks)
+            recomputes = hooks.forward is None or not uses_recompute_free_graphs()
+            self.captured = _CapturedLayer(call, self.slots, hooks, recomputes=recomputes)
         except _Refused as refused:
             self.refused = True
             _log_refusal(layer, str(refused))

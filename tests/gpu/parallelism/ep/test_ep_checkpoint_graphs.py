@@ -8,6 +8,8 @@ another runs eagerly, and still match the eager run; so do steps whose rows hold
 one rank, and a no-grad forward at another capacity leaves the graphs in place.
 
 ``--expert-path`` picks torch's grouped GEMMs or the quack expert FFN, which then runs over the padded receive too.
+The MoE blocks' graphs run their forward with grad and their backward, holding the activations
+(``HALO_GRAPHS_NO_RECOMPUTE``, the default), or with ``--graphs-recompute`` their first pass and their recompute.
 
 The negative control replays the forward graph of one step's first pass for the next step's input, which the loss check
 must catch.
@@ -68,6 +70,8 @@ def _train(ctx, mode: str, *, shape_by_step=None, no_grad_before=None, control: 
     parameters."""
     records = []
     with contextlib.ExitStack() as stack:
+        recompute_free = not ARGS.graphs_recompute
+        stack.enter_context(mock.patch.object(checkpoint_graphs, "uses_recompute_free_graphs", lambda: recompute_free))
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", mode == "graphs"))
         stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", mode != "synced"))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.expert_path == "quack"))
@@ -117,6 +121,7 @@ def _train(ctx, mode: str, *, shape_by_step=None, no_grad_before=None, control: 
             records[-1]["holds_live_parameters"] = any(
                 g is not None and g.captured is not None and g.captured.live_parameters for g in graphs
             )
+            records[-1]["recomputes"] = {g.captured.recomputes for g in graphs if g is not None and g.captured}
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             for _, layer in named_ep_layers(model):
@@ -132,6 +137,7 @@ def _differing(a: dict, b: dict) -> list[str]:
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--expert-path", choices=("torch", "quack"), default="torch")
+parser.add_argument("--graphs-recompute", action="store_true")
 ARGS = parser.parse_args()
 
 
@@ -176,6 +182,8 @@ def run(ctx):
         )
         metrics[f"step{step + 1}_worst_grad_rel_err_vs_synced"] = worst
         expected = "CheckpointFunctionBackward" if step == 0 else "_GraphedCheckpointBackward"
+        if step > 0:
+            checks[f"step{step + 1}_moe_graphs_recompute_as_asked"] = g["recomputes"] == {ARGS.graphs_recompute}
         checks[f"step{step + 1}_moe_blocks_{'eager' if step == 0 else 'replay'}"] = bool(g["nodes"]) and all(
             node == expected for node in g["nodes"]
         )

@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import ClassVar
 
 import torch
@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.deepep.settings import (
     EP_CHECKPOINT_GRAPHS,
+    EP_GRAPHS_NO_RECOMPUTE,
     EP_OVERLAP_MIN_TOKENS,
     EP_SYNC_FREE_DISPATCH,
     EP_SYNC_FREE_TOKENS,
@@ -104,6 +105,9 @@ class EPMoELayerBase(
     # value in between: a reentrant recompute, whose backward reads only that output's graph, then leaves the routed +
     # shared sum unwritten.
     _OUTPUT_IS_RESIDUAL_TERM: ClassVar[bool] = False
+
+    # Inside a recompute-free graph's forward (``_graph_forward``), where the dispatch keeps its counts on the device.
+    _in_graph_forward: bool = False
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
@@ -471,7 +475,17 @@ class EPMoELayerBase(
             state=self._graph_mutated_state,
             scope=RecomputeScope,
             pinned=frozenset(id(param) for param in self.parameters()),
+            forward=self._graph_forward if EP_GRAPHS_NO_RECOMPUTE else None,
         )
+
+    @contextlib.contextmanager
+    def _graph_forward(self) -> Iterator[None]:
+        """A recompute-free graph's forward with grad, which dispatches as a short checkpoint's first pass does."""
+        self._in_graph_forward = True
+        try:
+            yield
+        finally:
+            self._in_graph_forward = False
 
     def checkpoint_graph_refusal(self) -> str | None:
         """Why a call of this layer's block runs its eager checkpoint, or None: state a graph would bake in."""
@@ -530,13 +544,15 @@ class EPMoELayerBase(
     def _agree_sync_free(self, tokens: int, top_k: int) -> bool:
         """COLLECTIVE once per forward (the dispatch's agreement). Whether a dispatch of ``tokens`` tokens by ``top_k``
         experts leaves its receive counts on the device: the first pass of a short reentrant checkpoint, which a
-        graph-replaying block captures, decided on the capacity every rank agreed on, as every rank must size the
-        receive alike. The reentrant scope bounds the worst-case receive's saved tensors to one layer at a time; a
-        recompute replays its first pass's dispatch."""
+        graph-replaying block captures, or the forward of its recompute-free graphs, decided on the capacity every rank
+        agreed on, as every rank must size the receive alike. The reentrant scope bounds the worst-case receive's saved
+        tensors to one layer at a time, the recompute-free graphs hold them for the step; a recompute replays its first
+        pass's dispatch."""
         if not (EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device()):
             return False
         scope = active_recompute_scope()
-        if scope is None or scope.is_recompute or not scope.is_reentrant:
+        first_pass = scope is not None and scope.is_reentrant and not scope.is_recompute
+        if not (first_pass or self._in_graph_forward):
             return False
         return self.dispatcher.agree_dispatch(tokens, top_k).capacity <= EP_SYNC_FREE_TOKENS
 

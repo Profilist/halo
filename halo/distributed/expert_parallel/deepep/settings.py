@@ -45,6 +45,9 @@ EP_SYNC_FREE_TOKENS = env_non_negative_int("HALO_EP_SYNC_FREE_TOKENS", 2048)
 # The block of an EP layer that dispatches sync-free replays its reentrant checkpoint as CUDA graphs, as the Mamba and
 # attention blocks do.
 EP_CHECKPOINT_GRAPHS = env_flag("HALO_EP_CHECKPOINT_GRAPHS", True)
+# Under HALO_GRAPHS_NO_RECOMPUTE, those graphs run the block's forward with grad and its backward, holding its activations
+# and the worst-case receive for the step, instead of its first pass and its recompute (on).
+EP_GRAPHS_NO_RECOMPUTE = env_flag("HALO_EP_GRAPHS_NO_RECOMPUTE", True)
 # The quack expert FFN writes its combined output and the received rows' gradient at the transport's row width (zero
 # past the hidden width), which the elastic backend's wire then takes without a pad pass of its own.
 EP_GATHER_AT_WIRE_WIDTH = env_flag("HALO_EP_GATHER_AT_WIRE_WIDTH", True)
