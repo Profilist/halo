@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """``HALO_EP_WARM_AT_LOAD`` on 2 GPUs: with it, every EP layer of a tiny Nemotron-H under EP=2 has its expert kernels
 warmed when the load returns, before any forward; without it, none has. Both train bit for bit (every step's loss and
-every gradient of the first and last steps), and a repeat without it is the control. Step 1's time is logged for each.
+every gradient of the first and last steps), and a repeat without it is the control.
 
 Usage:
     torchrun --nproc_per_node=2 tests/gpu/parallelism/ep/test_ep_warm_at_load.py
