@@ -106,6 +106,11 @@ dispatch, so the reduce-scatter runs beside the Mamba or attention block before 
 The trainer issues an FSDP2 root's all-gather for the next step from its log (`unshard_ahead`,
 `HALO_FSDP_UNSHARD_UNDER_LOG`, on), which runs after the step's sync while the GPU idles; the root's pre-forward
 waits on it. It skips a step a save or an evaluation follows, and the step where training stops.
+`HALO_FSDP_BF16_WIRE_REDUCE=1` (off) sends each fp32 reduce-scatter of a group that computes in bf16 and shards over
+more than one rank as an all-to-all of the bf16 gradients, summed in fp32 by the rank that owns each shard
+(`Bf16WireReduceScatter`, as Megatron-Core's `reduce_scatter_with_fp32_accumulation`): half the copy-in and wire
+bytes. The sum runs in another order than NCCL's fp32 ring, so a sum of more than two terms can differ in its last
+bits; HSDP's all-reduce stays fp32, and a run with `fsdp_defer_grad_sync`, whose accumulators are fp32, keeps NCCL's.
 
 ZeRO-2 keeps every layer's parameters gathered from its forward to its backward at any unit size, so a unit adds
 gradient memory. Until its first layer's backward ends, a unit holds its later layer's unreduced gradients and

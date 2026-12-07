@@ -10,6 +10,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp._fully_shard._fsdp_api import ReduceScatter
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
     DDPMeshInfo,
     FSDPMeshInfo,
@@ -84,6 +85,10 @@ UNSHARD_UNDER_LOG = env_flag("HALO_FSDP_UNSHARD_UNDER_LOG", True)
 # FSDP2's reduce-scatter copy-in (``fsdp::chunk_cat``) on CUDA as one Triton pass, the same values at about three times
 # torch's bandwidth; it runs on the compute stream at every reduce of every step (on). 0 keeps torch's.
 CHUNK_CAT_KERNEL = env_flag("HALO_FSDP_CHUNK_CAT_KERNEL", True)
+# An fp32-reducing group computing in bf16 reduce-scatters its bf16 gradients over a bf16 wire and sums them in fp32 on
+# the receiving rank (:class:`Bf16WireReduceScatter`): half the copy-in and wire bytes, the sum in another order than
+# NCCL's fp32 ring, so its last bits can differ. Off keeps NCCL's fp32 reduce-scatter.
+BF16_WIRE_REDUCE = env_flag("HALO_FSDP_BF16_WIRE_REDUCE", False)
 
 # The ``fsdp`` library's override of ``chunk_cat`` on CUDA, once installed.
 _chunk_cat_library: torch.library.Library | None = None
@@ -801,6 +806,49 @@ def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
     """Each ``fully_shard`` module's parameter group, once each (a multi-layer unit's layers share one)."""
     groups = (module._get_fsdp_state()._fsdp_param_group for module in fsdp2_modules(model))
     return list({id(group): group for group in groups if group is not None}.values())
+
+
+class Bf16WireReduceScatter(ReduceScatter):
+    """An fp32 reduce-scatter as an all-to-all of bf16 shards summed in fp32 by the rank that owns them, as
+    Megatron-Core's ``reduce_scatter_with_fp32_accumulation``. FSDP2 allocates the input, then the output, then calls:
+    the input comes back bf16, so the copy-in writes the bf16 gradients as they are, and the output stays fp32, so an
+    HSDP all-reduce and the cast to the parameter dtype run as before. Any other input or op takes NCCL's fp32
+    reduce-scatter."""
+
+    def __init__(self) -> None:
+        self._input_next = True
+
+    def allocate(self, size: Sequence[int], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        wire = self._input_next and dtype == torch.float32
+        self._input_next = not self._input_next
+        return torch.empty(*size, dtype=torch.bfloat16 if wire else dtype, device=device)
+
+    def __call__(self, output_tensor, input_tensor, group, op, async_op=False):
+        self._input_next = True
+        if input_tensor.dtype == output_tensor.dtype or op not in (dist.ReduceOp.SUM, dist.ReduceOp.AVG):
+            wide = input_tensor.to(output_tensor.dtype)
+            return dist.reduce_scatter_tensor(output_tensor, wide, op=op, group=group, async_op=async_op)
+        received = torch.empty_like(input_tensor)
+        dist.all_to_all_single(received, input_tensor, group=group)
+        reduce = torch.mean if op == dist.ReduceOp.AVG else torch.sum
+        reduce(received.view(group.size(), -1), dim=0, dtype=torch.float32, out=output_tensor)
+        return None
+
+
+def install_bf16_wire_reduce(model: nn.Module) -> int:
+    """Under :data:`BF16_WIRE_REDUCE`, each FSDP2 group of ``model`` that computes in bf16, reduces in fp32 and shards
+    over more than one rank takes :class:`Bf16WireReduceScatter`; returns how many."""
+    groups = [
+        group
+        for group in (fsdp2_param_groups(model) if BF16_WIRE_REDUCE else ())
+        if (group.mp_policy.param_dtype, group.mp_policy.reduce_dtype) == (torch.bfloat16, torch.float32)
+        and group._reduce_scatter_process_group.size() > 1
+    ]
+    for group in groups:
+        group._reduce_scatter_comm = Bf16WireReduceScatter()
+    if groups and is_global_main_process():
+        logger.info(f"  ✓ {len(groups)} FSDP2 groups reduce-scatter over a bf16 wire with an fp32 sum")
+    return len(groups)
 
 
 def _holds_unsharded_grad(group: FSDPParamGroup) -> bool:

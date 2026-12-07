@@ -1512,6 +1512,9 @@ MANIFEST: dict[str, TestSpec] = {
         timeout=900,
         args_matrix=("--family deepseek_v4", "--family glm5_next"),
     ),
+    "parallelism/test_fsdp_bf16_wire_reduce.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "qwen3"), timeout=600
+    ),
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
     ),
