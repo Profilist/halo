@@ -608,10 +608,19 @@ def warm_block_norm_kernels(model: nn.Module) -> None:
                 warm_residual_rms_norm(device, dtype, hidden)
 
 
+def _is_relu_squared_mlp(mlp: nn.Module) -> bool:
+    """Whether ``mlp`` runs relu2, latched at its init; one built before the patch, as a composite's tower can be,
+    latches it at its first call."""
+    latched = getattr(mlp, "_relu_squared", None)
+    if latched is None:
+        latched = mlp._relu_squared = is_relu_squared_activation(mlp.act_fn)
+    return latched
+
+
 def _takes_relu_squared_kernel(mlp: nn.Module, hidden: torch.Tensor) -> bool:
     """A relu2 MLP's CUDA up projection with autocast off, whose torch relu2 returns the input's dtype."""
     return (
-        mlp._relu_squared
+        _is_relu_squared_mlp(mlp)
         and hidden.is_cuda
         and uses_mlp_relu_squared_kernel()
         and not torch.is_autocast_enabled(hidden.device.type)
@@ -689,7 +698,7 @@ def warm_moe_kernels(model: nn.Module) -> None:
                 warm_replayed_linear_fp32_columns(module.hidden_dim, module.num_experts, module.top_k, device, dtype)
         if (
             isinstance(module, nemotron_modeling.NemotronHMLP)
-            and module._relu_squared
+            and _is_relu_squared_mlp(module)
             and module.up_proj.weight.device.type == "cuda"
             and uses_mlp_relu_squared_kernel()
         ):
