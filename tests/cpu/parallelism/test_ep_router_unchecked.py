@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """An unchecked Nemotron-H EP layer (grad on, no checkpoint scope) gates on its selected logits replayed as columns of
 the router's product, as a reentrant recompute does, and routes and differentiates as the dense path did: the same
-experts, gate weights and gradients. A no-grad forward keeps the dense routing and takes no replay."""
+experts, gate weights and gradients, the dispatch reading the replay's view of the input so one backward sums both
+readers' gradients. A no-grad forward keeps the dense routing and takes no replay."""
 
 import pytest
 import torch
@@ -48,6 +49,27 @@ def test_an_unchecked_layer_replays_the_selected_logits(monkeypatch):
     assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
     for a, b in zip(got[2:], want[2:], strict=True):
         torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-7)
+
+
+def test_the_dispatch_reads_a_view_whose_gradient_the_router_backward_adds(monkeypatch):
+    """Where the input takes a gradient the dispatch reads the replay's view of it, and the replay's one backward adds
+    the dispatch's gradient to the router's: the input gradient of the two readers apart, bit for bit. Off, or without
+    a gradient, the dispatch reads the input itself."""
+    layer = _layer()
+    flat = torch.randn(37, TINY_NEMOTRON_H_CONFIG["hidden_size"], generator=torch.Generator().manual_seed(1))
+    x = flat.clone().requires_grad_(True)
+    _, weights, dispatched = layer._route_for_dispatch(x)
+    assert dispatched is not x and dispatched.data_ptr() == x.data_ptr()
+    grad_weights = torch.linspace(-1, 1, weights.numel()).view_as(weights)
+    grad_dispatch = torch.randn(flat.shape, generator=torch.Generator().manual_seed(2))
+    got = torch.autograd.grad((weights, dispatched), x, (grad_weights, grad_dispatch))[0]
+    alone = flat.clone().requires_grad_(True)
+    want = torch.autograd.grad(layer._route_hidden_states(alone)[1], alone, grad_weights)[0] + grad_dispatch
+    assert torch.equal(got, want)
+    with torch.no_grad():
+        assert layer._route_for_dispatch(x)[2] is x
+    monkeypatch.setattr(shared_experts_layer, "DISPATCH_GRAD_SUM", False)
+    assert layer._route_for_dispatch(x)[2] is x
 
 
 def test_a_no_grad_forward_takes_no_replay(monkeypatch):

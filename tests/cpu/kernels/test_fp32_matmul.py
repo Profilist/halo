@@ -207,5 +207,24 @@ def test_replayed_columns_sum_the_gradient_of_a_repeated_column():
         torch.testing.assert_close(got, want)
 
 
+def test_replayed_columns_through_add_the_views_gradient_to_the_inputs():
+    """``through`` hands back ``x`` as a view whose gradient the backward adds to the input gradient: autograd's sum
+    of two readers' gradients, bit for bit; an unread view adds nothing."""
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(4, 8, generator=generator, requires_grad=True)
+    weight = torch.randn(5, 8, generator=generator, requires_grad=True)
+    columns = torch.tensor([[0, 2], [1, 2], [3, 4], [4, 1]])
+    grad, other = torch.randn(4, 2, generator=generator), torch.randn(4, 8, generator=generator)
+    values = F.linear(x, weight).gather(1, columns).detach()
+    want_x, want_weight = torch.autograd.grad(
+        replayed_linear_fp32_columns(x, weight, columns, values), (x, weight), grad
+    )
+    through, replayed = replayed_linear_fp32_columns(x, weight, columns, values, True)
+    got_x, got_weight = torch.autograd.grad((replayed, through), (x, weight), (grad, other))
+    assert torch.equal(got_x, want_x + other) and torch.equal(got_weight, want_weight)
+    through, replayed = replayed_linear_fp32_columns(x, weight, columns, values, True)
+    assert torch.equal(torch.autograd.grad(replayed, x, grad)[0], want_x)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

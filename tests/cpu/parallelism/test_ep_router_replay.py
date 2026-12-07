@@ -85,7 +85,11 @@ def test_the_gradient_check_fails_when_the_replayed_logits_carry_no_gradient():
     """The negative control: logits handed back without the product's backward leave the router untrained."""
     layer = _layer()
     _, plain, _ = _step(layer, _checkpoint(reentrant=True, scoped=False))
-    with mock.patch.object(shared_experts_layer, "replayed_linear_fp32_columns", lambda x, w, columns, values: values):
+
+    def detached(x, weight, columns, values, through=False):
+        return (x, values) if through else values
+
+    with mock.patch.object(shared_experts_layer, "replayed_linear_fp32_columns", detached):
         _, replayed, _ = _step(layer, _checkpoint(reentrant=True, scoped=True))
     assert "gate.weight" not in replayed or _rel(replayed["gate.weight"], plain["gate.weight"]) > 0.5
 
