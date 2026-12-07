@@ -219,6 +219,7 @@ _LAYOUTS = {"separate": _SEPARATE, "fused": _FUSED}
 
 class _GatherLayer(EPGatherMixin, nn.Module):
     has_expert_lora = False
+    _expert_placement = None
 
     def __init__(self, spec, world_group, ep_group, ep_size, etp_group, etp_size, fill):
         nn.Module.__init__(self)
@@ -314,6 +315,7 @@ class _ScriptedGather(EPGatherMixin):
     EXPERT_TP_SHARD_DIMS: ClassVar[dict[str, int]] = {}
     expert_tp_group, expert_tp_size = None, 1
     ep_config = types.SimpleNamespace(dispatch_ep_group=None, ep_size=2)
+    _expert_placement = None
 
 
 def test_a_failed_receive_drops_what_it_held_and_still_joins_every_collective(monkeypatch):

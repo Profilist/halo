@@ -20,6 +20,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
     EP_UNPADDED_DISPATCH,
 )
+from halo.distributed.expert_parallel.placement import EXPERT_PLACEMENT
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB, GRAD_HOOK_ASYNC, GRAD_HOOK_BUCKETS
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
@@ -63,6 +64,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
+        "HALO_EP_EXPERT_PLACEMENT": EXPERT_PLACEMENT,
         "HALO_RECOMPUTE_PLAN": uses_recompute_plan(),
         "HALO_RECOMPUTE_PLAN_MARGIN": resolve_plan_margin(),
     }

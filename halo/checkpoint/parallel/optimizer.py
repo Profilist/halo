@@ -31,6 +31,11 @@ from halo.checkpoint.parallel.optimizer_meta import (
 )
 from halo.checkpoint.parallel.sidecars import restore_lr_scheduler
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.placement import (
+    expert_placement_digest,
+    expert_placement_tables,
+    restore_expert_placement,
+)
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.hardware import available_host_ram_bytes
 from halo.log import KEY_PREVIEW_COUNT
@@ -182,7 +187,14 @@ class OptimizerShardStore:
             # One meta writer per node (read per node on resume), fenced like the shard write.
             if is_fs_save_rank():
                 guard.run(
-                    partial(write_optimizer_meta, output_dir, ctx.parallelism_config, ctx.optimizer, pp_partition)
+                    partial(
+                        write_optimizer_meta,
+                        output_dir,
+                        ctx.parallelism_config,
+                        ctx.optimizer,
+                        pp_partition,
+                        expert_placement_tables(self.model),
+                    )
                 )
                 if guard.reason is None:
                     logger.info(f"✓ Saved per-rank optimizer shards ({get_global_world_size()} ranks) to {output_dir}")
@@ -314,7 +326,21 @@ class OptimizerShardStore:
                 "step and LR schedule with a fresh optimizer."
             )
 
-        live_fp = OptimizerStateFingerprint.capture(ctx.parallelism_config, ctx.optimizer, get_global_world_size())
+        # The shards hold expert state in the placement they were saved under, so on the topology that saved them the
+        # experts move there first; a placement that cannot be restored leaves the fingerprints apart.
+        contiguous_fp = OptimizerStateFingerprint.capture(
+            ctx.parallelism_config, ctx.optimizer, get_global_world_size()
+        )
+        same_topology = saved.fingerprint is not None and not contiguous_fp.mismatches(
+            {**saved.fingerprint, "expert_placement": ""}
+        )
+        restore_expert_placement(self.model, saved.expert_placement if same_topology else None)
+        live_fp = OptimizerStateFingerprint.capture(
+            ctx.parallelism_config,
+            ctx.optimizer,
+            get_global_world_size(),
+            expert_placement=expert_placement_digest(expert_placement_tables(self.model)),
+        )
         mismatched = live_fp.mismatches(saved.fingerprint) if saved.fingerprint is not None else []
         if not rank_consensus(not mismatched).all_ok:
             self._strict_or_warm_restart(

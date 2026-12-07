@@ -1044,8 +1044,15 @@ MANIFEST: dict[str, TestSpec] = {
             "--mode tp --fp32-masters",
             "--mode fsdp --fp32-masters --fused-adamw",
             "--mode ep --fp32-masters --fused-adamw",
+            "--mode ep --placement",
         ),
         timeout=1200,
+    ),
+    "parallelism/ep/test_ep_expert_placement.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe"))),
+        timeout=900,
+        args_matrix=("--family nemotron_h", "--family qwen3_moe"),
     ),
     "parallelism/ep/test_ep_replay_cache.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss"), timeout=1200

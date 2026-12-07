@@ -290,6 +290,13 @@ def reject_unmergeable_ep_sharded_save(
             "Use save_sharded_ep=False (gathered), which folds the adapters via "
             "merge_expert_lora_on_save or writes them alongside the base."
         )
+    if any(layer.has_expert_placement for _, layer in ep_layers):
+        raise ValueError(
+            "Sharded EP save (save_sharded_ep=True) is not supported once experts are placed by measured load "
+            "(HALO_EP_EXPERT_PLACEMENT): each rank's shard holds its experts in placed order, which "
+            "merge_ep_shards.py reads as contiguous. Use save_sharded_ep=False (gathered), which writes them in the "
+            "model's own order."
+        )
     tables = [name for name, _ in named_external_tables(model)]
     if tables:
         raise ValueError(

@@ -864,7 +864,7 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
         mock.patch.object(script_entry, "build_recompute_plan_callback", return_value=None) as recompute,
     ):
-        args = SimpleNamespace(gradient_checkpointing_plan="auto")
+        args = SimpleNamespace(gradient_checkpointing_plan="auto", save_sharded_ep=False)
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]

@@ -24,6 +24,7 @@ from halo.checkpoint.parallel.completeness import (
 )
 from halo.checkpoint.parallel.context import CheckpointContext, CheckpointLoadContext
 from halo.checkpoint.parallel.disk_budget import verify_checkpoint_disk_space
+from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.checkpoint.parallel.optimizer import OptimizerShardStore
 from halo.checkpoint.parallel.reading import consensus_read
 from halo.checkpoint.parallel.resume_source import resolve_resume_checkpoint
@@ -149,7 +150,12 @@ class CheckpointingMixin:
 
     def _load_optimizer_and_scheduler(self, checkpoint: str | None) -> None:
         with self._optimizer_state_materialization():
-            return self._optimizer_store().load(checkpoint)
+            self._optimizer_store().load(checkpoint)
+        # A restored expert placement refuses the sharded save: raised here rather than at the first save.
+        if self.save_sharded_ep:
+            reject_unmergeable_ep_sharded_save(
+                self.model, merge_expert_lora_on_save=self.parallelism_config.merge_expert_lora_on_save
+            )
 
     @contextmanager
     def _optimizer_state_materialization(self):

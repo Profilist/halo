@@ -25,6 +25,7 @@ from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMi
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
+from halo.distributed.expert_parallel.moe_layer.placement import EPPlacementMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import GRAD_HOOK_FUSED, SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag, env_optional_flag
@@ -65,6 +66,7 @@ class EPMoELayerBase(
     EPGradSyncMixin,
     EPExpertLoraMixin,
     EPGatherMixin,
+    EPPlacementMixin,
     EPBalancingBiasMixin,
     nn.Module,
     ABC,
@@ -407,6 +409,8 @@ class EPMoELayerBase(
             # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
 
+        experts = self._count_and_place_routing(experts)
+
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything
             # upstream of it trains on a 1/expert_tp_size gradient.
@@ -489,9 +493,10 @@ class EPMoELayerBase(
 
     def _agree_graph_call(self, tokens: int, digest: Callable[[], int]) -> tuple[tuple, bool]:
         """COLLECTIVE once per forward (the dispatch's agreement, carrying the first call's ``digest()``): what a
-        capture holds, a change of which drops the graphs (the transport buffer, the expert-load counter), and whether
-        the call can replay, the same on every rank: a sync-free forward every rank runs at the same length and
-        geometry. The receive bound needs no key, as equal hidden shapes at an equal length on every rank fix it."""
+        capture holds, a change of which drops the graphs (the transport buffer, the expert-load counter, the expert
+        placement table), and whether the call can replay, the same on every rank: a sync-free forward every rank runs
+        at the same length and geometry. The receive bound needs no key, as equal hidden shapes at an equal length on
+        every rank fix it."""
         if getattr(self, BALANCING_BIASES_ATTR, None) is not None and self.expert_load_counter is None:
             # Made before any capture, so the graphs and the balancing callback count into the same tensor.
             self.expert_load_counter = torch.zeros(self.num_experts, device=self._resident_device())
@@ -516,11 +521,11 @@ class EPMoELayerBase(
                 "forward, so they cannot agree whether it replays. Every graphed MoE block of a forward must take the "
                 "same call; set HALO_EP_CHECKPOINT_GRAPHS=0 to run them eagerly."
             )
-        return (agreed.buffer, getattr(self, "expert_load_counter", None)), replayable
+        return (agreed.buffer, getattr(self, "expert_load_counter", None), self._expert_table), replayable
 
     def _graph_mutated_state(self) -> list[torch.Tensor]:
-        counter = getattr(self, "expert_load_counter", None)
-        return [] if counter is None else [counter]
+        # The placement's count while armed: a capture's warm-up passes count eagerly, and are put back.
+        return [t for t in (getattr(self, "expert_load_counter", None), self._placement_counts) if t is not None]
 
     def _agree_sync_free(self, tokens: int, top_k: int) -> bool:
         """COLLECTIVE once per forward (the dispatch's agreement). Whether a dispatch of ``tokens`` tokens by ``top_k``
