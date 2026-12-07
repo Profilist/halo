@@ -5,7 +5,9 @@ draws only the rank's slice the same way, or the whole model where the lazy path
 from __future__ import annotations
 
 import logging
+import os
 from collections import Counter
+from collections.abc import Callable
 from functools import partial
 
 import torch
@@ -16,6 +18,7 @@ from halo.checkpoint.reading import has_whole_model_weight_file
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan, stranded_on_meta
@@ -44,11 +47,37 @@ from halo.model_loading.parallel.whole_model import (
     move_model_to_local_device,
 )
 from halo.models.moe.config_fields import require_expert_count
+from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.filesystem import fs_aware_main_first
 from halo.runtime.load_coordination import joined_node_load, timed_global_load
-from halo.runtime.ranks import get_global_rank, is_global_main_process
+from halo.runtime.ranks import (
+    get_global_rank,
+    get_local_rank,
+    get_local_world_size,
+    get_node_rank,
+    is_global_main_process,
+    is_multi_rank_run,
+)
 
 logger = logging.getLogger(__name__)
+# A node's ranks first split the load-time kernel warm-ups, each compiling its share into their shared caches, then
+# meet at a barrier and run every warm-up as cache hits: each kernel compiles once per node rather than once per rank.
+SHARD_KERNEL_WARMUPS = env_flag("HALO_SHARD_KERNEL_WARMUPS", True)
+
+
+def kernel_warmup_share() -> tuple[int, int, Callable[[], None]] | None:
+    """COLLECTIVE. This rank's share of the warm-ups (``warm_registered_kernels``' ``share``) where every node's ranks
+    are several and share one Triton cache directory, else None (a rank's compile would help no peer); alike on every
+    rank."""
+    if not (SHARD_KERNEL_WARMUPS and is_multi_rank_run()):
+        return None
+    cache = os.path.realpath(os.environ.get("TRITON_CACHE_DIR") or os.path.expanduser("~/.triton/cache"))
+    shared = combine_across_ranks(
+        (get_node_rank(), get_local_world_size(), cache),
+        lambda ranks: all(size > 1 and path == {n: p for n, _, p in ranks}[node] for node, size, path in ranks),
+        what="the warm-up caches",
+    )
+    return (get_local_rank(), get_local_world_size(), barrier) if shared else None
 
 
 def _check_fused_experts_mapped(base: LazyLoadPlan) -> None:
@@ -160,7 +189,7 @@ def load_ep_model_lazy(
     # Derived: a checkpoint whose expert keys match no pattern is planned REPLICATE, and asserting sharded
     # there would give every rank global experts 0..E_local-1.
     model = apply_ep_layers(base.model, ep_config, weights_already_sharded=weights_already_sharded)
-    finalize_loaded_model(model, weights_dir=model_name_or_path)
+    finalize_loaded_model(model, weights_dir=model_name_or_path, warmup_share=kernel_warmup_share())
     logger.info(f"[Rank {rank}] EP lazy loading complete")
     return model
 
@@ -250,7 +279,7 @@ def load_ep_model_random_init(
         if stranded is not None:
             raise RuntimeError(stranded)
         model = move_model_to_local_device(model)
-    finalize_loaded_model(model, weights_dir=None)
+    finalize_loaded_model(model, weights_dir=None, warmup_share=kernel_warmup_share())
     logger.info(f"[Rank {rank}] EP random init complete")
     return model
 

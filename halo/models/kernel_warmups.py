@@ -1,12 +1,18 @@
 """The load-time kernel warm-ups a family's patches register, run once by the post-load finalization so no kernel
 compiles mid-run."""
 
+import contextlib
+import logging
+import time
 from collections.abc import Callable
 
 import torch
 from torch import nn
 
 from halo.kernels.gpu_fallback import warm_or_fall_back
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 KernelWarmup = Callable[[nn.Module], None]
 
@@ -19,13 +25,38 @@ def register_kernel_warmup(warmup: KernelWarmup, fallback: Callable[[], None] | 
     _warmups.setdefault(warmup, fallback)
 
 
-def warm_registered_kernels(model: nn.Module) -> None:
+def warm_registered_kernels(model: nn.Module, share: tuple[int, int, Callable[[], None]] | None = None) -> None:
     """Runs every registered warm-up with autograd on and inference mode off: a warm-up compiles the backward by
     running it, which a model loaded under ``no_grad`` or ``inference_mode`` would otherwise forbid. A warm-up that
-    raises takes its fallback and runs again over the kernels left on; one without a fallback raises."""
+    raises takes its fallback and runs again over the kernels left on; one without a fallback raises. ``share``
+    ``(index, count, meet)``, from a caller whose ranks share their compile caches: first every ``count``-th warm-up
+    from ``index`` alone, to fill the caches, then ``meet`` (their barrier), so the full pass loads what peers
+    built."""
     with torch.inference_mode(False), torch.enable_grad():
+        if share is not None:
+            built = []
+            for warmup in list(_warmups)[share[0] :: share[1]]:
+                start = time.perf_counter()
+                # Only to fill the caches: the full pass raises or falls back on every rank alike.
+                with contextlib.suppress(Exception):
+                    warmup(model)
+                if torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
+                built.append(f"{warmup.__name__} {time.perf_counter() - start:.1f} s")
+            start = time.perf_counter()
+            share[2]()
+            # Every rank's line: the cold compile time of each warm-up, wherever the split put it.
+            waited = time.perf_counter() - start
+            logger.info(
+                f"Kernel warm-up share {share[0]}/{share[1]}: {', '.join(built) or 'none'}; waited {waited:.1f} s"
+            )
         for warmup, fallback in _warmups.items():
+            start = time.perf_counter()
             if fallback is None or not warm_or_fall_back(
                 lambda warmup=warmup: warmup(model), fallback, warmup.__name__
             ):
                 warmup(model)
+            if torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+            if is_global_main_process():
+                logger.info(f"Kernel warm-up {warmup.__name__}: {time.perf_counter() - start:.1f} s")
