@@ -133,7 +133,9 @@ def test_a_step_that_logs_evaluates_or_saves_reads_the_verdict_first(flag):
     me = guarded(optimizer_cls=AdamWBF16)
     guarded_step(me, 0.5)
     guarded_step(me, float("nan"))
-    me.control = SimpleNamespace(should_log=False, should_evaluate=False, should_save=False)
+    me.control = SimpleNamespace(
+        should_log=False, should_evaluate=False, should_save=False, should_training_stop=False
+    )
     if flag is not None:
         setattr(me.control, flag, True)
     me._globalstep_last_logged = me.state.global_step

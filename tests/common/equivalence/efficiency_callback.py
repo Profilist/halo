@@ -234,6 +234,14 @@ class ScriptedDevice:
     def allocated(self, *args, **kwargs) -> int:
         return int(ALLOCATED_GIB[self.step] * GIB)
 
+    def memory_stats(self, *args, **kwargs) -> dict[str, int]:
+        allocated = self.allocated()
+        return {
+            "allocated_bytes.all.current": allocated,
+            "reserved_bytes.all.current": 2 * allocated,
+            "allocated_bytes.all.peak": 3 * allocated // 2,
+        }
+
     def event(self, *args, **kwargs) -> _ScriptedEvent:
         return _ScriptedEvent(self)
 
@@ -248,9 +256,7 @@ class ScriptedDevice:
                     "Event": self.event,
                     "synchronize": lambda *args, **kwargs: None,
                     "reset_peak_memory_stats": lambda *args, **kwargs: None,
-                    "memory_allocated": self.allocated,
-                    "memory_reserved": lambda *args, **kwargs: 2 * self.allocated(),
-                    "max_memory_allocated": lambda *args, **kwargs: 3 * self.allocated() // 2,
+                    "memory_stats": self.memory_stats,
                 }
                 for name, call in calls.items():
                     stack.enter_context(patch.object(torch.cuda, name, call))

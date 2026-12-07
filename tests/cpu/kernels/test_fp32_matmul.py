@@ -2,11 +2,14 @@
 """The fp32-result matmuls: half-precision CUDA operands keep their dtype so the GEMM stays on tensor cores.
 ``out_dtype`` has no CPU kernel, so ``tests.common.fake_cuda.CudaLike`` takes the CUDA branch with a stand-in."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.fp32_matmul import bmm_fp32, mm_fp32, replayed_linear_fp32_columns, to_autocast_dtype
+from halo.kernels import fp32_matmul
+from halo.kernels.fp32_matmul import bmm_fp32, linear_fp32, mm_fp32, replayed_linear_fp32_columns, to_autocast_dtype
 from halo.models.attention import tree_sparse
 from halo.models.attention.sdpa_flex_sliding import _Fp32ScoreMatmul
 from halo.models.attention.tree_sparse import _SparseLatentAttention
@@ -181,6 +184,28 @@ def test_mm_half_cuda_b_casts_a_to_its_dtype_with_an_fp32_result(mm, dtype):
     assert torch.equal(out.as_subclass(torch.Tensor), got.as_subclass(torch.Tensor))
 
 
+@pytest.mark.parametrize("dtype", HALF)
+def test_linear_fp32_takes_its_function_only_where_grad_is_on(mm, monkeypatch, dtype):
+    """Under no_grad (a router's selection) the function would record nothing, so the one fp32-result GEMM runs without
+    it; with grad on the function carries the backward, over the same GEMM."""
+    applied = []
+    function = fp32_matmul._LinearFp32
+    monkeypatch.setattr(
+        fp32_matmul, "_LinearFp32", SimpleNamespace(apply=lambda *a: applied.append(1) or function.apply(*a))
+    )
+    x, weight = (
+        torch.randn(16, 40).to(dtype).as_subclass(CudaLike),
+        torch.randn(8, 40).to(dtype).as_subclass(CudaLike),
+    )
+    with torch.no_grad():
+        selected = linear_fp32(x, weight)
+    assert not applied, "the no-grad product went through the autograd function"
+    trained = linear_fp32(x, weight.detach().requires_grad_(True))
+    assert applied == [1], "the product with grad on left the autograd function"
+    assert mm.calls == [("mm", dtype, dtype, torch.float32)] * 2
+    assert torch.equal(selected.as_subclass(torch.Tensor), trained.detach().as_subclass(torch.Tensor))
+
+
 def test_to_autocast_dtype_casts_what_autocast_casts():
     single, double = torch.ones(2, 2), torch.ones(2, 2, dtype=torch.float64)
     with torch.autocast("cpu", dtype=torch.bfloat16):
@@ -205,6 +230,25 @@ def test_replayed_columns_sum_the_gradient_of_a_repeated_column():
     replayed = torch.autograd.grad(replayed_linear_fp32_columns(x, weight, columns, values), (x, weight), grad)
     for got, want in zip(replayed, expected, strict=True):
         torch.testing.assert_close(got, want)
+
+
+def test_replayed_columns_through_add_the_views_gradient_to_the_inputs():
+    """``through`` hands back ``x`` as a view whose gradient the backward adds to the input gradient: autograd's sum
+    of two readers' gradients, bit for bit; an unread view adds nothing."""
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(4, 8, generator=generator, requires_grad=True)
+    weight = torch.randn(5, 8, generator=generator, requires_grad=True)
+    columns = torch.tensor([[0, 2], [1, 2], [3, 4], [4, 1]])
+    grad, other = torch.randn(4, 2, generator=generator), torch.randn(4, 8, generator=generator)
+    values = F.linear(x, weight).gather(1, columns).detach()
+    want_x, want_weight = torch.autograd.grad(
+        replayed_linear_fp32_columns(x, weight, columns, values), (x, weight), grad
+    )
+    through, replayed = replayed_linear_fp32_columns(x, weight, columns, values, True)
+    got_x, got_weight = torch.autograd.grad((replayed, through), (x, weight), (grad, other))
+    assert torch.equal(got_x, want_x + other) and torch.equal(got_weight, want_weight)
+    through, replayed = replayed_linear_fp32_columns(x, weight, columns, values, True)
+    assert torch.equal(torch.autograd.grad(replayed, x, grad)[0], want_x)
 
 
 if __name__ == "__main__":

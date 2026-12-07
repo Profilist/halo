@@ -178,9 +178,10 @@ def _mxfp8_up_mod(activation: str):
 
 
 @functools.cache
-def _configs(capability: tuple[int, int]) -> dict | None:
-    """Each GEMM's pinned config, None off SM100/SM103. Built once: quack keys a pinned config's plans by identity."""
-    if capability[0] != 10:
+def _configs(device: torch.device) -> dict | None:
+    """Each GEMM's pinned config on ``device``, None off SM100/SM103. Built once, so the forward reads no capability per
+    call and quack, which keys a pinned config's plans by identity, finds them again."""
+    if torch.cuda.get_device_capability(device)[0] != 10:
         return None
     config_cls = _quack().config_cls
     return {
@@ -206,7 +207,7 @@ def supports_quack_expert_ffn(device: torch.device, activation: str | None) -> b
     activation it fuses, and no warm-up that turned the path off."""
     if _disabled or activation not in EXPERT_FFN_ACTIVATIONS or device.type != "cuda":
         return False
-    return _quack() is not None and _configs(torch.cuda.get_device_capability(device)) is not None
+    return _quack() is not None and _configs(device) is not None
 
 
 def disable_quack_expert_ffn() -> None:
@@ -405,7 +406,7 @@ class _ExpertFFN(torch.autograd.Function):
         kept,
         mxfp8,
     ):
-        configs = _configs(torch.cuda.get_device_capability(x.device))
+        configs = _configs(x.device)
         if preact is None:
             up_projection = _mxfp8_up_projection if mxfp8 else _up_projection
             preact, postact = up_projection(

@@ -112,7 +112,12 @@ a batch that is one unpadded document carries the set too: an unpacked batch-1 r
 its positions (`single_row_varlen_kwargs` in `halo/models/segment_markers.py`). Attention then runs the varlen kernel
 over one segment and no layer checks the row.
 
-The set is all the collator adds: every other tensor of the batch is the
+A padded collator also marks a batch whose host attention mask holds no padding (`UNPADDED_MARKER`), and the
+trainer drops that batch's mask before the forward outside PP and CP (`HALO_DROP_UNPADDED_MASK`, on): transformers'
+flash and recurrent mask builders otherwise read an all-ones flag back from the device as the forward starts. The kit
+records the batch as collated, mask included.
+
+The set and the marker are all the collator adds: every other tensor of the batch is the
 one the route builds without it. With neither packing nor completion masking the factory returns
 `DataCollatorForLanguageModelingWithVarlen`, TRL's own SFT collator handing the set, built with TRL's `pad_token_id`
 and `pad_to_multiple_of`. Where the set does not apply it returns `None` there and TRL builds its own.

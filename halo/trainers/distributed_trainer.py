@@ -2,6 +2,7 @@
 module."""
 
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -22,6 +23,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import env_flag
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -50,6 +52,7 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.models.segment_markers import UNPADDED_MARKER
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -108,6 +111,8 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
+# A batch its collator marks unpadded reaches the model without its all-ones attention mask; 0 keeps the mask.
+DROP_UNPADDED_MASK = env_flag("HALO_DROP_UNPADDED_MASK", True)
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -644,6 +649,14 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    def _prepare_inputs(self, inputs):
+        """A batch its collator found unpadded drops its mask, outside PP and CP: transformers' mask builders then read
+        no all-ones flag back from the device at the forward's start, and every other reader counts the same tokens."""
+        unpadded = isinstance(inputs, Mapping) and inputs.pop(UNPADDED_MARKER, False)
+        if unpadded and DROP_UNPADDED_MASK and self._pp_runner is None and not self.parallelism_config.is_cp_mode:
+            inputs.pop("attention_mask", None)
+        return super()._prepare_inputs(inputs)
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

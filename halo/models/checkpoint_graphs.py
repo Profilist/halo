@@ -39,6 +39,9 @@ CAPTURE_CALL = 2
 
 # Keyword values a graph takes by value; a tensor is copied into a static buffer before each replay.
 _SCALAR_TYPES = (bool, int, float, str, type(None))
+# A captured gradient at least this large copies into its static buffer on its own, a device memcpy near HBM speed;
+# the foreach copy moves large tensors at about a third of it, and it stays for the small ones, which share a launch.
+_MEMCPY_NUMEL = 1 << 20
 
 _graph_safe_layers: dict[type, tuple[Callable, Callable, Callable]] = {}
 _capture_resources: dict[torch.device, tuple[torch.cuda.Stream, tuple, tuple]] = {}
@@ -433,10 +436,12 @@ class _CapturedLayer:
                     self.backward_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"
                 ):
                     computed = self._recompute_backward() if self.recomputes else self._backward(self.held_output)
-                    torch._foreach_copy_(
-                        [buffer for buffer in self.gradients if buffer is not None],
-                        [gradient for gradient in computed if gradient is not None],
-                    )
+                    pairs = [(b, g) for b, g in zip(self.gradients, computed, strict=True) if g is not None]
+                    for buffer, gradient in pairs:
+                        if buffer.numel() >= _MEMCPY_NUMEL:
+                            buffer.copy_(gradient)
+                    if small := [(b, g) for b, g in pairs if b.numel() < _MEMCPY_NUMEL]:
+                        torch._foreach_copy_(*map(list, zip(*small, strict=True)))
         except RuntimeError as error:
             if not collective:
                 if not gpu_fallback.FALL_BACK:

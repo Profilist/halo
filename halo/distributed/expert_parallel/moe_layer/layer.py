@@ -30,7 +30,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import GRAD_HOOK_FUSED, SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag, env_optional_flag
 from halo.hardware import current_device
-from halo.kernels.hook_casts import take_into
+from halo.kernels.hook_casts import warm_hook_casts
 from halo.log import warn_once
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
@@ -581,18 +581,15 @@ WARM_EP_AT_LOAD = env_flag("HALO_EP_WARM_AT_LOAD", True)
 
 
 def warm_ep_layer_kernels(model: nn.Module) -> None:
-    """Each CUDA EP layer's expert kernels, as its first forward warms them (and latches), and the hooks' fused take.
-    Rank-local, no collective."""
+    """Each CUDA EP layer's expert kernels, as its first forward warms them (and latches), and the hooks' fused take
+    and write-back. Rank-local, no collective."""
     layers = [layer for _, layer in named_ep_layers(model)] if WARM_EP_AT_LOAD else []
     for layer in layers:
         half = [p for p in layer.parameters() if p.is_cuda and p.dtype in (torch.bfloat16, torch.float16)]
         if half:
             layer._warm_expert_kernels(half[0].device, half[0].dtype, layer.hidden_dim, layer.top_k)
     if layers and GRAD_HOOK_FUSED and torch.cuda.is_available():
-        take_into(
-            torch.zeros(1024, dtype=torch.bfloat16, device=current_device()),
-            torch.empty(1024, device=current_device()),
-        )
+        warm_hook_casts(current_device())
 
 
 register_kernel_warmup(warm_ep_layer_kernels)
