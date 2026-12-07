@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""quack's mixed ``const_expr`` ``if`` rewrite, scoped back to quack's own kernels: a function of a ``quack`` module
-still takes it, one of any other module (FlashAttention 4's) the stock DSL's ``visit_If``. Preprocessing only, no GPU."""
+"""quack's mixed ``const_expr`` ``if`` rewrite, scoped back to quack's and FlashAttention 4's kernels: a function of a
+``quack`` or ``flash_attn.cute`` module still takes it (FA4 is written against it), one of any other module the stock
+DSL's ``visit_If``. Preprocessing only, no GPU."""
 
 from __future__ import annotations
 
@@ -57,12 +58,14 @@ def _rewritten(function, rewrite_module, preprocessor_cls) -> bool:
 def test_only_quacks_kernels_take_the_rewrite(tmp_path, monkeypatch):
     rewrite_module = pytest.importorskip("quack.dsl.mixed_constexpr_if")
     preprocessor_cls = pytest.importorskip("cutlass.base_dsl.ast_preprocessor").DSLPreprocessor
-    third_party = _kernel_in("flash_attn.cute._halo_probe", tmp_path, monkeypatch)
+    third_party = _kernel_in("other_kernels._halo_probe", tmp_path, monkeypatch)
     if not getattr(preprocessor_cls, "_halo_scoped_quack_if_rewrite", False):
         assert _rewritten(third_party, rewrite_module, preprocessor_cls), "premise: quack's import rewrites everyone's"
     scope_quack_if_rewrite()
     assert _rewritten(_kernel_in("quack._halo_probe", tmp_path, monkeypatch), rewrite_module, preprocessor_cls)
-    assert not _rewritten(third_party, rewrite_module, preprocessor_cls), "a kernel outside quack took the rewrite"
+    fa4 = _kernel_in("flash_attn.cute._halo_probe", tmp_path, monkeypatch)
+    assert _rewritten(fa4, rewrite_module, preprocessor_cls), "FA4's kernels lost the rewrite they are written against"
+    assert not _rewritten(third_party, rewrite_module, preprocessor_cls), "a kernel outside quack and FA4 took it"
 
 
 if __name__ == "__main__":

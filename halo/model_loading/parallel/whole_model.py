@@ -4,6 +4,7 @@ FP32-master restore, the trainer-constructor load, and the kernel warm-up every 
 from __future__ import annotations
 
 import gc
+import os
 from collections.abc import Callable
 from functools import partial
 
@@ -14,6 +15,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.hardware import current_device
 from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
@@ -30,11 +32,15 @@ from halo.models.attention.sdpa_flex_sliding import warm_flex_sliding_kernels
 from halo.models.attention.tree import warm_tree_kernels
 from halo.models.attention.tree_plan import FullAttentionForm
 from halo.models.introspection.config_access import set_config_field_run_scoped
+from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.load_coordination import joined_node_load
-from halo.runtime.ranks import get_global_world_size
+from halo.runtime.ranks import get_global_world_size, get_local_rank, get_local_world_size, get_node_rank
 
 # ``from_pretrained`` arguments that also name a config field: the load reads them itself, never off the config.
+# A node's ranks first split FA4's warm-up, each compiling its share into their shared FA4 kernel cache, then meet and
+# run it whole as cache hits: each kernel compiles once per node, at once, rather than every one on every rank in turn.
+SPLIT_FA4_WARMUP = env_flag("HALO_SPLIT_FA4_WARMUP", True)
 _LOAD_ARGUMENTS_NAMING_CONFIG_FIELDS = frozenset({"dtype", "torch_dtype", "quantization_config"})
 
 
@@ -193,10 +199,32 @@ def _warm_frozen_bank_kernels(model: torch.nn.Module) -> None:
     warm_fused_dequant_kernels(bank for _name, layer in named_ep_layers(model) for bank in layer.frozen_expert_banks())
 
 
+def _fa4_share() -> tuple[int, int] | None:
+    """COLLECTIVE above world 1. This rank's ``(local rank, local world size)`` share of FA4's warm-up where every
+    node's ranks are several and keep FA4's kernels in one cache directory, else None; alike on every rank."""
+    if not SPLIT_FA4_WARMUP or get_global_world_size() <= 1:
+        return None
+    # Unset, FA4 keeps no cache this run anchored (Halo's run setup sets it), so nothing says the ranks share one.
+    cache = os.environ.get("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR")
+    on = os.environ.get("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED") == "1" and bool(cache)
+    shared = combine_across_ranks(
+        (get_node_rank(), get_local_world_size(), os.path.realpath(cache) if on else None),
+        lambda ranks: all(
+            size > 1 and path is not None and path == {n: p for n, _, p in ranks}[node] for node, size, path in ranks
+        ),
+        what="the FA4 kernel caches",
+    )
+    return (get_local_rank(), get_local_world_size()) if shared else None
+
+
 def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> None:
     """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels and the fused dequant of frozen expert
     banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; any other failure reaches the
-    join and raises on every rank."""
+    join and raises on every rank. Where the node's ranks share FA4's cache, each first compiles its share of FA4's
+    kernels (:func:`warm_fa4_kernels` ``part``) and they meet before the whole, joined warm-up."""
+    if (share := _fa4_share()) is not None:
+        warm_fa4_kernels(model, dtype=dtype, part=share)
+        barrier()
     _warm_then_join(
         partial(warm_fa4_kernels, model, dtype=dtype),
         partial(warm_flex_sliding_kernels, model, dtype=dtype),

@@ -498,10 +498,12 @@ def warm_expert_ffn(
     device: torch.device,
     out_width: int | None = None,
     mxfp8: bool = False,
+    precisions: tuple[bool, ...] | None = None,
 ) -> None:
     """Compile and load every kernel :func:`expert_ffn` launches at ``out_width``, forward with and without its output
     and backward, over one zero row per group, and build their launch plans; both serve every row count. ``mxfp8``
-    warms the MXFP8 path's kernels too, as a layer takes either by its receive. Call with grad enabled."""
+    warms the MXFP8 path's kernels too, as a layer takes either by its receive; ``precisions`` picks the paths (MXFP8
+    for True) instead. Call with grad enabled."""
     rows = torch.zeros((num_groups, hidden + 128), device=device, dtype=torch.bfloat16)[:, :hidden]
     x = rows.requires_grad_()
     up_w = torch.zeros((num_groups, hidden, width), device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -511,7 +513,8 @@ def warm_expert_ffn(
     offs = torch.arange(1, num_groups + 1, device=device, dtype=torch.int32)
     inv_map = torch.full((num_groups, top_k), num_groups, device=device, dtype=torch.long)
     inv_map[:, 0] = sorted_token_idx
-    for precision, output_unused in itertools.product((False, True) if mxfp8 else (False,), (False, True)):
+    precisions = precisions if precisions is not None else ((False, True) if mxfp8 else (False,))
+    for precision, output_unused in itertools.product(precisions, (False, True)):
         out = expert_ffn(
             x,
             weights,

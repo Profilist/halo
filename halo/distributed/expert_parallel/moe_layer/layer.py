@@ -580,16 +580,23 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
 WARM_EP_AT_LOAD = env_flag("HALO_EP_WARM_AT_LOAD", True)
 
 
-def warm_ep_layer_kernels(model: nn.Module) -> None:
-    """Each CUDA EP layer's expert kernels, as its first forward warms them (and latches), and the hooks' fused take
-    and write-back. Rank-local, no collective."""
-    layers = [layer for _, layer in named_ep_layers(model)] if WARM_EP_AT_LOAD else []
-    for layer in layers:
-        half = [p for p in layer.parameters() if p.is_cuda and p.dtype in (torch.bfloat16, torch.float16)]
-        if half:
-            layer._warm_expert_kernels(half[0].device, half[0].dtype, layer.hidden_dim, layer.top_k)
-    if layers and GRAD_HOOK_FUSED and torch.cuda.is_available():
+def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None) -> None:
+    """Each CUDA EP layer's expert kernels, as its first forward warms them (and latches), and the hooks' fused take.
+    Rank-local, no collective. ``part`` ``(i, 3)``: only the first CUDA layer's ``i``-th kernel family (every layer
+    shares them), unlatched, for the ranks' split warm-up; the hooks' take rides family 2."""
+    candidates = [(layer, _half_param(layer)) for _, layer in named_ep_layers(model)] if WARM_EP_AT_LOAD else []
+    layers = [(layer, param) for layer, param in candidates if param is not None]
+    for layer, param in layers if part is None else layers[:1]:
+        if part is None:
+            layer._warm_expert_kernels(param.device, param.dtype, layer.hidden_dim, layer.top_k)
+        else:
+            layer._warm_expert_kernel_family(param.device, param.dtype, layer.hidden_dim, layer.top_k, part[0])
+    if layers and (part is None or part[0] == 2) and GRAD_HOOK_FUSED and torch.cuda.is_available():
         warm_hook_casts(current_device())
 
 
-register_kernel_warmup(warm_ep_layer_kernels)
+def _half_param(layer: nn.Module):
+    return next((p for p in layer.parameters() if p.is_cuda and p.dtype in (torch.bfloat16, torch.float16)), None)
+
+
+register_kernel_warmup(warm_ep_layer_kernels, parts=3)
