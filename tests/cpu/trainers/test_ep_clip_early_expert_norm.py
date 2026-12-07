@@ -104,7 +104,29 @@ def test_only_the_windows_last_backward_sums():
     clip = _Clip(sync=False)
     clip._install_ep_clip()
     _backward(clip, [])
-    assert clip.__dict__.get("_early_expert_norm") is None and not clip.__dict__.get("_early_expert_norm_queued")
+    assert clip.__dict__.get("_early_expert_norm") is None and "_early_expert_norm_task" not in clip.__dict__
+
+
+def test_an_open_deferred_weight_gradient_window_keeps_the_sum_in_the_clip():
+    """A window nothing took closes at the backward's end, in a callback queued after the early sum's, adding into
+    expert gradients the side stream would already be reading."""
+    clip = _Clip()
+    clip._install_ep_clip()
+    with mock.patch.object(grad_clipping, "has_deferred_weight_grads", lambda: True):
+        _backward(clip, [])
+    assert clip.__dict__.get("_early_expert_norm") is None
+
+
+def test_a_backward_that_raised_does_not_turn_the_sum_off():
+    clip = _Clip()
+    clip._install_ep_clip()
+    out = clip.model(torch.randn(8, 16))
+    out["logits"].register_hook(lambda grad: (_ for _ in ()).throw(RuntimeError("backward")))
+    with pytest.raises(RuntimeError, match="backward"):
+        out["loss"].backward()
+    clip.__dict__.pop("_early_expert_norm", None)
+    _backward(clip, [])
+    assert clip.__dict__.get("_early_expert_norm") is not None
 
 
 @pytest.mark.parametrize(

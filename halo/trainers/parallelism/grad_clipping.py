@@ -15,6 +15,8 @@ from torch.utils._pytree import tree_flatten
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.deferred_weight_grads import has_deferred_weight_grads
+from halo.models.gradient_checkpointing import current_graph_task
 from halo.optimizers.adamw_bf16 import sum_of_squares
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
@@ -269,14 +271,17 @@ class GradientClippingMixin:
                     tensor.register_hook(self._queue_early_expert_norm)
 
     def _queue_early_expert_norm(self, grad: torch.Tensor) -> None:
-        if self.accelerator.sync_gradients and not getattr(self, "_early_expert_norm_queued", False):
-            self._early_expert_norm_queued = True
+        task = current_graph_task()
+        if self.accelerator.sync_gradients and getattr(self, "_early_expert_norm_task", None) != task:
+            self._early_expert_norm_task = task
             torch.autograd.Variable._execution_engine.queue_callback(self._sum_expert_squares_early)
 
     def _sum_expert_squares_early(self) -> None:
         """A final callback of the window's last backward: the expert bucket's squared norm, over the gradients the
-        clip will read in its order, on a side stream that waits for the backward's work."""
-        self._early_expert_norm_queued = False
+        clip will read in its order, on a side stream that waits for the backward's work. None while a deferred
+        weight-gradient window is open, whose own callback, queued after this one, would add into them."""
+        if has_deferred_weight_grads():
+            return
         expert_ids = self._get_sharded_expert_param_ids()
         params = (p for p in self._top_level_model().parameters() if p.requires_grad and id(p) in expert_ids)
         shards = [g._local_tensor if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
