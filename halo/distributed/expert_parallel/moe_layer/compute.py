@@ -264,8 +264,8 @@ class EPExpertComputeMixin:
         self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int, family: int
     ) -> None:
         """One disjoint family of the kernels :meth:`_warm_expert_kernels` compiles, for the ranks' split warm-up: 0
-        the quack expert FFN, 1 its MXFP8 path, 2 the grouped GEMM, routing, permute, activation and combine-sum
-        kernels. It latches and falls back nothing: the whole warm-up still runs after it, as cache hits."""
+        the quack expert FFN, 1 its MXFP8 path, 2 the grouped GEMM, routing, permute, activation, combine-sum and load
+        histogram kernels. It latches and falls back nothing: the whole warm-up still runs after it, as cache hits."""
         grouped, dispatched = self._use_grouped_mm, self.ep_size > 1
         width = 2 * self._expert_intermediate_width()
         hooks = torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t)
@@ -286,6 +286,8 @@ class EPExpertComputeMixin:
                 warm_row_sum(device, dtype, hidden, padded_wire_hidden(hidden))
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+            if family == 2 and device.type == "cuda":
+                warm_bincount(self.num_experts, device)
 
     def _takes_quack_expert_ffn(self, device: torch.device, dtype: torch.dtype) -> bool:
         """Whether the grouped path may run on :func:`expert_ffn`: bf16, the experts out of FSDP2, a GPU and activation
