@@ -282,12 +282,13 @@ def _measured_worker(rank: int, out: str) -> None:
     placement.apply_measured_expert_placement(stateful, momentum)
     result["placed_over_optimizer_state"] = placement.expert_placement_tables(stateful)
 
-    # A rank whose experts got no rows holds no gradient where its peers hold one.
-    gradless = nn.ModuleList([_PlacedLayer(rank)])
+    # A rank whose first layer's experts got no rows holds no gradient for them where its peers hold one.
+    gradless = nn.ModuleList([_PlacedLayer(rank), _PlacedLayer(rank, salt=0.25)])
     placement.arm_expert_placement(gradless)
-    gradless[0]._count_and_place_routing(_routing(rank, 0))
-    for param in gradless.parameters():
-        param.grad = None if rank == 0 else torch.ones_like(param)
+    for index, layer in enumerate(gradless):
+        layer._count_and_place_routing(_routing(rank, index))
+        for param in layer.parameters():
+            param.grad = None if rank == 0 and index == 0 else torch.ones_like(param)
     placement.apply_measured_expert_placement(gradless, torch.optim.SGD(gradless.parameters(), lr=0.1))
     result["placed_with_a_gradient_missing"] = placement.expert_placement_tables(gradless)
 
@@ -315,7 +316,9 @@ def test_a_placement_is_decided_from_the_counted_routing_recorded_and_restored(t
         assert not result["armed_after_restore"], "a run whose resume restored a placement decides another"
         assert result["unfit_restore_moved"] == [], "a placement one rank could not take moved the others"
         assert result["placed_over_optimizer_state"] == [], "experts moved under moments that stayed behind"
-        assert result["placed_with_a_gradient_missing"] == [], "rows moved off a rank holding no gradient for them"
+        assert result["placed_with_a_gradient_missing"] == [list(range(EXPERTS)), expected[1]], (
+            "rows moved off a rank holding no gradient for them, or the layers every rank holds gradients for stayed"
+        )
         assert result["partly_placed"] == [True, False], "a layer saved contiguous came back placed"
 
 

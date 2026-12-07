@@ -54,39 +54,34 @@ def apply_measured_expert_placement(model: nn.Module, optimizer) -> None:
     """COLLECTIVE over the ranks holding these EP layers: sum the rows each layer counted since
     :func:`arm_expert_placement` over them, decide every layer's placement from those sums, and move each layer whose
     busiest rank it would lighten. Every layer stays contiguous where the optimizer already holds expert state (a resume
-    of an unplaced run), as the move carries weights and gradients only, or where a rank holds no gradient for experts
-    its peers hold one for, as a deferred divide is registered only where a gradient was."""
+    of an unplaced run), as the move carries weights and gradients only; a layer does where a rank holds no gradient
+    for experts its peers hold one for, as a deferred divide is registered only where a gradient was."""
     started = time.perf_counter()
     layers = _ep_layers(model)
     counts = torch.stack([layer.take_placement_counts() for layer in layers])
     dist.all_reduce(counts, group=layers[0].ep_config.dp_scope_group)
     inner = getattr(optimizer, "optimizer", optimizer)
-    params = [param for layer in layers for _, param in layer.expert_named_params()]
+    named = [(index, name, param) for index, layer in enumerate(layers) for name, param in layer.expert_named_params()]
     held = rank_max(
-        [int(bool(inner.state.get(param))) for param in params]
-        + [int(param.grad is not None) for param in params]
-        + [int(param.grad is None) for param in params]
+        [int(bool(inner.state.get(param))) for _, _, param in named]
+        + [int(param.grad is not None) for _, _, param in named]
+        + [int(param.grad is None) for _, _, param in named]
     )
-    stateful, present, absent = (held[i * len(params) : (i + 1) * len(params)] for i in range(3))
-    refusal = (
-        "the optimizer already holds expert state, which the placement does not move"
-        if any(stateful)
-        else "a rank holds no gradient for experts its peers hold one for"
-        if any(p and a for p, a in zip(present, absent, strict=True))
-        else None
-    )
-    if refusal is not None:
+    stateful, present, absent = (held[i * len(named) : (i + 1) * len(named)] for i in range(3))
+    if any(stateful):
         if is_global_main_process():
             logger.info(
-                f"Expert placement (HALO_EP_EXPERT_PLACEMENT) keeps each EP layer's experts contiguous: {refusal}."
+                "Expert placement (HALO_EP_EXPERT_PLACEMENT) keeps each EP layer's experts contiguous: the optimizer "
+                "already holds expert state, which the placement does not move."
             )
         return
+    mixed = [(index, name) for (index, name, _), p, a in zip(named, present, absent, strict=True) if p and a]
     before, after = [], []
-    for layer, loads in zip(layers, counts.tolist(), strict=True):
+    for index, (layer, loads) in enumerate(zip(layers, counts.tolist(), strict=True)):
         current = layer.expert_placement
         placement = resolve_expert_placement(loads, layer.ep_size)
         peak, placed_peak = (busiest_rank_rows(loads, p, layer.ep_size) for p in (current, placement))
-        if placed_peak >= peak:
+        if placed_peak >= peak or any(mixed_index == index for mixed_index, _ in mixed):
             continue
         layer.apply_expert_placement(placement)
         mean = sum(loads) / layer.ep_size
@@ -99,6 +94,11 @@ def apply_measured_expert_placement(model: nn.Module, optimizer) -> None:
             if before
             else "no layer's busiest rank would lighten"
         )
+        if mixed:
+            summary += (
+                f"; {len({index for index, _ in mixed})} kept contiguous where a rank holds no gradient for experts its "
+                f"peers hold one for (layer, tensor: {mixed[:3]})"
+            )
         logger.info(
             f"Expert placement (HALO_EP_EXPERT_PLACEMENT): {len(before)} of {len(layers)} EP layers placed from the "
             f"routing of the first optimizer step, {summary}, in {time.perf_counter() - started:.2f} s."

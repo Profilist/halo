@@ -720,8 +720,8 @@ than expert `e` on rank `e // experts_per_rank`, so the busiest rank's expert GE
 - **What moves.** Each expert weight and its gradient, all-gathered over the dispatch group's ring (an all-to-all
   would keep point-to-point buffers for the rest of the run), each rank copying in its new rows: parameters keep their
   storage, so the optimizer, kernel plans and CUDA graphs keep them. No optimizer state exists yet; where it does (a
-  resume of an unplaced checkpoint), or where a rank holds no gradient for experts its peers hold one for, every layer
-  stays contiguous.
+  resume of an unplaced checkpoint) every layer stays contiguous, and a layer does where a rank holds no gradient for
+  experts its peers hold one for.
 - **What stays logical.** The router, its balancing bias and counts, routing capture and replay. The dispatch
   maps the selected ids through the layer's table (one gather), and the experts receive local physical ids as
   before. The table exists from the start of the count and changes in place, so a block captured as CUDA graphs

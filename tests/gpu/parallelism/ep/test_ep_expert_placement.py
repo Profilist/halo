@@ -1,12 +1,15 @@
 #!/usr/bin/env python
 """Expert placement by measured load at ep_size=2 on a tiny ``--family`` model under the scoped reentrant checkpoint;
-Nemotron-H's MoE blocks replay as CUDA graphs on its sync-free dispatch, Qwen3 MoE's run eagerly. Router biases skew
-the routing toward the first rank's experts where the family selects with one.
+Nemotron-H's MoE blocks replay as CUDA graphs on its sync-free dispatch, Qwen3 MoE's run eagerly. The routers are drawn
+afresh, as a zero-initialized one sends every row to the first experts, and a small selection bias leans the routing
+toward the first rank's experts while every rank's still take rows.
 
 1. Exports: one counted training step, then the placement. Every layer's gathered experts, their gradients and its
    whole checkpoint state equal what was gathered before the move, bit for bit, and the experts did move.
-2. Forward: a fixed batch's MoE outputs under the placement match the contiguous ones to bf16 rounding, as the combine
-   sums in another order; the control, rows placed while the dispatch keeps contiguous ids, misses by far more.
+2. Forward: on a fixed batch, the first placed layer's routed output (the combine's, before any shared expert), whose
+   input is the same in both as the layers before it moved nothing, matches the contiguous one to bf16 rounding, as the
+   combine sums in another order; the control, rows placed while the dispatch keeps contiguous ids, misses by far more.
+   Later layers' outputs are reported: upstream rounding flips near-tied top-k picks there.
 3. Training: ``STEPS`` AdamW steps of ``MICROBATCHES`` microbatches, placed after step 1's last backward, against the
    same steps contiguous, from the same weights and batches: step 1's losses are the same floats, every later loss
    within bf16 rounding, and the experts' training update the same up to the drift that rounding seeds. On Nemotron-H
@@ -15,10 +18,12 @@ the routing toward the first rank's experts where the family selects with one.
 """
 
 import argparse
+from unittest import mock
 
 import torch
 from transformers.trainer_utils import enable_full_determinism
 
+from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.expert_parallel.placement import (
@@ -40,7 +45,9 @@ BATCH, SEQ = 2, 128
 STEPS = 6
 MICROBATCHES = 2
 # Added to the selection scores of the first rank's experts, so its experts take most rows.
-SKEW = 0.5
+SKEW = 0.03
+# A drawn router's scale: wide enough that every rank's experts take rows.
+ROUTER_STD = 0.1
 # A sum in another order rounds each bf16 MoE output differently, about one unit in the last place of its elements,
 # while a row computed by the wrong expert misses by the whole output.
 OUTPUT_REL_TOL = 2e-2
@@ -57,7 +64,11 @@ def _model(ctx):
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES[ARGS.family]).to(ctx.device, torch.bfloat16)
     apply_ep_layers(model, ParallelismConfig(ep_size=ctx.world_size).ep_config())
+    generator = torch.Generator().manual_seed(SEED)
     for _, layer in named_ep_layers(model):
+        router = getattr(layer, layer._ROUTER_ATTR).weight
+        with torch.no_grad():
+            router.copy_(torch.randn(router.shape, generator=generator) * ROUTER_STD)
         if layer.enable_bias_balancing():
             skew = torch.zeros(layer.num_experts, device=ctx.device)
             skew[: layer.experts_per_rank] = SKEW
@@ -95,23 +106,24 @@ def _unequal(a: dict, b: dict) -> list[str]:
 
 
 def _moe_outputs(model, ids) -> list[torch.Tensor]:
-    """Each EP layer's routed output for ``ids``, no grad."""
+    """Each EP layer's combined routed output for ``ids``, before a shared expert joins it, no grad: a shared expert's
+    term would dilute a misplaced row's error."""
     outputs = []
-    hooks = [
-        layer.register_forward_hook(
-            lambda _m, _a, out, sink=outputs: sink.append((out[0] if isinstance(out, tuple) else out).float())
-        )
-        for _, layer in named_ep_layers(model)
-    ]
-    with torch.no_grad():
+    cls = type(named_ep_layers(model)[0][1])
+    combine = cls._dispatch_compute_combine
+
+    def recording(self, *args, **kwargs):
+        result = combine(self, *args, **kwargs)
+        outputs.append((result[0] if isinstance(result, tuple) else result).float())
+        return result
+
+    with mock.patch.object(cls, "_dispatch_compute_combine", recording), torch.no_grad():
         model(input_ids=ids)
-    for hook in hooks:
-        hook.remove()
     return outputs
 
 
-def _worst(outputs: list[torch.Tensor], reference: list[torch.Tensor]) -> float:
-    return max(fro_rel_err(out, ref) for out, ref in zip(outputs, reference, strict=True))
+def _errors(outputs: list[torch.Tensor], reference: list[torch.Tensor]) -> list[float]:
+    return [fro_rel_err(out, ref) for out, ref in zip(outputs, reference, strict=True)]
 
 
 def _moe_blocks_replay_graphs(model) -> bool:
@@ -162,6 +174,12 @@ ARGS = parser.parse_args()
 def run(ctx):
     enable_full_determinism(SEED)
     pin_deterministic_ep_dispatch()
+    # The tiny models' widths are not multiples of 32, which MXFP8 expert operands need.
+    with mock.patch.object(compute, "EXPERT_FFN_MXFP8", False):
+        return _run(ctx)
+
+
+def _run(ctx):
     checks, metrics = {}, {}
 
     # 1. Exports.
@@ -190,17 +208,25 @@ def run(ctx):
         checks[f"gathered_{label}_unchanged_bitwise"] = world_all(bool(before) and not differing, ctx.device)
 
     # 2. Forward.
-    worst = _worst(_moe_outputs(model, fixed), contiguous_outputs)
     layers = [layer for _, layer in named_ep_layers(model)]
+    first = next((index for index, layer in enumerate(layers) if layer.has_expert_placement), 0)
+    errors = _errors(_moe_outputs(model, fixed), contiguous_outputs)
     kept = [(layer._expert_table, layer._expert_placement) for layer in layers]
     for layer in layers:
         layer._expert_table, layer._expert_placement = None, None
-    control = _worst(_moe_outputs(model, fixed), contiguous_outputs)
+    control = _errors(_moe_outputs(model, fixed), contiguous_outputs)[first]
     for layer, (table, placement) in zip(layers, kept, strict=True):
         layer._expert_table, layer._expert_placement = table, placement
-    log(f"MoE outputs placed vs contiguous: worst rel err {worst:.2e}; control {control:.2e}")
-    metrics |= {"moe_output_worst_rel_err": worst, "control_moe_output_worst_rel_err": control}
-    checks["moe_outputs_match_contiguous"] = worst <= OUTPUT_REL_TOL
+    log(
+        f"routed outputs placed vs contiguous, by layer: {[f'{e:.2e}' for e in errors]}; first placed layer {first}: "
+        f"{errors[first]:.2e}, control {control:.2e}"
+    )
+    metrics |= {
+        "first_placed_layer_output_rel_err": errors[first],
+        "later_layers_worst_output_rel_err": max(errors[first + 1 :], default=0.0),
+        "control_first_placed_layer_output_rel_err": control,
+    }
+    checks["first_placed_layer_output_matches_contiguous"] = errors[first] <= OUTPUT_REL_TOL
     checks["control_misplaced_rows_fail_the_output_check"] = control > CONTROL_FACTOR * OUTPUT_REL_TOL
     del model, optimizer
 
