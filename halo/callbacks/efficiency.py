@@ -238,6 +238,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
         self.model_ref = None
         self.training_args = None
         self._run = _RunState(n_warmup_steps)
+        self._first_steps: list[tuple[BoundaryMark, BoundaryMark]] = []
         # Read at the next step end or log, when their end mark has passed.
         self._pending_steps: list[_PendingStep] = []
         self._parallelism_config = parallelism_config
@@ -280,6 +281,14 @@ class EfficiencyCallback(transformers.TrainerCallback):
 
     def on_step_end(self, args, state, control, **kwargs):
         step_end = mark_boundary()
+        # Read a step later, when the marks have passed: step 1's excess over step 2 is its first-call compiles.
+        if state.global_step <= 2 and self._run.step_start is not None:
+            self._first_steps.append((self._run.step_start, step_end))
+        elif state.global_step == 3 and len(self._first_steps) == 2 and is_global_main_process():
+            first, second = (seconds_between(*marks) for marks in self._first_steps)
+            logger.info(
+                f"Step 1 ran {first:.1f} s, step 2 {second:.1f} s: first-call compiles took ~{first - second:.1f} s"
+            )
         # Before the warmup gate, so a warmup step's work never leaks into the first measured one.
         work = self._drain_step_work()
         if not self._is_warmup_step(state):
