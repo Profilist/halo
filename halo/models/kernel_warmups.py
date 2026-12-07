@@ -2,6 +2,7 @@
 compiles mid-run."""
 
 import contextlib
+import functools
 import logging
 import time
 from collections.abc import Callable
@@ -9,6 +10,7 @@ from collections.abc import Callable
 import torch
 from torch import nn
 
+from halo.env import env_flag
 from halo.kernels.gpu_fallback import warm_or_fall_back
 from halo.runtime.ranks import is_global_main_process
 
@@ -17,12 +19,33 @@ logger = logging.getLogger(__name__)
 KernelWarmup = Callable[[nn.Module], None]
 
 _warmups: dict[KernelWarmup, Callable[[], None] | None] = {}
+_parts: dict[KernelWarmup, int] = {}
+# The ranks' split hands out each part of a warm-up registered in parts, rather than the whole warm-up, so its disjoint
+# kernel families compile on different ranks at once. 0 hands out whole warm-ups.
+SPLIT_WARMUP_PARTS = env_flag("HALO_KERNEL_WARMUP_PARTS", True)
 
 
-def register_kernel_warmup(warmup: KernelWarmup, fallback: Callable[[], None] | None = None) -> None:
+def register_kernel_warmup(warmup: KernelWarmup, fallback: Callable[[], None] | None = None, parts: int = 1) -> None:
     """Idempotent. ``warmup(model)`` is rank-local, takes no collective and compiles only what ``model``'s own
-    modules run. ``fallback()`` turns its kernels off for the process, where a GPU cannot build one of them."""
+    modules run. ``fallback()`` turns its kernels off for the process, where a GPU cannot build one of them. With
+    ``parts``, ``warmup(model, part=(i, parts))`` compiles only its ``i``-th disjoint kernel family, latching and
+    falling back nothing: the split pass's work, which the whole warm-up then loads."""
     _warmups.setdefault(warmup, fallback)
+    if parts > 1:
+        _parts[warmup] = parts
+
+
+def _share_entries() -> list[tuple[str, KernelWarmup]]:
+    """The split pass's work in hand-out order: the parts of the warm-ups registered in parts, interleaved so one
+    warm-up's parts reach different ranks, then the whole warm-ups."""
+    parted = [warmup for warmup in _warmups if SPLIT_WARMUP_PARTS and warmup in _parts]
+    entries = [
+        (f"{warmup.__name__}[{index}]", functools.partial(warmup, part=(index, _parts[warmup])))
+        for index in range(max((_parts[warmup] for warmup in parted), default=0))
+        for warmup in parted
+        if index < _parts[warmup]
+    ]
+    return entries + [(warmup.__name__, warmup) for warmup in _warmups if warmup not in parted]
 
 
 def warm_registered_kernels(model: nn.Module, share: tuple[int, int, Callable[[], None]] | None = None) -> None:
@@ -35,14 +58,14 @@ def warm_registered_kernels(model: nn.Module, share: tuple[int, int, Callable[[]
     with torch.inference_mode(False), torch.enable_grad():
         if share is not None:
             built = []
-            for warmup in list(_warmups)[share[0] :: share[1]]:
+            for name, warmup in _share_entries()[share[0] :: share[1]]:
                 start = time.perf_counter()
                 # Only to fill the caches: the full pass raises or falls back on every rank alike.
                 with contextlib.suppress(Exception):
                     warmup(model)
                 if torch.cuda.is_initialized():
                     torch.cuda.synchronize()
-                built.append(f"{warmup.__name__} {time.perf_counter() - start:.1f} s")
+                built.append(f"{name} {time.perf_counter() - start:.1f} s")
             start = time.perf_counter()
             share[2]()
             # Every rank's line: the cold compile time of each warm-up, wherever the split put it.

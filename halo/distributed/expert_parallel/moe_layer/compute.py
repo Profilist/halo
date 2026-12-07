@@ -251,6 +251,33 @@ class EPExpertComputeMixin:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
 
+    def _warm_expert_kernel_family(
+        self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int, family: int
+    ) -> None:
+        """One disjoint family of the kernels :meth:`_warm_expert_kernels` compiles, for the ranks' split warm-up: 0
+        the quack expert FFN, 1 its MXFP8 path, 2 the grouped GEMM, routing, permute, activation and combine-sum
+        kernels. It latches and falls back nothing: the whole warm-up still runs after it, as cache hits."""
+        grouped, dispatched = self._use_grouped_mm, self.ep_size > 1
+        width = 2 * self._expert_intermediate_width()
+        hooks = torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t)
+        with torch.inference_mode(False), torch.enable_grad(), hooks:
+            quack = family < 2 and (grouped or dispatched) and self._takes_quack_expert_ffn(device, dtype)
+            if quack and (family == 0 or EXPERT_FFN_MXFP8):
+                warm_expert_ffn(
+                    self.experts_per_rank, hidden, self._expert_intermediate_width(), top_k,
+                    self._expert_ffn_activation, device, self._combine_width(), precisions=(family == 1,),
+                )  # fmt: skip
+            if family == 2 and grouped:
+                self._warm_expert_gemm(device, dtype, hidden)
+                warm_route_sort_kernels(top_k, self.experts_per_rank, device)
+                warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+            if family == 2 and dispatched:
+                gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
+                torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
+                warm_row_sum(device, dtype, hidden, padded_wire_hidden(hidden))
+                with torch.no_grad():
+                    self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
+
     def _takes_quack_expert_ffn(self, device: torch.device, dtype: torch.dtype) -> bool:
         """Whether the grouped path may run on :func:`expert_ffn`: bf16, the experts out of FSDP2, a GPU and activation
         it supports, and no expert tensor parallelism, whose sharded FFN no quack test covers."""

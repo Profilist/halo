@@ -29,6 +29,7 @@ from halo.kernels.mamba2_mixer import (
     warm_mamba2_conv_scan,
 )
 from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_scan, warm_mamba2_scan_kernels
+from halo.kernels.mamba2_state_walk import warm_state_walk
 from halo.kernels.moe_gate_scale import relu_squared, warm_relu_squared
 from halo.kernels.moe_topk_select import warm_topk_select
 from halo.kernels.residual_rms_norm import residual_rms_norm, supports_residual_rms_norm, warm_residual_rms_norm
@@ -441,23 +442,31 @@ def _compute_dtypes(parameter_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
     return (parameter_dtype,)
 
 
-def warm_mamba2_kernels(model: nn.Module) -> None:
+def warm_mamba2_kernels(model: nn.Module, part: tuple[int, int] | None = None) -> None:
     """Compile the kernels each CUDA Mamba mixer of ``model`` can run (the fused conv and scan, the scan alone, the gated
     norm), forward and backward, in every dtype it can compute in and with its norm weight stored or cast, so no step
-    compiles one. Rank-local, no collective; a no-op with the knob off."""
+    compiles one. Rank-local, no collective; a no-op with the knob off. ``part`` ``(i, 4)``: only the ``i``-th family,
+    the fused conv and scan, the chunk scan, its state walk or the gated norm, for the ranks' split warm-up."""
     if not uses_mamba2_kernels():
         return
+    family = None if part is None else part[0]
     for device, parameter_dtype, weight_dtype, geometry, conv_width, conv_bias, group, eps in sorted(
         _mamba_layouts(model), key=str
     ):
         heads, head_dim, groups, state, chunk = geometry[:5]
         for dtype in _compute_dtypes(parameter_dtype):
-            if supports_mamba2_conv_scan(device, dtype, geometry, conv_width):
+            if family in (None, 0) and supports_mamba2_conv_scan(device, dtype, geometry, conv_width):
                 warm_mamba2_conv_scan(device, dtype, geometry, conv_width, conv_bias)
             probe = torch.empty(1, 1, heads, head_dim, device=device, dtype=dtype)
             scanned = supports_triton_chunk_scan(probe, probe.new_empty(1, 1, groups, state), chunk)
-            if scanned:
-                warm_mamba2_scan_kernels(device, dtype, heads, head_dim, groups, state, chunk)
+            if scanned and family in (None, 1):
+                warm_mamba2_scan_kernels(
+                    device, dtype, heads, head_dim, groups, state, chunk, state_walk=family is None
+                )
+            if scanned and family == 2:
+                warm_state_walk(device, dtype, heads, head_dim, groups, state, chunk)
+            if family not in (None, 3):
+                continue
             # The fp32 body hands the norm fp32; the gate is a slice of the projection, in the compute dtype.
             x = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype if scanned else torch.float32)
             projection = geometry.inner + geometry.conv_channels + heads
@@ -867,7 +876,7 @@ def apply_nemotron_h_patches() -> None:
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
-    register_kernel_warmup(warm_mamba2_kernels, fallback=disable_gluon_kernels)
+    register_kernel_warmup(warm_mamba2_kernels, fallback=disable_gluon_kernels, parts=4)
     register_kernel_warmup(warm_mxfp8_projections)
     register_kernel_warmup(warm_block_norm_kernels, fallback=disable_gluon_kernels)
     register_kernel_warmup(warm_moe_kernels)
