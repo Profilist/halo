@@ -113,7 +113,7 @@ def _hooked_grads(rank: int, *, buckets: bool, deferred: bool, cap_bytes: int, s
         return real_all_reduce(*args, **kwargs)
 
     # Each case sizes its buckets afresh, not from the last case's backward.
-    grad_reduce._last_window_numel.clear()
+    grad_reduce._last_window_takes.clear()
     torch.manual_seed(0)
     weights = [torch.nn.Parameter(torch.randn(WIDTH, WIDTH)) for _ in range(3 if shared else 9)]
     for weight in weights:
@@ -164,6 +164,55 @@ def _bucket_worker(rank: int) -> None:
     assert reduces == [9 * one], reduces
     for got, want in zip(deferred_looped, looped, strict=True):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def _layer_boundary_worker(rank: int) -> None:
+    """Three layers of three hooked weights, in buckets of three and a half copies. On the first step, which knows no
+    window, a full bucket starts at the next layer's first hook (where the cap's stand-in also sizes the next to one
+    copy); on the second, which knows the first's gradients, at its own layer's last, the same buckets."""
+    hooks, started = [], []
+    real_all_reduce = dist.all_reduce
+
+    def counted(*args, **kwargs):
+        started.append(len(hooks))
+        return real_all_reduce(*args, **kwargs)
+
+    def hook(p):
+        hooks.append(p)
+        reduce_grad_after_backward(p.grad, divisor=WORLD_SIZE, fp32=True)
+
+    grad_reduce._last_window_takes.clear()
+    torch.manual_seed(0)
+    weights = [torch.nn.Parameter(torch.randn(WIDTH, WIDTH)) for _ in range(9)]
+    for weight in weights:
+        weight.register_post_accumulate_grad_hook(hook)
+    inputs = [_rank_input(rank, index) for index in range(9)]
+    anchor = torch.zeros((), requires_grad=True)
+
+    def layer(a, index):
+        taken = zip(weights[3 * index : 3 * index + 3], inputs[3 * index : 3 * index + 3], strict=True)
+        return a + sum((w * x).sum() for w, x in taken)
+
+    with (
+        mock.patch.object(grad_reduce, "BUCKET_MAX_BYTES", 7 * ONE_COPY_BYTES // 2),
+        mock.patch.object(grad_reduce.dist, "all_reduce", counted),
+    ):
+        for step_starts in ([4, 4, 8, 9], [3, 6, 9]):
+            hooks.clear()
+            started.clear()
+            for weight in weights:
+                weight.grad = None
+            with deferred_grad_reductions():
+                sum(checkpoint(layer, anchor, index, use_reentrant=True) for index in range(3)).backward()
+            assert started == step_starts, (step_starts, started)
+            for index, weight in enumerate(weights):
+                reference = inputs[index].clone()
+                dist.all_reduce(reference)
+                assert torch.equal(weight.grad, reference / WORLD_SIZE), index
+
+
+def test_buckets_start_at_the_last_hook_that_fits():
+    run_gloo_ranks(_layer_boundary_worker, WORLD_SIZE)
 
 
 def test_a_step_that_raises_leaves_no_bucket_behind(monkeypatch):

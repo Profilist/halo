@@ -288,7 +288,9 @@ Hybrid sync, with one EP group:
   `halo/distributed/grad_reduce.py`). The hook moves the gradient into a slice of a flat bucket of
   `HALO_GRAD_BUCKET_MB` (`HALO_GRAD_HOOK_BUCKETS`, on by default; off, one copy and one collective per
   gradient), whose all-reduce starts once it is full or its backward ends, and adds the average back once it is
-  done, with the same sums and divides per element. The start and the add-back run on the default stream, where the
+  done, with the same sums and divides per element. From the second window on, a bucket starts once the last
+  window's next gradient would not fit it: at a layer's last hook, beside the backward's compute, rather than at the
+  next layer's first, beside its dispatch, with the same buckets. The start and the add-back run on the default stream, where the
   clip and the optimizer read the gradients, the start waiting for every stream a hook wrote from (a shared expert's
   side stream), so no side stream waits on the reduce. Inside the trainer's step (`deferred_grad_reductions`) a backward's end starts nothing: under reentrant checkpointing each nested
   backward fires one layer's hooks, and their buckets reduce beside the layers after it, finished as the
