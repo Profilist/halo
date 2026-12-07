@@ -22,7 +22,7 @@ for n in (1, 4095, 4096, 10_000):
     take_into(grad, slot)
     if not torch.equal(slot, kept.float()) or grad.count_nonzero():
         findings.append(f"take of {{n}}")
-    for divisor in (None, 8.0):
+    for divisor in (None, 8.0, 8):
         part = (torch.randn(n, generator=generator) * 1e-3).to(torch.bfloat16).float()
         want = (part if divisor is None else part / divisor).to(torch.bfloat16)
         write_back(part, grad, divisor)
