@@ -22,6 +22,9 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
+# The key a padded collator sets where its host attention mask holds no padding, so the trainer can drop the mask
+# before the forward reads it on the device.
+UNPADDED_MARKER = "attention_mask_unpadded"
 # A script refuses before the model load and the collator again after it.
 _crossing_allowed_warned: set[tuple[str | None, str]] = set()
 
@@ -245,6 +248,12 @@ def segment_marker_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -
         kwargs["cu_seq_lens_q"] = kwargs["cu_seq_lens_k"] = cu_seq_lens
         kwargs["max_length_q"] = kwargs["max_length_k"] = int(cu_seq_lens.diff().max())
     return kwargs
+
+
+def unpadded_marker(batch: Mapping[str, Any]) -> dict[str, bool]:
+    """``{UNPADDED_MARKER: True}`` for a collated batch whose host ``attention_mask`` holds no padding, else empty."""
+    attention_mask = batch.get("attention_mask")
+    return {UNPADDED_MARKER: True} if attention_mask is not None and bool(attention_mask.all()) else {}
 
 
 def single_row_varlen_kwargs(batch: Mapping[str, Any]) -> dict[str, torch.Tensor | int]:

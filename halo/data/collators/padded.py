@@ -11,7 +11,7 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 from halo.data.completion_spans import mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template, warn_if_pad_equals_eos
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.models.segment_markers import single_row_varlen_kwargs
+from halo.models.segment_markers import single_row_varlen_kwargs, unpadded_marker
 
 
 class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
@@ -50,6 +50,7 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         )
         if self.emit_varlen_one_document:
             batch.update(single_row_varlen_kwargs(batch))
+        batch.update(unpadded_marker(batch))
         return batch
 
 
@@ -59,6 +60,7 @@ class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeli
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         batch = super().torch_call(examples)
         batch.update(single_row_varlen_kwargs(batch))
+        batch.update(unpadded_marker(batch))
         return batch
 
 

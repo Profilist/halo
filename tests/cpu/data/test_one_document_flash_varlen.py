@@ -130,7 +130,7 @@ def test_the_set_is_the_only_change_to_the_batch(completion_only, packing):
         _config("flash_attention_2"), completion_only=completion_only, packing=packing, emit_varlen_one_document=False
     ) or TRLDataCollatorForLanguageModeling(pad_token_id=PAD_ID)
     assert all(key in handed for key in VARLEN_KEYS)
-    assert _equal_batches(without_set(handed), bare([dict(row) for row in rows]))
+    assert _equal_batches(without_set(handed), without_set(bare([dict(row) for row in rows])))
 
 
 @pytest.mark.parametrize("pad_to_multiple_of", [None, 8])
