@@ -188,7 +188,8 @@ def test_the_run_setup_anchors_it_before_anything_can_compile():
         and isinstance(node.args[0], ast.Constant)
         and isinstance(node.args[0].value, str)
     }
-    assert _TRITON_VAR in anchored, f"configure_training_run anchors {sorted(anchored)}, not {_TRITON_VAR}"
+    missing = {_TRITON_VAR, "EP_JIT_CACHE_DIR", "QUACK_HOME"} - anchored
+    assert not missing, f"configure_training_run anchors {sorted(anchored)}, not {sorted(missing)}"
 
 
 if __name__ == "__main__":
