@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 # After the second-round plan settles, check world memory headroom every N steps (rank-uniform by step index) instead
 # of calling cuMemGetInfo + NCCL all-reduce + host sync on every step. 1 checks every step.
-RECOMPUTE_CHECK_INTERVAL = env_positive_int("HALO_RECOMPUTE_CHECK_INTERVAL", 8)
+RECOMPUTE_CHECK_INTERVAL = env_positive_int("HALO_RECOMPUTE_CHECK_INTERVAL", 4)
 
 _GIB = 2**30
 
