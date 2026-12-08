@@ -12,7 +12,12 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.causal_conv1d import MAX_WIDTH, causal_conv1d_backward, causal_conv1d_forward
+from halo.kernels.causal_conv1d import (
+    MAX_WIDTH,
+    causal_conv1d_backward,
+    causal_conv1d_forward,
+    warm_causal_conv1d_backward,
+)
 from halo.kernels.gated_rms_norm import is_dgate_in_own_rows
 from halo.kernels.mamba2_scan import (
     MAX_GRID_YZ,
@@ -153,8 +158,9 @@ class _ConvScan(torch.autograd.Function):
             conv_bias,
             True,
             dprojected[..., inner : inner + channels],
+            conv_weight.dtype,
         )
-        dconv_weight = dconv_weight.reshape(conv_weight.shape).to(conv_weight.dtype)
+        dconv_weight = dconv_weight.reshape(conv_weight.shape)
         dconv_bias = None if dconv_bias is None else dconv_bias.to(conv_bias.dtype)
         return dprojected, dconv_weight, dconv_bias, dA_log, dD, ddt_bias, None, None, None, None
 
@@ -229,7 +235,8 @@ def warm_mamba2_conv_scan(
     device: torch.device, dtype: torch.dtype, geometry: Mamba2Geometry, conv_width: int, conv_bias: bool
 ) -> None:
     """Compile every kernel :func:`mamba2_conv_scan` launches for one mixer computing in ``dtype``, forward and
-    backward, on a ragged two-chunk row, so no step compiles one. Rank-local."""
+    backward, on a ragged two-chunk row and the conv backward's binaries for longer rows, so no step compiles one.
+    Rank-local."""
     length = geometry.chunk + geometry.chunk // 2 + 1
     channels = geometry.conv_channels
     options = {"device": device, "requires_grad": True}
@@ -244,3 +251,4 @@ def warm_mamba2_conv_scan(
     scanned, gate, _ = mamba2_conv_scan(projected, *parameters, geometry)
     leaves = [projected] + [parameter for parameter in parameters if parameter is not None]
     torch.autograd.grad(scanned.float().sum() + gate.float().sum(), leaves)
+    warm_causal_conv1d_backward(device, dtype, channels, conv_width, conv_bias)
