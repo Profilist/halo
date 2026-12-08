@@ -1,9 +1,8 @@
 """Triton and Gluon kernels for a depthwise causal conv1d with bias and SiLU over channel-last rows, as Mamba-2's mixers
 apply it to their projected x, B and C: forward and backward. The Triton forward takes tiles; a Triton backward program
 walks a strip of rows of one block of channels and carries the previous rows in registers, so it takes each SiLU
-derivative once. On SM100/SM103 Gluon kernels do the same arithmetic in the same order on pairs of channels, in packed
-fp32 instructions, each thread streaming its rows through a cp.async ring. The weight and bias gradients are per-strip
-partials summed after, so a run is repeatable."""
+derivative once. On SM100/SM103 Gluon kernels do the same arithmetic in the same order, two channels per packed fp32
+instruction, streaming rows through cp.async rings. The weight and bias gradients are per-strip partials, summed after."""
 
 from __future__ import annotations
 
