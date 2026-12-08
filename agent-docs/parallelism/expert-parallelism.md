@@ -467,7 +467,9 @@ selected logits, through elementwise scores, so the reentrant recompute gates on
 own backward: no router GEMM, score, bias add or top-k over `[T, num_experts]`, the gradients bit-identical on the
 tensor cores. The expert-load counters still record the original pass only, as above. A family whose block adds the
 MoE output to its residual as the block's output (`_OUTPUT_IS_RESIDUAL_TERM`) returns the routed + shared sum as an
-unwritten tensor carrying the sum's backward (`output_sum`), and `install_output_projection` makes a linear an upstream
+unwritten tensor carrying the sum's backward (`output_sum`); Nemotron-H's block hands the layer its residual
+(`supports_block_residual`), so every pass sums the three as one `output_sum` with the bits of the two adds, and
+`install_output_projection` makes a linear an upstream
 forward calls graph-only in the same recompute: Nemotron-H installs it on the attention `o_proj`, the MLP's
 `down_proj` (its shared expert's) and the latent `fc2_latent_proj`. Under a LoRA adapter the base product is skipped
 and the adapter's own runs. `test_ep_router_replay.py`, `test_output_projection_recompute.py` and the whole tiny

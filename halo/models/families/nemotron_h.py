@@ -568,16 +568,24 @@ def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: 
     )
 
 
+def _sums_residual_in_mixer(block: nn.Module) -> bool:
+    """An MoE block whose EP layer takes the residual and returns the block's output, the residual, routed and shared
+    outputs summed in one pass."""
+    supports = getattr(block.mixer, "supports_block_residual", None)
+    return supports is not None and supports()
+
+
 def _patch_block() -> None:
     """Each block's pre-norm on its kernel, which takes the residual's gradient into its own backward pass, and the
     residual add as an output sum: the block's output is its checkpoint's, so a reentrant recompute leaves it
-    unwritten."""
+    unwritten. An EP MoE block's residual add joins its routed + shared sum on every forward."""
     block_cls = nemotron_modeling.NemotronHBlock
     original_forward = block_cls.forward
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states, cache=None, attention_mask=None, position_ids=None, use_cache=False, **kwargs):
-        if not _takes_residual_norm(self, hidden_states, kwargs):
+        residual_norm = _takes_residual_norm(self, hidden_states, kwargs)
+        if not (residual_norm or _sums_residual_in_mixer(self)):
             return original_forward(
                 self,
                 hidden_states,
@@ -587,7 +595,11 @@ def _patch_block() -> None:
                 use_cache=use_cache,
                 **kwargs,
             )
-        normed, residual = residual_rms_norm(hidden_states, self.norm.weight, self.norm.variance_epsilon)
+        if residual_norm:
+            normed, residual = residual_rms_norm(hidden_states, self.norm.weight, self.norm.variance_epsilon)
+        else:
+            # Upstream's norm, as its forward runs it.
+            residual, normed = hidden_states, self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
         if self.block_type == "linear_attention":
             mixed = self.mixer(normed, cache=cache, attention_mask=attention_mask, **kwargs)
         elif self.block_type == "full_attention":
@@ -599,6 +611,8 @@ def _patch_block() -> None:
                 use_cache=use_cache,
                 **kwargs,
             )
+        elif _sums_residual_in_mixer(self):
+            return self.mixer(normed, residual=residual)
         else:
             mixed = self.mixer(normed)
         return output_sum(residual, mixed)
