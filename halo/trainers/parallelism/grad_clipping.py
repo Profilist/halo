@@ -105,6 +105,12 @@ def stepped_param_ids(trainer, optimizer) -> set[int]:
     return ids
 
 
+def _spans_same_ranks(first: dist.ProcessGroup, second: dist.ProcessGroup) -> bool:
+    """Whether two groups hold the same ranks in the same order: FSDP2's full-world mesh takes the default group and
+    the EP dispatch group a split of it, two objects over one set of ranks."""
+    return first is second or dist.get_process_group_ranks(first) == dist.get_process_group_ranks(second)
+
+
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -235,7 +241,8 @@ class GradientClippingMixin:
             and ep_cfg is not None
             and ep_cfg.expert_tp_size <= 1
             and ep_cfg.dispatch_ep_group is not None
-            and fsdp_group is ep_cfg.dispatch_ep_group
+            and fsdp_group is not None
+            and _spans_same_ranks(fsdp_group, ep_cfg.dispatch_ep_group)
         )
         if fsdp_norm_sq is not None and not coalesced_fsdp_ep:
             dist.all_reduce(fsdp_norm_sq, op=dist.ReduceOp.SUM, group=fsdp_group)
@@ -249,7 +256,7 @@ class GradientClippingMixin:
                 # A power-of-two scale is exact, so this is the squared norm of the divided grads in the normal range.
                 expert_norm_sq = expert_norm_sq / expert_divisor**2
             if coalesced_fsdp_ep:
-                # Same process group tiles both buckets: sum locally first to issue one all-reduce instead of two.
+                # The same ranks tile both buckets: sum locally first to issue one all-reduce instead of two.
                 combined = fsdp_norm_sq + expert_norm_sq
                 dist.all_reduce(combined, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
                 total_norm_sq = total_norm_sq + combined
