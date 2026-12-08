@@ -544,12 +544,12 @@ class EPMoELayerBase(
         """COLLECTIVE over the dispatch group: whether ``ok`` holds on every rank."""
         return rank_consensus(ok, group=self.dispatcher.dispatch_group).all_ok
 
-    def _agree_graph_call(self, tokens: int, digest: Callable[[], int]) -> tuple[tuple, bool]:
+    def _agree_graph_call(self, tokens: int, digest: Callable[[], int] | None) -> tuple[tuple, bool]:
         """COLLECTIVE once per forward (the dispatch's agreement, carrying the first call's ``digest()``): what a
         capture holds, a change of which drops the graphs (the transport buffer, the expert-load counter, the expert
         placement table), and whether the call can replay, the same on every rank: a sync-free forward every rank runs
         at the same length and geometry. The receive bound needs no key, as equal hidden shapes at an equal length on
-        every rank fix it."""
+        every rank fix it. A block every rank refused passes no ``digest`` and never replays."""
         if getattr(self, BALANCING_BIASES_ATTR, None) is not None and self.expert_load_counter is None:
             # Made before any capture, so the graphs and the balancing callback count into the same tensor.
             self.expert_load_counter = torch.zeros(self.num_experts, device=self._resident_device())
@@ -564,7 +564,7 @@ class EPMoELayerBase(
                 "(calls that differ across ranks: the same tokens in another shape, a refusal on one rank; or a first "
                 "MoE layer outside the checkpoint, as a recompute plan unchecks it); logged once.",
             )
-        replayable = short and agreed.call_digest is not None
+        replayable = short and digest is not None and agreed.call_digest is not None
         if replayable and agreed.call_digest != digest():
             # Only the forward's first block all-reduces its digest; a later block's own differs on this rank and
             # perhaps on no other, and agreeing on it would take a collective its peers never enter.

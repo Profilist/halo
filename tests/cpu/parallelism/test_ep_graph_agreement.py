@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.deepep import backends as ep_backends
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.distributed.expert_parallel.deepep.dispatcher import AgreedDispatch
 from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
+from halo.models import checkpoint_graphs
 from halo.models.checkpoint_graphs import call_geometry_digest
 
 HIDDEN = 8
@@ -128,6 +129,48 @@ def test_a_layer_replays_only_its_forwards_agreed_call(monkeypatch):
     assert not _replayable(monkeypatch, agreed._replace(call_digest=None), 7)
     assert not _replayable(monkeypatch, agreed._replace(capacity=4096), 7), "a call past the budget replayed"
     assert not _replayable(monkeypatch, agreed._replace(tokens_uniform=False), 7)
+
+
+def test_a_block_every_rank_refused_runs_eagerly_beside_a_replayed_forward(monkeypatch):
+    """A block whose capture every rank refused together sends no digest: it runs eagerly instead of raising on a
+    digest of its own that differs from the forward's agreed one, and as a forward's first block it makes the forward
+    agree on no call, so no later block replays either."""
+    agreed = AgreedDispatch(buffer=object(), capacity=1024, tokens_uniform=True, call_digest=7)
+    _, replayable = ep_layer.EPMoELayerBase._agree_graph_call(
+        SimpleNamespace(
+            expert_load_counter=None,
+            top_k=2,
+            dispatcher=SimpleNamespace(agree_dispatch=lambda *a, **k: agreed),
+            _placement_counts=None,
+            _expert_table=None,
+        ),
+        1024,
+        None,
+    )
+    assert not replayable, "a refused block replayed"
+    unsent = _agree(monkeypatch, (1024, 1024), (None, 0))
+    assert not _replayable(monkeypatch, agreed._replace(call_digest=unsent.call_digest), 7)
+
+
+def test_a_refused_layers_prepare_sends_no_digest():
+    """The digest a layer's prepare hands its hooks: its call's while it may capture, none once its graphs are
+    refused."""
+    sent = []
+
+    def prepare(tokens: int, digest):
+        sent.append(digest)
+        return (), digest is not None
+
+    layer = torch.nn.Linear(HIDDEN, HIDDEN)
+    graphs = checkpoint_graphs._LayerGraphs(layer)
+    graphs.hooks, graphs.hooks_read = SimpleNamespace(prepare=prepare), True
+    function = functools.partial(lambda module, hidden: hidden, layer)
+    hidden = torch.zeros(1, 4, HIDDEN)
+    graphs.prepare(function, (hidden,), lambda: None)
+    assert callable(sent[-1]) and graphs.replayable, "a live layer sent no digest"
+    graphs.refused = True
+    graphs.prepare(function, (hidden,), lambda: None)
+    assert sent[-1] is None and not graphs.replayable, "a refused layer sent a digest"
 
 
 @pytest.mark.cpu
