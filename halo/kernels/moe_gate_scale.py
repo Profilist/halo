@@ -106,6 +106,40 @@ def _row_strided(t: torch.Tensor) -> torch.Tensor:
     return t if t.stride(-1) == 1 else t.contiguous()
 
 
+def _gate_scale_grads(
+    grad: torch.Tensor,
+    hidden: torch.Tensor,
+    weights: torch.Tensor | None,
+    rows: torch.Tensor | None,
+    relu_squared: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The activation's gradient and, with ``weights``, theirs in fp32, from one backward kernel."""
+    grad = _row_strided(grad)
+    n_rows, width = hidden.shape
+    grad_hidden = torch.empty((n_rows, width), device=hidden.device, dtype=hidden.dtype)
+    grad_weights = None if weights is None else torch.empty(n_rows, device=hidden.device, dtype=torch.float32)
+    any_pointer = hidden if weights is None else weights
+    if n_rows:
+        _gate_scale_bwd_kernel[(triton.cdiv(n_rows, _ROWS),)](
+            grad,
+            hidden,
+            any_pointer,
+            grad_hidden,
+            any_pointer if grad_weights is None else grad_weights,
+            any_pointer if rows is None else rows,
+            n_rows,
+            width,
+            hidden.stride(0),
+            grad.stride(0),
+            RELU_SQUARED=relu_squared,
+            HAS_WEIGHTS=weights is not None,
+            ROWS=_ROWS,
+            BLOCK_M=_BLOCK_M,
+            DEVICE_ROWS=rows is not None,
+        )
+    return grad_hidden, grad_weights
+
+
 class _GateScale(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -140,29 +174,7 @@ class _GateScale(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
         hidden, weights, rows = ctx.saved_tensors
-        grad = _row_strided(grad)
-        n_rows, width = hidden.shape
-        grad_hidden = torch.empty((n_rows, width), device=hidden.device, dtype=hidden.dtype)
-        grad_weights = None if weights is None else torch.empty(n_rows, device=hidden.device, dtype=torch.float32)
-        any_pointer = hidden if weights is None else weights
-        if n_rows:
-            _gate_scale_bwd_kernel[(triton.cdiv(n_rows, _ROWS),)](
-                grad,
-                hidden,
-                any_pointer,
-                grad_hidden,
-                any_pointer if grad_weights is None else grad_weights,
-                any_pointer if rows is None else rows,
-                n_rows,
-                width,
-                hidden.stride(0),
-                grad.stride(0),
-                RELU_SQUARED=ctx.relu_squared,
-                HAS_WEIGHTS=weights is not None,
-                ROWS=_ROWS,
-                BLOCK_M=_BLOCK_M,
-                DEVICE_ROWS=rows is not None,
-            )
+        grad_hidden, grad_weights = _gate_scale_grads(grad, hidden, weights, rows, ctx.relu_squared)
         return grad_hidden, None if weights is None else grad_weights.to(weights.dtype), None, None
 
 
@@ -183,6 +195,12 @@ def relu_squared(hidden: torch.Tensor) -> torch.Tensor:
     same bits both ways: the square in fp32, rounded once, and the backward torch's ``grad * 2 * relu(hidden)``
     masked where ``hidden <= 0``."""
     return _GateScale.apply(hidden, None, True, None)
+
+
+def relu_squared_grad(hidden: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+    """The gradient :func:`relu_squared`'s backward takes for ``grad`` at ``hidden``, both ``[rows, width]`` CUDA, bit for
+    bit, for a forward that computed ``relu(hidden)²`` in another kernel."""
+    return _gate_scale_grads(grad, hidden, None, None, True)[0]
 
 
 def warm_relu_squared(width: int, device: torch.device, dtype: torch.dtype) -> None:

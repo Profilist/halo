@@ -120,6 +120,41 @@ def _mxfp8_rows_kernel(
 
 
 @triton.jit(do_not_specialize=["S"])
+def _mxfp8_relu_squared_rows_kernel(
+    x_ptr,
+    x_stride,
+    act_ptr,
+    q_ptr,
+    sf_ptr,
+    S,
+    K,
+    rk,
+    STORE_ACT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    FMAX: tl.constexpr,
+):
+    """One program: ``BLOCK_M`` rows by one 128-column atom column of ``relu(x)²``, squared in fp32 and rounded once to
+    ``act``'s dtype as the relu² kernel rounds it, then those rounded values quantized as :func:`quantize_rows`
+    quantizes one dense group's rows; ``STORE_ACT`` also writes the rounded values."""
+    pid_k = tl.program_id(1)
+    s = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    valid = s < S
+    cols = pid_k * 128 + tl.arange(0, 128)
+    mask = valid[:, None] & (cols < K)[None, :]
+    h = tl.load(x_ptr + s[:, None] * x_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    # A comparison keeps NaN, which tl.maximum would turn into 0.
+    h = tl.where(h < 0, 0.0, h)
+    act = (h * h).to(act_ptr.dtype.element_ty)
+    if STORE_ACT:
+        tl.store(act_ptr + s[:, None] * K + cols[None, :], act, mask=mask)
+    blocks = tl.reshape(act.to(tl.float32), (BLOCK_M, 4, 32))
+    biased = _e8m0_biased(tl.max(tl.abs(blocks), axis=2), FMAX)
+    q = tl.reshape(_e4m3(blocks, biased[:, :, None], FMAX), (BLOCK_M, 128))
+    tl.store(q_ptr + s[:, None] * K + cols[None, :], q, mask=mask)
+    tl.store(sf_ptr + _atom_word(s // 128, rk, pid_k, s), _packed_scales(biased, pid_k, K), mask=valid)
+
+
+@triton.jit(do_not_specialize=["S"])
 def _mxfp8_dequant_kernel(q_ptr, packs_ptr, out_ptr, out_stride, S, K, rk, BLOCK_M: tl.constexpr):
     """One program: ``BLOCK_M`` rows by one 128-column atom column of ``out = q * 2^(e - 127)``, ``e`` the row's four
     packed scales of that column, in bf16, into rows ``out_stride`` wide whose columns past ``K`` are zero. Exact: an
@@ -239,6 +274,40 @@ def quantize_rows(
             num_warps=_NUM_WARPS,
         )
     return q, scales
+
+
+def quantize_relu_squared_rows(
+    x: torch.Tensor, *, activated: bool = True
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """``relu(x)²`` in ``x``'s dtype, as :func:`halo.kernels.moe_gate_scale.relu_squared` computes it, and its MXFP8 rows
+    with their dense scales, :func:`quantize_rows` of it bit for bit, from one read of ``x``: ``(activated, q,
+    scales)``, ``activated`` None unless asked for (a forward whose backward never reads it). ``x``: ``[R, K]``, unit
+    last stride, ``K % 32 == 0``."""
+    if x.stride(-1) != 1 or x.shape[-1] % MX_BLOCK:
+        raise ValueError(
+            f"quantize_relu_squared_rows takes [R, K] rows with a unit last stride and K % 32 == 0, got {x.shape}."
+        )
+    total, width = x.shape
+    act = torch.empty((total, width), dtype=x.dtype, device=x.device) if activated else None
+    q = torch.empty((total, width), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = varlen_scales(total, 1, width, x.device)
+    if total:
+        grid = (triton.cdiv(total, _ROWS_PER_PROGRAM), triton.cdiv(width, 128))
+        _mxfp8_relu_squared_rows_kernel[grid](
+            x,
+            x.stride(0),
+            x if act is None else act,
+            q,
+            scales.view(torch.int32),
+            total,
+            width,
+            scales.shape[2],
+            STORE_ACT=activated,
+            BLOCK_M=_ROWS_PER_PROGRAM,
+            FMAX=E4M3_MAX,
+            num_warps=_NUM_WARPS,
+        )
+    return act, q, scales
 
 
 def dequantize_rows(

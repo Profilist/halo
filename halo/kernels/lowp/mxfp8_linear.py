@@ -1,7 +1,8 @@
 """Bias-free linear layers on MXFP8 operands through cuBLASLt's block-scaled ``torch._scaled_mm``: the product and the
 input gradient quantize both operands along their contraction axis (:mod:`halo.kernels.lowp.blocked_mxfp8`, whose
 blocked scales are cuBLASLt's swizzled layout), the weight gradient stays bf16, and the weight is quantized from its
-bf16 copy at each use. The input-gradient-only variant keeps the product bf16."""
+bf16 copy at each use. The input-gradient-only variant keeps the product bf16; the relu² variant takes the activation
+into the product's row quantize."""
 
 from __future__ import annotations
 
@@ -11,7 +12,8 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.lowp.blocked_mxfp8 import MX_BLOCK, quantize_rows, quantize_weights
+from halo.kernels.lowp.blocked_mxfp8 import MX_BLOCK, quantize_relu_squared_rows, quantize_rows, quantize_weights
+from halo.kernels.moe_gate_scale import relu_squared_grad
 
 # cuBLASLt's FP8 GEMMs take operand extents in multiples of 16; MX blocks take the contraction axes in 32.
 _ROW_MULTIPLE = 16
@@ -84,6 +86,51 @@ def mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return _MXFP8Linear.apply(x, weight)
 
 
+def _relu_squared_product(
+    hidden: torch.Tensor, weight: torch.Tensor, activated: bool
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """``relu(hidden)² @ weight.T`` on MXFP8 operands whose row quantize squares the activation in the same pass, with
+    the bf16 activation (None unless ``activated``) and ``hidden``'s rows as that pass read them: ``(act, rows, out)``."""
+    flat = hidden.reshape(-1, hidden.shape[-1])
+    if flat.stride(-1) != 1:
+        flat = flat.contiguous()
+    act, rows, rows_scales = quantize_relu_squared_rows(flat, activated=activated)
+    b, b_scales = product_operand(weight)
+    out = torch._scaled_mm(rows, b, rows_scales.view(-1), b_scales, out_dtype=hidden.dtype)
+    return act, flat, out.view(*hidden.shape[:-1], weight.shape[0])
+
+
+class _ReluSquaredMXFP8Linear(torch.autograd.Function):
+    """``relu(h)² @ weight.T`` on MXFP8 operands with relu² taken into the product's row quantize; its gradients those of
+    the relu² kernel then :class:`_MXFP8Linear`, bit for bit."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight):
+        act, flat, out = _relu_squared_product(hidden, weight, activated=True)
+        ctx.save_for_backward(flat, act, weight)
+        ctx.hidden_shape = hidden.shape
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        flat, act, weight = ctx.saved_tensors
+        grad = grad.reshape(-1, grad.shape[-1]).contiguous()
+        grad_hidden = None
+        if ctx.needs_input_grad[0]:
+            grad_hidden = relu_squared_grad(flat, mxfp8_input_grad(grad, weight)).view(ctx.hidden_shape)
+        grad_weight = grad.t().mm(act) if ctx.needs_input_grad[1] else None
+        return grad_hidden, grad_weight
+
+
+def relu_squared_mxfp8_linear(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``relu(hidden)² @ weight.T`` over ``hidden``'s last axis, the relu² kernel then :func:`mxfp8_linear` bit for bit,
+    with relu² squared in the product's row quantize: one pass over ``hidden`` writes the MXFP8 rows and, only where
+    autograd records the call, the bf16 activation the weight gradient reads."""
+    if torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad):
+        return _ReluSquaredMXFP8Linear.apply(hidden, weight)
+    return _relu_squared_product(hidden, weight, activated=False)[2]
+
+
 class LinearKernels(NamedTuple):
     """How a bias-free projection multiplies: ``product(x, weight)``, differentiable, and ``input_grad(grad, weight)``
     for a backward that rebuilds the product's gradient itself (a replayed or graph-only projection)."""
@@ -122,3 +169,18 @@ def warm_mxfp8_linear(device: torch.device, shapes: set[tuple[int, int]]) -> Non
             continue
         out = mxfp8_linear(x, weight)
         torch.autograd.grad(out, (x, weight), torch.zeros_like(out))
+
+
+def warm_relu_squared_mxfp8_linear(device: torch.device, shapes: set[tuple[int, int]]) -> None:
+    """Compile what :func:`relu_squared_mxfp8_linear` launches, with and without autograd recording, and load its
+    GEMMs, for each ``(out_features, in_features)`` of ``shapes`` :func:`supports_mxfp8_linear` takes on ``device``, so
+    no step compiles one. Call with grad on."""
+    for out_features, in_features in sorted(shapes):
+        hidden = torch.zeros(_ROW_MULTIPLE * 8, in_features, device=device, dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.zeros(out_features, in_features, device=device, dtype=torch.bfloat16, requires_grad=True)
+        if not supports_mxfp8_linear(hidden, weight):
+            continue
+        out = relu_squared_mxfp8_linear(hidden, weight)
+        torch.autograd.grad(out, (hidden, weight), torch.zeros_like(out))
+        with torch.no_grad():
+            relu_squared_mxfp8_linear(hidden, weight)
