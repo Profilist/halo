@@ -522,6 +522,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_nemotron_attention_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
+    "kernels/test_nemotron_fused_qkv.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
     # 1800s: FA4 JIT-compiles the head_dim-256 forward and backward per shape and layout, dense and varlen.
     "kernels/test_fa4_hd256_strided_inputs.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "qwen3", "glm4"), timeout=1800
@@ -1100,6 +1101,9 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
     "parallelism/ep/test_ep_fsdp_forward_prefetch.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
+    "parallelism/ep/test_ep_fsdp_opt_overlap.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
     "parallelism/ep/test_ep_fsdp_moe_units.py": TestSpec(
@@ -3245,6 +3249,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "optimizers/bench_muon_qwen3_5.py",
     "profiling/bench_ep_arena_headroom.py",
     "profiling/bench_ep_buffer_backends.py",
+    "profiling/bench_ep_combine_weights.py",
     "profiling/benchmark_attention_implementations.py",
     "profiling/benchmark_attention_scaling.py",
     "profiling/benchmark_collators.py",
