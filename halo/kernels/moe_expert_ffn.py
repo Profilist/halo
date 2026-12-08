@@ -405,6 +405,7 @@ class _ExpertFFN(torch.autograd.Function):
         preact,
         kept,
         mxfp8,
+        valid_rows,
     ):
         configs = _configs(x.device)
         if preact is None:
@@ -415,11 +416,17 @@ class _ExpertFFN(torch.autograd.Function):
         if kept is not None:
             kept["preact"] = preact
         ctx.save_for_backward(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, preact)
-        ctx.activation, ctx.configs, ctx.out_width, ctx.mxfp8 = activation, configs, out_width, mxfp8
+        ctx.activation, ctx.configs, ctx.out_width, ctx.mxfp8, ctx.valid_rows = (
+            activation,
+            configs,
+            out_width,
+            mxfp8,
+            valid_rows,
+        )
         if output_unused:
             return x.new_empty((inv_map.shape[0], down_w.shape[-1]))
         expert_out = _down_projection(postact, down_w, cu_seqlens, configs, mxfp8=mxfp8)
-        return gather_reduce_rows(expert_out, inv_map, weights, out_width=out_width)
+        return gather_reduce_rows(expert_out, inv_map, weights, out_width=out_width, valid_rows=valid_rows)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -450,9 +457,9 @@ class _ExpertFFN(torch.autograd.Function):
         grad_x = None
         if ctx.needs_input_grad[0]:
             grad_rows = _input_grad_rows(grad_preact, up_w, cu_seqlens, configs, mxfp8=ctx.mxfp8)
-            grad_x = gather_reduce_rows(grad_rows, inv_map, out_width=ctx.out_width)
+            grad_x = gather_reduce_rows(grad_rows, inv_map, out_width=ctx.out_width, valid_rows=ctx.valid_rows)
         grad_w = grad_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
-        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None, None, None, None
+        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None, None, None, None, None
 
 
 def expert_ffn(
@@ -470,6 +477,7 @@ def expert_ffn(
     preact: torch.Tensor | None = None,
     kept: dict | None = None,
     mxfp8: bool = False,
+    valid_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``out[t] = sum_j w[j] * act(x[t] @ up_w[e_j]) @ down_w[e_j]`` over the sorted slots ``j = inv_map[t, :]`` of
     received row ``t``. ``sorted_token_idx``/``weights`` are the slots' rows and routing weights sorted by expert,
@@ -485,7 +493,20 @@ def expert_ffn(
     a_idx = sorted_token_idx.to(torch.int32)
     cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
     return _ExpertFFN.apply(
-        x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width, preact, kept, mxfp8
+        x,
+        weights,
+        up_w,
+        down_w,
+        a_idx,
+        cu_seqlens,
+        inv_map,
+        activation,
+        output_unused,
+        out_width,
+        preact,
+        kept,
+        mxfp8,
+        valid_rows,
     )
 
 
@@ -529,3 +550,8 @@ def warm_expert_ffn(
             mxfp8=precision,
         )
         torch.autograd.grad(out, (x, weights, up_w, down_w), torch.zeros_like(out))
+    # The gather-reduce of a sync-free receive, which skips the rows past its count: forward weighted, backward not.
+    valid_rows = torch.tensor([num_groups], dtype=torch.int32, device=device)
+    expert_rows = torch.zeros((num_groups, hidden), device=device, dtype=torch.bfloat16)
+    gather_reduce_rows(expert_rows, inv_map, weights.detach(), out_width=out_width, valid_rows=valid_rows)
+    gather_reduce_rows(expert_rows, inv_map, out_width=out_width, valid_rows=valid_rows)

@@ -142,7 +142,7 @@ def _mlp_block(device) -> torch.nn.Module:
 
 
 def test_the_patched_block_takes_the_kernel(device) -> None:
-    """Past the token floor the block takes the kernel, at it upstream's norm; under a scoped reentrant checkpoint
+    """From the token floor the block takes the kernel, below it upstream's norm; under a scoped reentrant checkpoint
     the output and every gradient match upstream's block within its rounding."""
     apply_nemotron_h_patches()
     block = _mlp_block(device)
@@ -154,9 +154,9 @@ def test_the_patched_block_takes_the_kernel(device) -> None:
 
     floor = nemotron_h._RESIDUAL_NORM_MIN_TOKENS
     with patch.object(nemotron_h, "residual_rms_norm", spy):
-        for length in (floor, floor + 1):
+        for length in (floor - 1, floor):
             block(torch.randn(1, length, 512, device=device, dtype=torch.bfloat16))
-    assert calls == [floor + 1], f"the kernel took rows of {calls}: one call, past the floor"
+    assert calls == [floor], f"the kernel took rows of {calls}: one call, at the floor"
 
     generator = torch.Generator(device=device).manual_seed(_SEED)
     x = torch.randn(1, floor + 77, 512, generator=generator, device=device).bfloat16()
