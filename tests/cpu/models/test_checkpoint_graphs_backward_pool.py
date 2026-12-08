@@ -69,5 +69,22 @@ def test_refilling_static_buffers_leaves_their_versions():
     assert (large._version, small._version) == versions and large.detach().min() == 1 and small.detach().min() == 1
 
 
+def test_disjoint_views_keep_their_place_and_overlaps_are_copied():
+    """The conv's weight and bias gradients are disjoint views of one sum: both kept in place (a copy would put a memcpy
+    node in the backward graph); one tensor returned twice, a gradient on the output gradient's slot, and views that
+    overlap are copied."""
+    output_gradient = torch.zeros(4, 6)
+    sums = torch.zeros(5, 6)
+    weight, bias = sums[:4].t().reshape(6, 1, 4), sums[4]
+    owned = checkpoint_graphs._own_bytes((None, weight, bias), output_gradient)
+    assert owned[0] is None and owned[1] is weight and owned[2] is bias
+    twice, first, overlapping = torch.zeros(3), sums[1:3], sums[2:4]
+    owned = checkpoint_graphs._own_bytes((twice, twice, output_gradient, first, overlapping), output_gradient)
+    assert owned[0] is twice and owned[3] is first
+    for copy, source in zip((owned[1], owned[2], owned[4]), (twice, output_gradient, overlapping), strict=True):
+        assert copy is not source and copy.untyped_storage().data_ptr() != source.untyped_storage().data_ptr()
+        assert torch.equal(copy, source)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

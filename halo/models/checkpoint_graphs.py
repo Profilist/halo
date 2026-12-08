@@ -235,6 +235,30 @@ def _recompute_free_pool(device: torch.device) -> _PoolGeneration:
     return generation
 
 
+def _own_bytes(gradients: tuple, output_gradient: torch.Tensor) -> list:
+    """``gradients`` with each one whose bytes overlap the output gradient's slot, which each replay refills, or an
+    earlier gradient's copied, so no two parameters take the same bytes. Disjoint views of one storage (the conv's weight
+    and bias gradients, rows of one sum) keep their place: a copy there would only add a memcpy node."""
+    spans = [_byte_span(output_gradient)]
+    owned = []
+    for gradient in gradients:
+        if gradient is not None:
+            span = _byte_span(gradient)
+            if any(span[0] == other[0] and span[1] < other[2] and other[1] < span[2] for other in spans):
+                gradient = gradient.clone()
+                span = _byte_span(gradient)
+            spans.append(span)
+        owned.append(gradient)
+    return owned
+
+
+def _byte_span(tensor: torch.Tensor) -> tuple[int, int, int]:
+    """``(storage, first byte, past the last byte)`` a tensor's elements cover, its strides' whole reach."""
+    reach = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True)) + 1
+    start = tensor.data_ptr()
+    return tensor.untyped_storage().data_ptr(), start, start + reach * tensor.element_size() * (tensor.numel() > 0)
+
+
 def _copy_into(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
     """Each ``(buffer, source)``: a large source copied alone, the small ones in one foreach copy per dtype, as one of
     mixed dtypes copies each tensor apart. Through ``.data``, so no buffer's version moves: each call refills the
@@ -516,16 +540,7 @@ class _CapturedLayer:
                 _collector_paused(),
                 torch.cuda.graph(graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"),
             ):
-                gradients = []
-                # A gradient on the output gradient's slot, which each replay refills, or on another's storage is
-                # copied, so each parameter takes a storage of its own.
-                seen = {self.output_gradient.untyped_storage().data_ptr()}
-                for gradient in self._backward(self.held_output):
-                    if gradient is not None and gradient.untyped_storage().data_ptr() in seen:
-                        gradient = gradient.clone()
-                    if gradient is not None:
-                        seen.add(gradient.untyped_storage().data_ptr())
-                    gradients.append(gradient)
+                gradients = _own_bytes(self._backward(self.held_output), self.output_gradient)
             captured = True
         except RuntimeError as error:
             if self.agree is None and not gpu_fallback.FALL_BACK:
