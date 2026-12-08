@@ -59,5 +59,15 @@ def test_static_buffers_take_large_sources_alone_and_small_ones_by_dtype(monkeyp
     assert small[0].sum() == 0, "a small source copied outside the foreach copies"
 
 
+def test_refilling_static_buffers_leaves_their_versions():
+    """A replay's refill must not move the versions autograd saved at the forward's capture: the backward capture walks
+    that graph at the layer's first backward, after the call's own refill (a parameter copied in, without FSDP2)."""
+    large = torch.zeros(checkpoint_graphs._MEMCPY_NUMEL, requires_grad=True)
+    small = torch.zeros(3, requires_grad=True)
+    versions = (large._version, small._version)
+    checkpoint_graphs._copy_into([(large, torch.ones_like(large)), (small, torch.ones_like(small))])
+    assert (large._version, small._version) == versions and large.detach().min() == 1 and small.detach().min() == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -237,9 +237,12 @@ def _recompute_free_pool(device: torch.device) -> _PoolGeneration:
 
 def _copy_into(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
     """Each ``(buffer, source)``: a large source copied alone, the small ones in one foreach copy per dtype, as one of
-    mixed dtypes copies each tensor apart."""
+    mixed dtypes copies each tensor apart. Through ``.data``, so no buffer's version moves: each call refills the
+    static buffers by design, and the held forward's autograd graph, which the backward capture walks at the layer's
+    first backward, saved the parameters' copies when it was captured."""
     small: dict[torch.dtype, list] = {}
     for buffer, source in pairs:
+        buffer = buffer.data
         if buffer.numel() >= _MEMCPY_NUMEL:
             buffer.copy_(source)
         else:
