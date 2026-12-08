@@ -412,6 +412,7 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
         output,
         discards_saved=_is_saved_state_discarded(projected, *parameters),
         states=keep.kept,
+        time_states=keep.timed,
     )
     if keep.kept is None:
         # The walk's MMAs: per chunk and head, the state's head_dim x state values over the chunk's steps.

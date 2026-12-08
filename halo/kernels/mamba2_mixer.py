@@ -5,6 +5,8 @@ steps', so no split is joined back and no strided view is copied."""
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -100,7 +102,20 @@ def _scan_views(rows: torch.Tensor, geometry: Mamba2Geometry) -> tuple[torch.Ten
 
 class _ConvScan(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, projected, conv_weight, conv_bias, A_log, D, dt_bias, output, states, geometry, discards_saved):
+    def forward(
+        ctx,
+        projected,
+        conv_weight,
+        conv_bias,
+        A_log,
+        D,
+        dt_bias,
+        output,
+        states,
+        time_states,
+        geometry,
+        discards_saved,
+    ):
         batch, length, _ = projected.shape
         inner, channels = geometry.inner, geometry.conv_channels
         conv_out = torch.empty(batch, length, channels, device=projected.device, dtype=projected.dtype)
@@ -111,7 +126,7 @@ class _ConvScan(torch.autograd.Function):
         dt = projected[..., inner + channels :]
         y, final, saved = chunk_scan_forward(
             x, dt, A_log, B, C, D, dt_bias, None, geometry.chunk, True, geometry.dt_limit, output, log_a=True,
-            discards_saved=discards_saved, states=states,
+            discards_saved=discards_saved, states=states, time_states=time_states,
         )  # fmt: skip
         ctx.save_for_backward(projected, conv_out, conv_weight, conv_bias, A_log, D, dt_bias, *saved)
         ctx.geometry = geometry
@@ -157,7 +172,7 @@ class _ConvScan(torch.autograd.Function):
         )
         dconv_weight = dconv_weight.reshape(conv_weight.shape).to(conv_weight.dtype)
         dconv_bias = None if dconv_bias is None else dconv_bias.to(conv_bias.dtype)
-        return dprojected, dconv_weight, dconv_bias, dA_log, dD, ddt_bias, None, None, None, None
+        return dprojected, dconv_weight, dconv_bias, dA_log, dD, ddt_bias, None, None, None, None, None
 
 
 def supports_mamba2_conv_scan(
@@ -183,6 +198,7 @@ def mamba2_conv_scan(
     output: torch.Tensor | None = None,
     discards_saved: bool = False,
     states: ChunkStates | None = None,
+    time_states: Callable[[], contextlib.AbstractContextManager] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, ChunkStates]:
     """From the contiguous projection ``[batch, length, gate | x | B | C | dt]``: ``silu(conv(x, B, C))``, then the
     chunked scan with softplussed, clamped time steps from no entering state and ``A = -exp(A_log)`` in fp32, as
@@ -192,7 +208,8 @@ def mamba2_conv_scan(
     first pass's output of the same inputs, in its place, the gate ``[batch, length, heads * head_dim]``, a view of the
     projection whose gradient the backward writes beside the others, and the scan's chunk states, or ``states``, a
     pass's of the same inputs, which the scan then takes in place of computing them. ``discards_saved`` says this
-    pass's saved state is discarded, as :func:`mamba2_chunk_scan` takes it. Raises on a layout or geometry
+    pass's saved state is discarded, as :func:`mamba2_chunk_scan` takes it. ``time_states`` times the chunk states'
+    computation where they are computed (a recompute keep's ``timed``). Raises on a layout or geometry
     :func:`supports_mamba2_conv_scan` refuses."""
     batch, length, width = projected.shape
     channels = geometry.conv_channels
@@ -222,7 +239,9 @@ def mamba2_conv_scan(
     parameters = [
         None if value is None else value.contiguous() for value in (conv_weight, conv_bias, A_log, D, dt_bias)
     ]
-    scanned, gate, entering, final = _ConvScan.apply(projected, *parameters, output, states, geometry, discards_saved)
+    scanned, gate, entering, final = _ConvScan.apply(
+        projected, *parameters, output, states, time_states, geometry, discards_saved
+    )
     return scanned, gate, ChunkStates(entering, final)
 
 

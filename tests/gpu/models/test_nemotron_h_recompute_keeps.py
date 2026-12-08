@@ -4,7 +4,7 @@ checkpoint with CUDA graphs off: a keeping layer's recompute takes the first pas
 output and log-sum-exp through the dense entry point (the FA4 forward runs once a step, not twice), the varlen one a
 batch-1 row takes running its forward again, a Mamba layer's ``states`` unit its scan's chunk states (the state walk
 runs once a step), and the loss and every gradient are bit for bit the full recompute's, as two full-recompute runs
-are of each other."""
+are of each other. A measured recompute times every keep's rebuild, the states unit's chunk states among them."""
 
 import contextlib
 import os
@@ -188,9 +188,8 @@ def run(ctx):
         "the_varlen_keeps_are_bit_for_bit": _same(both_varlen, full_varlen),
         "the_mlp_keep_replays_its_up_projection": mlp["counts"] == {**dense, "mamba_replays": 1},
         "the_mlp_keep_is_bit_for_bit": _same(mlp, full),
-        # The states unit's rebuild runs inside the scan and is priced by its FLOPs instead.
         "a_measured_recompute_times_each_timed_keep": all(
-            measured["timed"][entry] > 0 for entry in ("0", "1", "2.mlp_up_projection")
+            measured["timed"][entry] > 0 for entry in ("0", "1", "0.states", "2.mlp_up_projection")
         ),
         "timing_the_rebuilds_changes_no_bit": _same(measured, full),
     }

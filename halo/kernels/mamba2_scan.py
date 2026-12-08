@@ -6,6 +6,8 @@ of the register-operand races Triton 3.6 has with pipelined dots (the Gluon stat
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -1126,6 +1128,7 @@ def chunk_scan_forward(
     log_a: bool = False,
     discards_saved: bool = False,
     states: ChunkStates | None = None,
+    time_states: Callable[[], contextlib.AbstractContextManager] | None = None,
 ):
     """The scan's kernels on prepared inputs (any row stride, contiguous last axes, batch rows that merge; ``A``, or
     ``A_log`` where ``log_a``, ``D``, ``dt_bias`` and the entering state read in fp32). Returns the output, or ``output``
@@ -1167,21 +1170,26 @@ def chunk_scan_forward(
                 "for the same inputs."
             )
         states, final = states
-    elif uses_state_walk(x, B):
-        states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
     else:
-        states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
-        _chunk_state_fwd_kernel[(heads, chunks, batch)](
-            x, B, state_scale, states, length, chunks, heads, x.stride(1), x.stride(2), B.stride(1), B.stride(2),
-            HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-            BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
-        )  # fmt: skip
-        final = torch.empty(batch, heads, head_dim, state, **fp32)
-        size = head_dim * state
-        _state_passing_fwd_kernel[(triton.cdiv(size, tiles.passing_block), heads, batch)](
-            states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size, BLOCK=tiles.passing_block,
-            HAS_INITIAL=initial_states is not None, num_warps=tiles.passing_warps, num_stages=1,
-        )  # fmt: skip
+        # ``time_states``: a recompute's timer around the chunk states it rebuilds (a keep's ``timed``), so a plan
+        # prices holding them by what computing them costs.
+        with time_states() if time_states is not None else contextlib.nullcontext():
+            if uses_state_walk(x, B):
+                states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
+            else:
+                states = torch.empty(batch, chunks, heads, head_dim, state, **fp32)
+                _chunk_state_fwd_kernel[(heads, chunks, batch)](
+                    x, B, state_scale, states, length, chunks, heads, x.stride(1), x.stride(2), B.stride(1),
+                    B.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
+                    BLOCK_P=block_p, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+                )  # fmt: skip
+                final = torch.empty(batch, heads, head_dim, state, **fp32)
+                size = head_dim * state
+                _state_passing_fwd_kernel[(triton.cdiv(size, tiles.passing_block), heads, batch)](
+                    states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size,
+                    BLOCK=tiles.passing_block, HAS_INITIAL=initial_states is not None, num_warps=tiles.passing_warps,
+                    num_stages=1,
+                )  # fmt: skip
     group_forward = output is None and uses_chunk_group_states(x, B, chunk, states)
     # The Triton output, dx and dCB kernels read C·Bᵀ; the group forward and the fused backward compute their own.
     output_reads_cb = output is None and not group_forward
