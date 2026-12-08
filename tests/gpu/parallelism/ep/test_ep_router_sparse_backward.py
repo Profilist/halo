@@ -5,9 +5,9 @@ path the layer took unchecked before, the indices, gate weights and weight gradi
 is at least as close to fp64; with ``HALO_EP_ROUTER_SPARSE_GRAD`` off it is the dense path's bit for bit. The
 selection's product under no_grad, which skips the autograd function, and the expert-load count added into its counter
 (one histogram kernel on CUDA) keep the bits of the function's product and of counting apart. The dispatch's gradient,
-a strided view of the wire rows, sums into the input gradient inside the gather's kernel with the bits of autograd's add
-(``HALO_EP_ROUTER_DISPATCH_GRAD_SUM``), at the test's width and at Lightning's 49,152 x 2,688, where the two backwards
-are timed."""
+a strided view of the wire rows, and the shared expert's sum into the input gradient inside the gather's kernel with the
+bits of autograd's adds (``HALO_EP_ROUTER_DISPATCH_GRAD_SUM``), at the test's width and at Lightning's 49,152 x 2,688,
+where the backwards are timed."""
 
 import torch
 from torch import nn
@@ -138,38 +138,73 @@ def test_the_load_count_in_place_keeps_the_counted_apart_bits() -> None:
     assert torch.equal(counters[True], counters[False]), "the in-place count left the counted-apart bits"
 
 
-def _summed(layer, flat, grad, dispatch_grad):
-    """``(input gradient, router weight gradient)`` with the dispatch's gradient arriving beside the gate weights'."""
+def _summed(layer, flat, grad, dispatch_grad, shared_grad=None):
+    """``(input gradient, router weight gradient)`` with the dispatch's gradient arriving beside the gate weights', and
+    the shared expert's where given: on the replay's view, or with the knob off on the block input that the layer's
+    flattened view reads, as the layer's shared expert reads it."""
     layer.gate.weight.grad = None
     x = flat.detach().requires_grad_(True)
-    _, weights, dispatched = layer._route_for_dispatch(x)
-    torch.autograd.backward((weights, dispatched), (grad, dispatch_grad))
+    _, weights, dispatched, shared = layer._route_for_dispatch(x.view_as(x))
+    outputs, grads = [weights, dispatched], [grad, dispatch_grad]
+    if shared_grad is not None:
+        outputs.append(x if shared is None else shared)
+        grads.append(shared_grad)
+    torch.autograd.backward(outputs, grads)
     return x.grad, layer.gate.weight.grad
 
 
-def test_the_dispatch_gradient_sums_in_the_gather_kernel() -> None:
-    layer, flat, grad = _case()
-    generator = torch.Generator(device="cuda").manual_seed(2)
-    wire = torch.randn(TOKENS, CONFIG["hidden_size"] + 128, generator=generator, device="cuda").to(torch.bfloat16)
-    dispatch_grad = wire[:, : CONFIG["hidden_size"]]
+def _gather_adds(run) -> tuple[list, tuple]:
+    """What each input-gradient gather of ``run()`` took to add, and ``run()``'s result."""
     adds = []
     gather = fp32_matmul._column_rows_grad
 
     def spied(*args):
-        adds.append(len(args) > 4 and args[4] is not None and args[4].stride() == dispatch_grad.stride())
+        adds.append(tuple(args[4]) if len(args) > 4 else ())
         return gather(*args)
 
     fp32_matmul._column_rows_grad = spied
     try:
-        fused = _summed(layer, flat, grad, dispatch_grad)
+        result = run()
     finally:
         fp32_matmul._column_rows_grad = gather
-    assert adds == [True], "the gather did not take the dispatch's strided gradient"
+    return adds, result
+
+
+def _unsummed(run):
     shared_experts_layer.DISPATCH_GRAD_SUM = False
     try:
-        added = _summed(layer, flat, grad, dispatch_grad)
+        return run()
     finally:
         shared_experts_layer.DISPATCH_GRAD_SUM = True
+
+
+def _wire_grads(seed: int):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    wire = torch.randn(TOKENS, CONFIG["hidden_size"] + 128, generator=generator, device="cuda").to(torch.bfloat16)
+    shared = torch.randn(TOKENS, CONFIG["hidden_size"], generator=generator, device="cuda").to(torch.bfloat16)
+    return wire[:, : CONFIG["hidden_size"]], shared
+
+
+def test_the_dispatch_gradient_sums_in_the_gather_kernel() -> None:
+    layer, flat, grad = _case()
+    dispatch_grad, _ = _wire_grads(2)
+    adds, fused = _gather_adds(lambda: _summed(layer, flat, grad, dispatch_grad))
+    assert len(adds) == 1 and adds[0][0].stride() == dispatch_grad.stride() and adds[0][1] is None, (
+        "the gather did not take the dispatch's strided gradient alone"
+    )
+    added = _unsummed(lambda: _summed(layer, flat, grad, dispatch_grad))
+    for got, want in zip(fused, added, strict=True):
+        assert torch.equal(got, want), "the summed gradient left autograd's bits"
+
+
+def test_the_shared_gradient_sums_in_the_gather_kernel() -> None:
+    layer, flat, grad = _case()
+    dispatch_grad, shared_grad = _wire_grads(4)
+    adds, fused = _gather_adds(lambda: _summed(layer, flat, grad, dispatch_grad, shared_grad))
+    assert len(adds) == 1 and adds[0][0].stride() == dispatch_grad.stride() and adds[0][1].is_contiguous(), (
+        "the gather did not take both readers' gradients"
+    )
+    added = _unsummed(lambda: _summed(layer, flat, grad, dispatch_grad, shared_grad))
     for got, want in zip(fused, added, strict=True):
         assert torch.equal(got, want), "the summed gradient left autograd's bits"
 
@@ -184,6 +219,7 @@ def _bench_lightning_width(checks: dict, metrics: dict) -> None:
     values, columns = torch.randn(tokens, experts, generator=generator, device="cuda").topk(top_k, dim=1)
     grad = torch.randn(tokens, top_k, generator=generator, device="cuda") * 1e-2
     dispatch_grad = torch.randn(tokens, width + 128, generator=generator, device="cuda").to(torch.bfloat16)[:, :width]
+    shared_grad = torch.randn(tokens, width, generator=generator, device="cuda").to(torch.bfloat16)
 
     def fused():
         through, replayed = fp32_matmul.replayed_linear_fp32_columns(x, weight, columns, values, True)
@@ -194,8 +230,25 @@ def _bench_lightning_width(checks: dict, metrics: dict) -> None:
         grad_x, grad_weight = torch.autograd.grad(replayed, (x, weight), grad)
         return dispatch_grad + grad_x, grad_weight
 
+    def fused_shared():
+        dispatched, shared, replayed = fp32_matmul.replayed_linear_fp32_columns(x, weight, columns, values, 2)
+        return torch.autograd.grad((replayed, dispatched, shared), (x, weight), (grad, dispatch_grad, shared_grad))
+
+    def added_shared():
+        through, replayed = fp32_matmul.replayed_linear_fp32_columns(x, weight, columns, values, True)
+        grad_x, grad_weight = torch.autograd.grad((replayed, through), (x, weight), (grad, dispatch_grad))
+        return shared_grad + grad_x, grad_weight
+
     checks["lightning_width_bitwise"] = all(torch.equal(a, b) for a, b in zip(fused(), added(), strict=True))
-    for name, step in (("fused", fused), ("added", added)):
+    checks["lightning_width_shared_bitwise"] = all(
+        torch.equal(a, b) for a, b in zip(fused_shared(), added_shared(), strict=True)
+    )
+    for name, step in (
+        ("fused", fused),
+        ("added", added),
+        ("fused_shared", fused_shared),
+        ("added_shared", added_shared),
+    ):
         step()
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         start.record()
@@ -216,6 +269,9 @@ def run(ctx) -> dict:
     record_check(checks, "load_count_in_place", test_the_load_count_in_place_keeps_the_counted_apart_bits)
     record_check(
         checks, "dispatch_gradient_sums_in_the_gather_kernel", test_the_dispatch_gradient_sums_in_the_gather_kernel
+    )
+    record_check(
+        checks, "shared_gradient_sums_in_the_gather_kernel", test_the_shared_gradient_sums_in_the_gather_kernel
     )
     _bench_lightning_width(checks, metrics)
     return {"checks": checks, "metrics": metrics}

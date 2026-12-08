@@ -71,7 +71,7 @@ def _ops(monkeypatch, *, spans_domains: bool = False, override: int = 0, hidden:
     backend.ensure(256, TOP_K, deterministic=False)
     x = torch.zeros(4, hidden)
     *_, handle, _ = backend.dispatch_forward(x, None, None)
-    backend.combine_forward(x, None, handle)
+    backend.combine_forward(x, handle)
     backend.combine_backward(x, handle)
     backend.dispatch_backward(x, None, handle)
     ops: dict[str, list[int]] = {}
