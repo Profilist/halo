@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The causal-LM fused loss takes the label count its forward started copying before the backbone: the host returns
 from the loss while the GPU still runs the backbone, where a read of the device count would wait for it, and the
-loss, token accuracy and gradients are the device read's bit for bit, over one chunk, two chunks and no labelled
-row, at Lightning's head width."""
+loss, token accuracy, head gradient and the gradient it hands the backbone are the device read's bit for bit, over one
+chunk, two chunks and no labelled row, at Lightning's head width. Gradients past the backbone are not compared: its
+attention backward accumulates in an order that varies run to run."""
 
 import types
 
@@ -18,6 +19,7 @@ HIDDEN, VOCAB = 2688, 131072
 SLEEP_CYCLES = 2_000_000_000
 # One chunk (rows of logits within the plane budget), two chunks, and a row with nothing to score.
 CASES = {"one_chunk": (2048, "prompts"), "two_chunks": (12288, "prompts"), "no_label": (2048, "none")}
+RESULTS = ("loss", "token_accuracy", "backbone_gradient", "head_gradient")
 
 
 def _model() -> LlamaForCausalLM:
@@ -50,8 +52,8 @@ def _batch(rows: int, labelled: str) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _step(model, input_ids, labels, *, pending_count: bool, stall: bool):
-    """``(loss, token accuracy, input-embedding grad, head grad)`` and whether the GPU was still in the stall the
-    backbone's first layer queues when the forward returned."""
+    """:data:`RESULTS` (the backbone gradient: the fused loss's input gradient, at the final norm's output) and whether
+    the GPU was still in the stall the backbone's first layer queues when the forward returned."""
     model.zero_grad(set_to_none=True)
     num_items = (labels[:, 1:] != LABEL_IGNORE_INDEX).sum().clamp(min=1)
     stall_done = torch.cuda.Event()
@@ -61,6 +63,10 @@ def _step(model, input_ids, labels, *, pending_count: bool, stall: bool):
         stall_done.record()
 
     hook = model.model.layers[0].register_forward_pre_hook(queue_stall) if stall else None
+    backbone_gradient = []
+    capture = model.model.norm.register_forward_hook(
+        lambda module, args, output: output.register_hook(lambda grad: backbone_gradient.append(grad.clone()))
+    )
     host_count = cross_entropy._HostLabelCount
     if not pending_count:
         cross_entropy._HostLabelCount = lambda *args: None
@@ -75,12 +81,12 @@ def _step(model, input_ids, labels, *, pending_count: bool, stall: bool):
         stalled = stall and not stall_done.query()
     finally:
         cross_entropy._HostLabelCount = host_count
+        capture.remove()
         if hook is not None:
             hook.remove()
     out.loss.backward()
     torch.cuda.synchronize()
-    grads = (model.model.embed_tokens.weight.grad.clone(), model.lm_head.weight.grad.clone())
-    return (out.loss.detach(), out.token_accuracy, *grads), stalled
+    return (out.loss.detach(), out.token_accuracy, backbone_gradient[0], model.lm_head.weight.grad.clone()), stalled
 
 
 def test_the_loss_runs_ahead_of_the_backbone(name: str) -> None:
@@ -99,8 +105,10 @@ def test_the_pending_count_is_the_device_reads_bits(name: str) -> None:
     input_ids, labels = _batch(*CASES[name])
     pending, _ = _step(model, input_ids, labels, pending_count=True, stall=False)
     device_read, _ = _step(model, input_ids, labels, pending_count=False, stall=False)
-    for got, want in zip(pending, device_read, strict=True):
-        assert torch.equal(got, want)
+    differing = [
+        name for name, got, want in zip(RESULTS, pending, device_read, strict=True) if not torch.equal(got, want)
+    ]
+    assert not differing, f"the pending count changed {differing}"
     if CASES[name][1] == "none":
         assert pending[0].item() == 0.0 and pending[1].item() == 0.0
 
