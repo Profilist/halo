@@ -72,6 +72,15 @@ def _step(ctx, early: bool):
     clip = _Clip(model)
     with mock.patch.object(grad_clipping, "EP_CLIP_EARLY_EXPERT_NORM", early):
         clip._install_ep_clip()
+    start, early_done, waited = (torch.cuda.Event(enable_timing=True) for _ in range(3))
+    summed = clip._sum_expert_squares_early
+
+    def timed_sum():
+        # Marked on the side stream right after the sum is enqueued, so it times the sum, not the host.
+        summed()
+        early_done.record(clip._early_expert_norm[2])
+
+    clip._sum_expert_squares_early = timed_sum
     seen = []
     real_callback = FSDPState._root_post_backward_final_callback
     slow = torch.cuda.Stream()
@@ -85,15 +94,12 @@ def _step(ctx, early: bool):
         real_callback(state)
 
     x = torch.randn(4096, 2688, device=ctx.device)
-    start, early_done, waited = (torch.cuda.Event(enable_timing=True) for _ in range(3))
     with mock.patch.object(FSDPState, "_root_post_backward_final_callback", waiting_callback):
         loss = model(x)["loss"]
         start.record()
         loss.backward()
     waited.record()
     result = clip.__dict__.get("_early_expert_norm")
-    if result is not None:
-        early_done.record(result[2])
     torch.cuda.synchronize()
     grads = [p.grad for p in model.banks]
     early_ms = start.elapsed_time(early_done) if result is not None else None
@@ -102,6 +108,7 @@ def _step(ctx, early: bool):
 
 @gpu_test_main(exact_world_size=1, prefix="clip_early_expert_norm")
 def run(ctx):
+    _step(ctx, early=True)  # compiles the kernels, whose host time would otherwise set both clocks
     result, grads, clip, early_ms, waited_ms, seen = _step(ctx, early=True)
     reference = local_grad_norm_sq(grads, device=ctx.device)
     log(f"early sum done at {early_ms:.2f} ms, the default stream past FSDP2's callback at {waited_ms:.2f} ms")
