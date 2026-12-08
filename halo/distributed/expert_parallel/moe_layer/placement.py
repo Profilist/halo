@@ -5,6 +5,7 @@ tensors' rows are physical."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 
 import torch
@@ -14,6 +15,10 @@ from halo.kernels.histogram import sync_free_bincount
 from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.consensus import rank_max
+
+# The most bytes one gather of a move holds: a tensor's whole bank across the group (2.6 GB for a fp32 up projection of
+# Nemotron 3.5 Lightning at ep8) moves a slice of columns at a time, and the allocator keeps far less cached after it.
+MOVE_GATHER_BYTES = 256 * 2**20
 
 
 def busiest_rank_rows(loads: Sequence[int], placement: Sequence[int], num_ranks: int) -> int:
@@ -64,6 +69,16 @@ def resolve_expert_placement(loads: Sequence[int], num_ranks: int) -> list[int]:
         placement[expert] = rank * per_rank + next_local[rank]
         next_local[rank] += 1
     return placement
+
+
+def resolve_move_parts(shape: Sequence[int], element_size: int, num_ranks: int) -> list[tuple[slice, ...]]:
+    """The indices of the parts an expert tensor of ``shape`` moves by: slices of axis 1 (the axis after the experts),
+    each gathered across ``num_ranks`` ranks within :data:`MOVE_GATHER_BYTES`; the whole tensor where it has no axis 1."""
+    if len(shape) < 2:
+        return [(slice(None),)]
+    column_bytes = num_ranks * shape[0] * element_size * math.prod(shape[2:])
+    width = max(1, MOVE_GATHER_BYTES // max(column_bytes, 1))
+    return [(slice(None), slice(start, min(start + width, shape[1]))) for start in range(0, shape[1], width)]
 
 
 def resolve_expert_source_slots(current: Sequence[int], target: Sequence[int], num_ranks: int, rank: int) -> list[int]:
@@ -139,9 +154,10 @@ class EPPlacementMixin:
     def apply_expert_placement(self, placement: Sequence[int]) -> None:
         """COLLECTIVE over the dispatch group: this layer's expert rows, and their gradients where held, moved in place
         from the current placement to ``placement`` (each logical expert's physical slot), which the dispatch then
-        routes by. Each tensor is all-gathered over the ring, as an all-to-all would leave the group's point-to-point
-        buffers allocated for the rest of the run. Parameters keep their storage, so the optimizer, CUDA graphs and
-        kernel plans holding one stay valid. Raises on every rank where a rank holds a gradient its peers lack."""
+        routes by. Each tensor is all-gathered over the ring, a slice of columns at a time (:func:`resolve_move_parts`),
+        as an all-to-all would leave the group's point-to-point buffers allocated for the rest of the run. Parameters
+        keep their storage, so the optimizer, CUDA graphs and kernel plans holding one stay valid. Raises on every rank
+        where a rank holds a gradient its peers lack."""
         placement = tuple(int(slot) for slot in placement)
         refusal = self.expert_placement_refusal()
         if refusal is not None or sorted(placement) != list(range(self.num_experts)):
@@ -175,7 +191,10 @@ class EPPlacementMixin:
         )
         with torch.no_grad():
             for tensor in [*params, *(param.grad for param in params if param.grad is not None)]:
-                tensor.copy_(all_gather_cat(tensor, 0, group, self.ep_size).index_select(0, sources))
+                # Each slice's gather reads its columns before any of them is overwritten.
+                for index in resolve_move_parts(tensor.shape, tensor.element_size(), self.ep_size):
+                    part = tensor[index]
+                    part.copy_(all_gather_cat(part, 0, group, self.ep_size).index_select(0, sources))
         if self._expert_table is None:
             self._expert_table = self._table_of(placement, self._resident_device())
         else:

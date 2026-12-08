@@ -29,6 +29,14 @@ def _ep_layers(model: nn.Module) -> list[EPMoELayerBase]:
     return [layer for _, layer in named_ep_layers(model)]
 
 
+def _release_moved_blocks() -> None:
+    """Hand the move's freed gather buffers back to the device, so the recompute plan's step-2 reading starts from the
+    reserve training keeps rather than from blocks only the move used. Rank-local; under expandable segments it unmaps
+    their pages and keeps the address range."""
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
 def resolve_expert_placement_refusal(model: nn.Module, parallelism_config) -> str | None:
     """Why ``model``'s EP layers keep their experts contiguous, or None where they can be placed."""
     layers = _ep_layers(model)
@@ -87,6 +95,8 @@ def apply_measured_expert_placement(model: nn.Module, optimizer) -> None:
         mean = sum(loads) / layer.ep_size
         before.append(peak / mean)
         after.append(placed_peak / mean)
+    if before:
+        _release_moved_blocks()
     if is_global_main_process():
         summary = (
             f"busiest rank's rows over the mean {sum(before) / len(before):.3f} -> {sum(after) / len(after):.3f} on "
@@ -140,5 +150,7 @@ def restore_expert_placement(model: nn.Module, tables: list[list[int]] | None) -
     placed = [(layer, table) for layer, table in zip(layers, tables, strict=True) if list(table) != sorted(table)]
     for layer, table in placed:
         layer.apply_expert_placement(table)
+    if placed:
+        _release_moved_blocks()
     if is_global_main_process():
         logger.info(f"Restored the checkpoint's expert placement on {len(placed)} of {len(layers)} EP layers.")

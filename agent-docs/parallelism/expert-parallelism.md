@@ -742,7 +742,9 @@ than expert `e` on rank `e // experts_per_rank`, so the busiest rank's expert GE
   the same counts, and each rank decides the same placement: longest-processing-time first at an equal expert count
   per rank, then single swaps off the busiest rank. A layer whose busiest rank would not lighten stays contiguous.
 - **What moves.** Each expert weight and its gradient, all-gathered over the dispatch group's ring (an all-to-all
-  would keep point-to-point buffers for the rest of the run), each rank copying in its new rows: parameters keep their
+  would keep point-to-point buffers for the rest of the run) a slice of columns at a time, at most 256 MiB gathered,
+  each rank copying in its new rows, after which the freed gather buffers go back to the device
+  (`torch.cuda.empty_cache`), so the recompute plan measures step 2 from training's own reserve: parameters keep their
   storage, so the optimizer, kernel plans and CUDA graphs keep them. No optimizer state exists yet; where it does (a
   resume of an unplaced checkpoint) every layer stays contiguous, and a layer does where a rank holds no gradient for
   experts its peers hold one for.

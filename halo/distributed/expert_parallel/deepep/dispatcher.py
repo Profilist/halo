@@ -30,6 +30,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
 )
 from halo.env import env_flag
 from halo.kernels.deferred_weight_grads import open_weight_grad_window, take_deferred_weight_grads
+from halo.kernels.lowp.blocked_mxfp8 import PACKED_SCALE_COLUMNS
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -345,13 +346,15 @@ class DeepEPDispatcher:
 
     def dispatches_mxfp8(self, agreed: AgreedDispatch, *, sync_free: bool) -> bool:
         """Whether a dispatch of a layer whose experts take MXFP8 operands sends MXFP8 rows: under
-        ``HALO_EP_MXFP8_DISPATCH``, on a backend that carries them, off the sync-free path, and where the group agreed
-        on at least ``HALO_EP_MXFP8_DISPATCH_MIN_TOKENS`` tokens per rank. Every input is the group's own agreement, so
-        every rank answers alike."""
+        ``HALO_EP_MXFP8_DISPATCH``, on a backend that carries them, off the sync-free path, at a hidden width whole
+        packed scale words cover (``PACKED_SCALE_COLUMNS``, as the rows carry four 32-column scales to an int32), and
+        where the group agreed on at least ``HALO_EP_MXFP8_DISPATCH_MIN_TOKENS`` tokens per rank. Every input is the
+        layer's or the group's own agreement, so every rank answers alike."""
         return (
             EP_MXFP8_DISPATCH
             and self.backend.SUPPORTS_MXFP8_DISPATCH
             and not sync_free
+            and self.hidden_dim % PACKED_SCALE_COLUMNS == 0
             and agreed.capacity >= EP_MXFP8_DISPATCH_MIN_TOKENS
         )
 

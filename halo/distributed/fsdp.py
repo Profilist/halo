@@ -26,7 +26,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag
+from halo.env import env_flag, env_positive_int
 from halo.kernels.chunk_cat import chunk_cat_into
 from halo.models.checkpoint_graphs import (
     admits_recompute_free_graphs,
@@ -54,10 +54,10 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
-# A forward of at most this many tokens per device is bound by host time, where each group's hooks cost more than the
-# overlap of its gather and reduce saves. Its ZeRO-2 units grow to this many bytes of parameters, which bounds the
-# transient gather buffer and the unsharded gradients a unit holds until its reduce.
-SHORT_FORWARD_TOKENS = 4096
+# A forward of at most this many tokens per device is bound by host time, or near it, where each group's hooks cost more
+# than the overlap of its gather and reduce saves. Its ZeRO-2 units grow to this many bytes of parameters, which bounds
+# the transient gather buffer and the unsharded gradients a unit holds until its reduce.
+SHORT_FORWARD_TOKENS = env_positive_int("HALO_FSDP_SHORT_FORWARD_TOKENS", 8192)
 SHORT_FORWARD_UNIT_BYTES = 1 << 30
 # Nothing overlaps the first unit's gather or the last unit's reduce, so a short forward keeps at least this many units.
 SHORT_FORWARD_MIN_UNITS = 4
