@@ -13,6 +13,7 @@ import torch
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
 from halo.distributed.expert_parallel.deepep import capacity as capacity_mod
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
+from tests.common.repo import probe_findings
 
 HIDDEN = 256
 TOP_K = 2
@@ -129,6 +130,17 @@ def test_the_dispatches_send_the_hidden_width_unpadded(monkeypatch, unpadded):
     _, widths = _ops(monkeypatch, hidden=320)
     width = 320 if unpadded else 512
     assert widths == {"dispatch_width": [width], "combine_backward_width": [width]}, widths
+
+
+def test_the_dispatches_send_unpadded_rows_by_default():
+    """Unset, ``HALO_EP_UNPADDED_DISPATCH`` is on: DeepEP's dispatch takes its row bytes from the tensor, so no pad pass
+    runs before either dispatch."""
+    probe = (
+        "import os; os.environ.pop('HALO_EP_UNPADDED_DISPATCH', None); "
+        "from halo.distributed.expert_parallel.deepep import settings; "
+        "print('UNPADDED:' + str(settings.EP_UNPADDED_DISPATCH))"
+    )
+    assert probe_findings(probe, "UNPADDED:") == ["True"]
 
 
 if __name__ == "__main__":
