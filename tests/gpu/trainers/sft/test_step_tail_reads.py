@@ -93,12 +93,19 @@ class _Reads:
 
 class _StalledUpdate(TrainerCallback):
     """A stall queued inside each optimizer step, after the step tail marks the update's start (its pre-hook was
-    registered first); then, once each step's reads have landed, whether the update was still running."""
+    registered first); then, once each step's reads have landed, whether the update was still running. Added last, it
+    also keeps each log as the callbacks before it left it: transformers appends a log to ``log_history`` before any
+    ``on_log``, so the ``moe/*`` summary the metrics callback adds there never reaches the history."""
 
     def __init__(self, trainer, reads: _Reads):
         self.trainer = trainer
         self.reads = reads
         self.landed_under_update: list[bool] = []
+        self.logs: list[dict] = []
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs is not None:
+            self.logs.append(dict(logs))
 
     def on_train_begin(self, args, state, control, **kwargs):
         optimizer = getattr(self.trainer.optimizer, "optimizer", self.trainer.optimizer)
@@ -188,8 +195,8 @@ def _arm(ctx, base: str, tokenizer, *, reads_ahead: bool, tag: str) -> dict:
     efficiency = next(callback for callback in roster if isinstance(callback, EfficiencyCallback))
     side = trainer._tail_stream
     result = {
-        "logs": _exact(trainer.state.log_history, _timed_keys(efficiency)),
-        "logged_keys": set().union(*(entry.keys() for entry in trainer.state.log_history)),
+        "logs": _exact(stalled.logs, _timed_keys(efficiency)),
+        "logged_keys": set().union(*(entry.keys() for entry in stalled.logs)),
         "weights": {name: _whole(param).float().cpu() for name, param in trainer.model.named_parameters()},
         "biases": [router.balancing_biases.detach().float().cpu() for router in iter_balancing_routers(trainer.model)],
         "optimizer": type(getattr(trainer.optimizer, "optimizer", trainer.optimizer)).__name__,
