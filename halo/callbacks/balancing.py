@@ -5,9 +5,10 @@ import logging
 import torch
 import torch.distributed as dist
 
-from halo.callbacks.moe_metrics import MoELoadMetricsBase
+from halo.callbacks.moe_metrics import MoELoadMetricsBase, moe_load_summary
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
+from halo.kernels.pinned_staging import PendingRead
 from halo.models.introspection.config_access import (
     config_model_types,
     get_config_field,
@@ -351,6 +352,9 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             raise ValueError(f"update_rate must be > 0, got {update_rate}")
         super().__init__(exclude_last_slot=exclude_last_slot, log_every_n_steps=log_every_n_steps, top_k=top_k)
         self.update_rate = float(update_rate)
+        # (train state, optimizer step, the event its launch ends at) where :meth:`read_step_end_ahead` ran that step's
+        # end; each ``train()`` builds its state afresh, so an interrupted run's never stands in for a later run's step.
+        self._step_end_ahead: tuple[object, int, torch.cuda.Event | None] | None = None
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
@@ -390,27 +394,16 @@ class BalancingBiasCallback(MoELoadMetricsBase):
 
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
-        model = kwargs.get("model")
-        if model is None:
+        ahead, self._step_end_ahead = self._step_end_ahead, None
+        if ahead is not None and ahead[0] is state and ahead[1] == state.global_step:
+            if ahead[2] is not None:
+                # The next forward routes on the biases and counts into the counters the launch wrote.
+                ahead[2].wait()
             return
-        if getattr(self, "_routers_of", None) is not model:
-            self._routers, self._routers_of = list(iter_balancing_routers(model)), model
-        routers = self._routers
+        routers = self._routers_for(kwargs.get("model"))
         if not routers:
             return
-
-        device = routers[0].balancing_biases.device
-        widths = {r.balancing_biases.numel() for r in routers}
-        if len(widths) > 1:
-            raise ValueError(
-                f"BalancingBiasCallback requires one expert-slot width across routers, got "
-                f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
-            )
-        counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
-        # This rank's own counts, before the reduce: the run totals reduce once, when read.
-        self._count_step(state.global_step, counters.unbind(0))
-        if get_global_world_size() > 1:
-            dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
+        counters = self._reduced_counters(state.global_step, routers)
 
         # sign(0-0)=0 makes the update a no-op, so an all-zero counter is reported.
         if self._first_log and counters.sum() == 0 and is_global_main_process():
@@ -422,10 +415,72 @@ class BalancingBiasCallback(MoELoadMetricsBase):
 
         # The summary ends in a host sync only on_log consumes, so it runs on logged steps only (a rank-uniform gate).
         if self._first_log or state.global_step % self.log_every_n_steps == 0:
-            self._pending_counts = counters
+            self._pending_counts, self._pending_summary = counters, None
             if self._first_log or not DEFERRED_READS:
                 self.on_log(args, state, control)
 
+        self._step_biases(routers, counters)
+
+        if self._first_log:
+            if is_global_main_process():
+                logger.info(
+                    f"BalancingBiasCallback: first update applied to {len(routers)} routers "
+                    f"(reduce-group per-slot totals, router 0 — under TP/ETP partners recount shared "
+                    f"tokens, a uniform scale the sign update is invariant to): {counters[0].tolist()} | "
+                    f"metrics: {self._pending}"
+                )
+            self._first_log = False
+
+    @torch.no_grad()
+    def read_step_end_ahead(self, model, state) -> None:
+        """COLLECTIVE over :attr:`reduce_group`. :meth:`on_step_end`'s counter reduce, bias step and, on a logged step,
+        its summary, launched on the current stream during the update of the optimizer step after
+        ``state.global_step``, which writes none of them; that step's end has the default stream wait for them. The
+        first step reads its counters on the host and stays at the step's end, as does every step under
+        ``HALO_BALANCING_DEFERRED_READS=0``."""
+        if self._first_log or not DEFERRED_READS:
+            return
+        routers = self._routers_for(model)
+        if not routers:
+            return
+        step = state.global_step + 1
+        counters = self._reduced_counters(step, routers)
+        if step % self.log_every_n_steps == 0:
+            summary = PendingRead(moe_load_summary(counters, self.exclude_last_slot))
+            self._pending_counts, self._pending_summary = None, (summary, len(routers))
+        self._step_biases(routers, counters)
+        done = None
+        if counters.is_cuda:
+            done = torch.cuda.Event()
+            done.record()
+        self._step_end_ahead = (state, step, done)
+
+    def _routers_for(self, model) -> list:
+        """``model``'s balancing routers, walked once per model; one expert-slot width across them, else raises."""
+        if model is None:
+            return []
+        if getattr(self, "_routers_of", None) is not model:
+            self._routers, self._routers_of = list(iter_balancing_routers(model)), model
+        widths = {r.balancing_biases.numel() for r in self._routers}
+        if len(widths) > 1:
+            raise ValueError(
+                f"BalancingBiasCallback requires one expert-slot width across routers, got "
+                f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
+            )
+        return self._routers
+
+    def _reduced_counters(self, step: int, routers: list) -> torch.Tensor:
+        """COLLECTIVE over :attr:`reduce_group`. The routers' counters stacked and summed over the group, after this
+        rank's own count is added to the run totals: the run totals reduce once, when read."""
+        device = routers[0].balancing_biases.device
+        counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
+        self._count_step(step, counters.unbind(0))
+        if get_global_world_size() > 1:
+            dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
+        return counters
+
+    def _step_biases(self, routers: list, counters: torch.Tensor) -> None:
+        """The sign step of every router's bias off ``counters``, then each counter zeroed."""
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
@@ -437,13 +492,3 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         if not self.exclude_last_slot:
             torch._foreach_add_([router.balancing_biases for router in routers], list(update.unbind(0)))
         torch._foreach_zero_([router.expert_load_counter for router in routers])
-
-        if self._first_log:
-            if is_global_main_process():
-                logger.info(
-                    f"BalancingBiasCallback: first update applied to {len(routers)} routers "
-                    f"(reduce-group per-slot totals, router 0 — under TP/ETP partners recount shared "
-                    f"tokens, a uniform scale the sign update is invariant to): {counters[0].tolist()} | "
-                    f"metrics: {self._pending}"
-                )
-            self._first_log = False

@@ -129,6 +129,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    READS_STEP_TAIL_AHEAD = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -240,6 +241,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
         self._drain_loss_metrics()
         super().log(logs, start_time)
+
+    def _read_log_metrics_ahead(self) -> None:
+        """COLLECTIVE. The train loss metrics' reduction, launched ahead of the token counts as the log drains it."""
+        if self._pp_runner is None and self.RECORDS_LOSS_METRICS:
+            self._loss_metrics["train"].read_ahead()
+        super()._read_log_metrics_ahead()
 
     def _drain_loss_metrics(self):
         """COLLECTIVE outside PP. A window with no loss forward anywhere emits nothing rather than a 0.0 accuracy. PP

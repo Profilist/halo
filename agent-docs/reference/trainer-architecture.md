@@ -25,6 +25,7 @@ its concern:
 | `parallelism/pipeline_trainer.py` | `PipelineTrainerMixin`: the PP split, setup, schedule-driven step and eval, inert unless `pp_size > 1` |
 | `parallelism/tp_leader.py` | `TPLeaderBroadcastMixin`: object and tensor broadcasts from the TP/ETP-group leader (the GRPO generation paths) |
 | `loop/step_guard.py` | `NonFiniteStepGuardMixin`: the optimizer step a non-finite global gradient norm would take, skipped or raised on ([Non-finite steps](#non-finite-steps)) |
+| `metrics/step_tail.py` | `StepTailReadsMixin`: a step's metric collectives and host reads, launched as its optimizer update starts ([Step-tail reads](#step-tail-reads)) |
 | `construction/trainer_rules.py`, `parallelism/pipeline_rules.py`, `parallelism/adapter_rules.py` | Every construction refusal as a pure `reject_*` over explicit inputs; `pipeline_rules.py` holds the PP ones, and the adapter rules cover LoRA, PEFT and native expert LoRA under the parallelism modes |
 
 Each mixin is a class because it reads live trainer state; the methods a test or a caller reaches as
@@ -532,6 +533,24 @@ normalizes its own loss (a batch mean, or offline GRPO's share of the optimizer 
 declares `LOSS_IS_OWN_MEAN`, which `_configure_distributed_modes`
 applies once for every trainer that declares it. It also sets `loss_is_scaled_for_ga = False`, since a
 `compute_loss_func` drops the same division.
+
+## Step-tail reads
+
+With the [kit's](../optimization/reference-benchmarks.md) synchronize at every step end, whatever a step's end and its
+log read off the device runs on an idle GPU, one round trip each. None of it depends on the optimizer update: the
+loss accumulator, the gradient norm, the loss metrics and the token and data-wait counters are final once the clip
+and the skip verdict's loss restore are queued. `StepTailReadsMixin` (`HALO_STEP_TAIL_READS`, on) marks that point
+with a step pre-hook and, from a step post-hook with the update queued, launches on a high-priority side stream that
+waits for the mark: the bias-update callback's counter reduce, bias step and `moe/*` summary (`read_step_end_ahead`,
+from step 2), the step work the [EfficiencyCallback](../training-methods/callbacks.md#efficiencycallback) drains
+(`read_step_work_ahead`) and, on a step transformers' flow callback logs, transformers' loss gather, the train
+`WorldMetrics` reduction (`read_ahead`) and the token counts (`read_token_counts_ahead`). Each result is copied
+to pinned host memory behind an event and read where it was due: the callback's step end, and the log, which
+`NonFiniteStepGuardMixin._maybe_log_save_evaluate` hands to `_finish_step_tail` once the verdict is settled. The
+functions and collectives are the ones the base path runs, in its order, so every logged value is bit-identical;
+only the gradient norm's `item()` is left to the log. A trainer on transformers' own loop opts in with
+`READS_STEP_TAIL_AHEAD` (SFT and its subclasses). A step the host skips runs neither hook, and a flush that finds a
+record since its read-ahead reduces afresh.
 
 ## SFT loss and metrics
 

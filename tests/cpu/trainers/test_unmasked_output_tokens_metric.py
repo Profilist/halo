@@ -17,17 +17,21 @@ _accumulate = DistributedTrainerMixin._accumulate_unmasked_output_tokens
 _drain = DistributedTrainerMixin._drain_token_counts
 
 
+class _TokenHost(token_metrics.TokenMetricsMixin):
+    """The token-metrics mixin's drain and the helpers it calls, over the attributes each test sets."""
+
+
 def _fake_self(*, training=True, num_processes=1, data_parallel_size=1, unsummed_input_tokens=0, current_flos=0.0):
-    return types.SimpleNamespace(
-        model=types.SimpleNamespace(training=training),
-        state=types.SimpleNamespace(num_input_tokens_seen=0, total_flos=0.0),
-        _unsummed_input_tokens=unsummed_input_tokens,
-        current_flos=current_flos,
-        parallelism_config=types.SimpleNamespace(
-            data_parallel_size=data_parallel_size,
-            non_dp_replication_factor=num_processes // data_parallel_size,
-        ),
+    me = object.__new__(_TokenHost)
+    me.model = types.SimpleNamespace(training=training)
+    me.state = types.SimpleNamespace(num_input_tokens_seen=0, total_flos=0.0)
+    me._unsummed_input_tokens = unsummed_input_tokens
+    me.current_flos = current_flos
+    me.parallelism_config = types.SimpleNamespace(
+        data_parallel_size=data_parallel_size,
+        non_dp_replication_factor=num_processes // data_parallel_size,
     )
+    return me
 
 
 def _peers(monkeypatch, *peer_values):

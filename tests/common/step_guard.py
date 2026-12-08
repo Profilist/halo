@@ -7,6 +7,7 @@ import torch
 from transformers import Trainer
 
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.metrics.step_tail import StepTailReadsMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 
 
@@ -20,8 +21,9 @@ class HFBase:
         self.counted_at_save = [int(state["step"]) for state in self.optimizer.state.values()]
 
 
-class Guarded(GradientClippingMixin, NonFiniteStepGuardMixin, HFBase):
-    """The guard behind the clipping mixin and ahead of the Trainer base, as in every distributed trainer."""
+class Guarded(GradientClippingMixin, NonFiniteStepGuardMixin, StepTailReadsMixin, HFBase):
+    """The guard behind the clipping mixin and ahead of the step tail and the Trainer base, as in every distributed
+    trainer."""
 
 
 def guarded(

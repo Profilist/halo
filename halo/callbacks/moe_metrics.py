@@ -16,6 +16,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.format import MOE_EXPERT_TOKEN_COUNTS_FILE
 from halo.hardware import current_device
 from halo.kernels.histogram import accumulate_bincount
+from halo.kernels.pinned_staging import PendingRead
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.models.introspection.config_access import (
@@ -35,12 +36,9 @@ logger = logging.getLogger(__name__)
 RUN_COUNTS_FORMAT = 1
 
 
-def compute_moe_load_metrics(
-    counts: torch.Tensor,
-    exclude_last_slot: bool = False,
-) -> dict[str, float]:
-    """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
-    drops a router's trailing discard slot (Zaya)."""
+def moe_load_summary(counts: torch.Tensor, exclude_last_slot: bool = False) -> torch.Tensor:
+    """The six summary scalars of ``[num_layers, num_experts]`` token totals, already all-reduced if distributed, on
+    their device; ``exclude_last_slot`` drops a router's trailing discard slot (Zaya)."""
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
@@ -56,9 +54,7 @@ def compute_moe_load_metrics(
     per_layer_std = load_fracs.std(dim=-1, unbiased=False)
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
-
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
+    return torch.stack(
         (
             per_layer_max.mean(),
             per_layer_min.mean(),
@@ -67,8 +63,11 @@ def compute_moe_load_metrics(
             per_layer_max[0],
             per_layer_max[-1],
         )
-    ).tolist()
+    )
 
+
+def _moe_load_metrics(summary: list[float], num_layers: int) -> dict[str, float]:
+    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = summary
     return {
         "moe/load_max": load_max,
         "moe/load_min": load_min,
@@ -76,8 +75,16 @@ def compute_moe_load_metrics(
         "moe/dead_frac": dead_frac,
         "moe/load_max_first": load_max_first,
         "moe/load_max_last": load_max_last,
-        "moe/num_layers": float(counts.shape[0]),
+        "moe/num_layers": float(num_layers),
     }
+
+
+def compute_moe_load_metrics(
+    counts: torch.Tensor,
+    exclude_last_slot: bool = False,
+) -> dict[str, float]:
+    """The ``moe/*`` keys of :func:`moe_load_summary`, read back in one host sync."""
+    return _moe_load_metrics(moe_load_summary(counts, exclude_last_slot).tolist(), counts.shape[0])
 
 
 def _extract_router_logits(output) -> tuple[torch.Tensor, ...] | None:
@@ -173,8 +180,10 @@ class MoELoadMetricsBase(TrainerCallback):
         self.reduce_group: dist.ProcessGroup | None = None
         self._first_log = True
         self._pending: dict[str, float] = {}
-        # A step's reduced counters whose summary the next on_log reads.
+        # A step's reduced counters whose summary the next on_log reads, or that summary launched already, with the
+        # layer count it covers.
         self._pending_counts: torch.Tensor | None = None
+        self._pending_summary: tuple[PendingRead, int] | None = None
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
         self._first_counted_step: int | None = None
@@ -193,6 +202,9 @@ class MoELoadMetricsBase(TrainerCallback):
         if self._pending_counts is not None:
             self._pending = compute_moe_load_metrics(self._pending_counts, exclude_last_slot=self.exclude_last_slot)
             self._pending_counts = None
+        elif self._pending_summary is not None:
+            (summary, num_layers), self._pending_summary = self._pending_summary, None
+            self._pending = _moe_load_metrics(summary.read(), num_layers)
         if logs is not None and self._pending:
             logs.update(self._pending)
             self._pending = {}

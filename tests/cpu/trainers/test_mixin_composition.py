@@ -9,6 +9,7 @@ from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.metrics.step_tail import StepTailReadsMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
@@ -104,6 +105,15 @@ _OWNERSHIP = {
         "_settle_device_verdict",
         "_record_verdict",
         "get_batch_samples",
+    ),
+    StepTailReadsMixin: (
+        "_finish_step_tail",
+        "_install_step_tail_reads",
+        "_log_step_tail",
+        "_logs_at_step_end",
+        "_mark_update_start",
+        "_read_log_metrics_ahead",
+        "_read_step_tail",
     ),
 }
 
@@ -219,6 +229,12 @@ def test_step_guard_timing_seam_is_carried_by_the_trainer_mixin():
     """The guard's ``get_batch_samples`` calls ``time_batch_fetches``, which only the token-metrics mixin owns."""
     assert _owner(DistributedTrainerMixin, "time_batch_fetches") is TokenMetricsMixin
     assert _owner(DistributedTrainerMixin, "get_batch_samples") is NonFiniteStepGuardMixin
+
+
+def test_step_guard_log_seam_is_carried_by_the_trainer_mixin():
+    """The guard's log pass hands a step whose log was read during its update to ``_finish_step_tail``."""
+    assert _owner(DistributedTrainerMixin, "_finish_step_tail") is StepTailReadsMixin
+    assert _owner(DistributedTrainerMixin, "_maybe_log_save_evaluate") is NonFiniteStepGuardMixin
 
 
 def test_sibling_mixins_declare_no_overlapping_methods():

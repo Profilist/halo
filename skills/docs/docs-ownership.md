@@ -15,7 +15,7 @@ changes.
 
 | `halo/` area | Owning doc page(s) |
 |---|---|
-| `halo/trainers/distributed_trainer.py`, `halo/trainers/construction/accelerator.py`, `halo/trainers/construction/optimizer_selection.py`, `halo/trainers/construction/training_args_overrides.py`, `halo/trainers/construction/ctor_slots.py`, `halo/trainers/loop/step_guard.py` | `agent-docs/reference/trainer-architecture.md` + every parallelism page under `agent-docs/parallelism/`; `agent-docs/optimization/bf16-optimizer.md` |
+| `halo/trainers/distributed_trainer.py`, `halo/trainers/construction/accelerator.py`, `halo/trainers/construction/optimizer_selection.py`, `halo/trainers/construction/training_args_overrides.py`, `halo/trainers/construction/ctor_slots.py`, `halo/trainers/loop/step_guard.py`, `halo/trainers/metrics/step_tail.py` | `agent-docs/reference/trainer-architecture.md` + every parallelism page under `agent-docs/parallelism/`; `agent-docs/optimization/bf16-optimizer.md` |
 | `halo/trainers/parallelism/mode_setup.py`, `halo/trainers/parallelism/tp_leader.py` | `agent-docs/reference/trainer-architecture.md`, `agent-docs/parallelism/data-parallelism.md` |
 | `halo/trainers/parallelism/adapter_rules.py` | `agent-docs/optimization/peft.md`, `agent-docs/parallelism/tensor-parallelism.md`, `agent-docs/parallelism/expert-parallelism.md` |
 | `halo/trainers/reference_logps.py`, `halo/trainers/metrics/stored_metrics.py` | `agent-docs/reference/trainer-architecture.md`; `agent-docs/reference/checkpoints.md` |

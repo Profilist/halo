@@ -830,6 +830,9 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/sft/test_host_sync_and_gc.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
+    "trainers/sft/test_step_tail_reads.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
     "trainers/sft/test_sft_hybrid_cp.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "cp", "qwen3"),
