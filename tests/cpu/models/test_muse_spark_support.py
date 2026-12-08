@@ -580,7 +580,7 @@ class _RankZeroOfTwo(DeepEPBackend):
     def combine_forward(self, x, handle):
         return x.clone() if self._receives else x.new_zeros(self._sent[0], x.shape[-1])
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
         self._log.append("combine_backward")
         return grad_combined_x.clone() if self._receives else grad_combined_x[:0].clone()
 

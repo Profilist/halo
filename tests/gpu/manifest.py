@@ -1093,6 +1093,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_mxfp8_dispatch.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
+    "parallelism/ep/test_ep_mxfp8_backward_dispatch.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
     "parallelism/ep/test_ep_deepep_dispatch_width.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
