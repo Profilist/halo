@@ -36,10 +36,11 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_MXFP8_RECV_CACHE,
     EP_UNPADDED_DISPATCH,
 )
 from halo.hardware import current_device
-from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, quantize_rows
+from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier, quantize_rows
 from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -468,7 +469,7 @@ class _ElasticBackend(DeepEPBackend):
             f"{det_info}"
         )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False, keep_mxfp8=False):
         if mxfp8 and sync_free:
             raise ValueError("The MXFP8 dispatch runs where the receive counts reach the host, not sync-free.")
         # MXFP8 rows ride unpadded: H e4m3 bytes plus H / 32 scales packed four to an int32 are 16-byte aligned.
@@ -486,6 +487,12 @@ class _ElasticBackend(DeepEPBackend):
         )
         recv_counts = None if sync_free else tuple(handle.num_recv_tokens_per_expert_list)
         if mxfp8:
+            if keep_mxfp8 and EP_MXFP8_RECV_CACHE and recv_x[0].shape[0] > 0:
+                # Kept packed for the quack expert FFN, which gathers them as MXFP8: the receive is a NaN carrier, the
+                # rows reach the dispatcher (DeepEPDispatcher.dispatch) on the side.
+                self._d._last_mxfp8_recv = recv_x
+                carrier = nan_carrier(recv_x[0].shape, x.dtype, x.device)
+                return carrier, recv_topk_idx, recv_topk_weights, handle, recv_counts
             # Widened at the wire width, as a bf16 receive lies, so the rows' consumers see one layout.
             recv_x = dequantize_rows(*recv_x, width=self._padded_hidden)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts

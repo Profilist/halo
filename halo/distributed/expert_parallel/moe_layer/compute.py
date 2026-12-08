@@ -372,7 +372,17 @@ class EPExpertComputeMixin:
         ``[T, top_k]`` local ids and gate weights; ``recv_counts`` counts per local expert, None at ``ep_size`` 1.
         ``valid_rows`` replaces them for a sync-free receive (grouped path only): the received row count on the
         device, the rows past it padding whose output rows hold zeros. ``output_unused``: the caller reads only the
-        output's gradient path, which the grouped path may then build without computing the output."""
+        output's gradient path, which the grouped path may then build without computing the output. A receive kept
+        as packed MXFP8 rows (a NaN carrier) runs only where the quack expert FFN gathers them, and raises anywhere else.
+        """
+        if getattr(tokens, "_halo_mxfp8_recv", None) is not None and not (
+            tokens.shape[0] > 0 and self._takes_mxfp8_receive(tokens, output_dtype)
+        ):
+            raise RuntimeError(
+                f"{type(self).__name__}: a receive kept as packed MXFP8 rows reached an expert path that reads bf16 "
+                "rows (the loop, torch's grouped GEMMs, the adapters' path), which would compute on its NaN carrier. "
+                "Set HALO_EP_MXFP8_RECV_CACHE=0."
+            )
         if valid_rows is not None or (self._use_grouped_mm and tokens.shape[0] > 0):
             return self._compute_experts_grouped(
                 tokens,
@@ -463,6 +473,12 @@ class EPExpertComputeMixin:
             and (self._lowp is None or not self._lowp.enabled)
             and tokens.dtype == output_dtype == torch.bfloat16
         )
+
+    def _takes_mxfp8_receive(self, tokens: torch.Tensor, output_dtype: torch.dtype) -> bool:
+        """Whether a non-empty receive of these rows reaches :func:`expert_ffn`, which can gather it as packed MXFP8
+        rows: the grouped path on the quack expert FFN. The dispatch keeps a receive packed by this and the expert
+        compute refuses a packed one off it, read per call in both passes alike."""
+        return self._use_grouped_mm and self._runs_quack_expert_ffn(tokens, output_dtype)
 
     def _expert_slots(
         self, experts: torch.Tensor, recv_counts: tuple[int, ...] | None, valid_rows: torch.Tensor | None

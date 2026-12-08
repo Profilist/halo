@@ -17,7 +17,14 @@ import torch.nn.functional as F
 
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels.deferred_weight_grads import defer_weight_grad
-from halo.kernels.lowp.blocked_mxfp8 import quantize_rows, quantize_weights, varlen_scales
+from halo.kernels.lowp.blocked_mxfp8 import (
+    dequantize_rows,
+    gather_mxfp8_rows,
+    nan_carrier,
+    quantize_rows,
+    quantize_weights,
+    varlen_scales,
+)
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.quack_blockscaled_varlen import patch_quack_blockscaled_varlen_epilogues
 from halo.kernels.quack_if_rewrite import scope_quack_if_rewrite
@@ -317,19 +324,22 @@ def _up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_acti
     return preact, postact
 
 
-def _mxfp8_up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_activation: bool):
-    """As :func:`_up_projection` on MXFP8 operands: one pass gathers and quantizes the rows (quack's block-scaled
-    GEMMs take no row gather), and the GEMM writes preact and, with the activation, ``act(preact)`` as the down
-    projection's MXFP8 operand ``(rows, scales)`` from its epilogue."""
-    rows, rows_scales = quantize_rows(x, rows=a_idx, cu_seqlens=cu_seqlens)
+def _mxfp8_up_projection(x, up_w, a_idx, cu_seqlens, activation, configs, *, with_activation: bool, mxfp8_recv=None):
+    """As :func:`_up_projection` on MXFP8 operands: one pass gathers (and quantizes when bf16) the rows (quack's
+    block-scaled GEMMs take no row gather), and the GEMM writes preact and, with the activation, ``act(preact)`` as the
+    down projection's MXFP8 operand ``(rows, scales)`` from its epilogue."""
+    if mxfp8_recv is not None:
+        rows, rows_scales = gather_mxfp8_rows(*mxfp8_recv, rows=a_idx, cu_seqlens=cu_seqlens)
+    else:
+        rows, rows_scales = quantize_rows(x, rows=a_idx, cu_seqlens=cu_seqlens)
     weight, weight_scales = quantize_weights(up_w, dim=-2)
     slots, width = a_idx.shape[0], up_w.shape[-1]
-    preact = x.new_empty((slots, width))
+    preact = torch.empty((slots, width), dtype=up_w.dtype, device=up_w.device)
     if not with_activation:
         scales = (rows_scales, weight_scales)
         return _gemm(rows, weight, preact, configs["mxfp8_up"], cu_seqlens_m=cu_seqlens, scales=scales), None
-    post = torch.empty((slots, width), dtype=rows.dtype, device=x.device)
-    post_scales = varlen_scales(slots, cu_seqlens.shape[0] - 1, width, x.device)
+    post = torch.empty((slots, width), dtype=rows.dtype, device=up_w.device)
+    post_scales = varlen_scales(slots, cu_seqlens.shape[0] - 1, width, up_w.device)
     _epilogue_gemm(
         _mxfp8_up_mod(activation),
         rows,
@@ -379,7 +389,9 @@ def _down_weight_grad(grad_out, weighted_act, down_w, a_idx, cu_seqlens, config)
     return grad_down
 
 
-def _up_weight_grad(x, grad_preact, up_w, a_idx, cu_seqlens, config) -> torch.Tensor:
+def _up_weight_grad(x, grad_preact, up_w, a_idx, cu_seqlens, config, mxfp8_recv=None) -> torch.Tensor:
+    if mxfp8_recv is not None:
+        x = dequantize_rows(*mxfp8_recv, width=up_w.shape[-2])
     grad_up = torch.empty_like(up_w)
     _gemm(x.t(), grad_preact, grad_up, config, cu_seqlens_k=cu_seqlens, a_idx=a_idx)
     return grad_up
@@ -405,19 +417,39 @@ class _ExpertFFN(torch.autograd.Function):
         preact,
         kept,
         mxfp8,
+        mxfp8_recv,
     ):
         configs = _configs(x.device)
         if preact is None:
-            up_projection = _mxfp8_up_projection if mxfp8 else _up_projection
-            preact, postact = up_projection(
-                x, up_w, a_idx, cu_seqlens, activation, configs, with_activation=not output_unused
-            )
+            if mxfp8:
+                preact, postact = _mxfp8_up_projection(
+                    x,
+                    up_w,
+                    a_idx,
+                    cu_seqlens,
+                    activation,
+                    configs,
+                    with_activation=not output_unused,
+                    mxfp8_recv=mxfp8_recv,
+                )
+            else:
+                x_bf16 = dequantize_rows(*mxfp8_recv, width=up_w.shape[-2]) if mxfp8_recv is not None else x
+                preact, postact = _up_projection(
+                    x_bf16, up_w, a_idx, cu_seqlens, activation, configs, with_activation=not output_unused
+                )
         if kept is not None:
             kept["preact"] = preact
-        ctx.save_for_backward(x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, preact)
-        ctx.activation, ctx.configs, ctx.out_width, ctx.mxfp8 = activation, configs, out_width, mxfp8
+        saved_x = x if mxfp8_recv is None else x.new_empty(0)
+        ctx.save_for_backward(saved_x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, preact)
+        ctx.activation, ctx.configs, ctx.out_width, ctx.mxfp8, ctx.mxfp8_recv = (
+            activation,
+            configs,
+            out_width,
+            mxfp8,
+            mxfp8_recv,
+        )
         if output_unused:
-            return x.new_empty((inv_map.shape[0], down_w.shape[-1]))
+            return nan_carrier((inv_map.shape[0], down_w.shape[-1]), down_w.dtype, down_w.device)
         expert_out = _down_projection(postact, down_w, cu_seqlens, configs, mxfp8=mxfp8)
         return gather_reduce_rows(expert_out, inv_map, weights, out_width=out_width)
 
@@ -444,7 +476,9 @@ class _ExpertFFN(torch.autograd.Function):
         down = functools.partial(
             _down_weight_grad, grad_out, weighted_act, down_w, a_idx, cu_seqlens, configs["wgrad"]
         )
-        up = functools.partial(_up_weight_grad, x, grad_preact, up_w, a_idx, cu_seqlens, configs["wgrad"])
+        up = functools.partial(
+            _up_weight_grad, x, grad_preact, up_w, a_idx, cu_seqlens, configs["wgrad"], ctx.mxfp8_recv
+        )
         grad_down = down() if ctx.needs_input_grad[3] and not defer_weight_grad(ctx, 3, down) else None
         grad_up = up() if ctx.needs_input_grad[2] and not defer_weight_grad(ctx, 2, up) else None
         grad_x = None
@@ -452,7 +486,7 @@ class _ExpertFFN(torch.autograd.Function):
             grad_rows = _input_grad_rows(grad_preact, up_w, cu_seqlens, configs, mxfp8=ctx.mxfp8)
             grad_x = gather_reduce_rows(grad_rows, inv_map, out_width=ctx.out_width)
         grad_w = grad_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
-        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None, None, None, None
+        return grad_x, grad_w, grad_up, grad_down, None, None, None, None, None, None, None, None, None, None
 
 
 def expert_ffn(
@@ -473,8 +507,10 @@ def expert_ffn(
 ) -> torch.Tensor:
     """``out[t] = sum_j w[j] * act(x[t] @ up_w[e_j]) @ down_w[e_j]`` over the sorted slots ``j = inv_map[t, :]`` of
     received row ``t``. ``sorted_token_idx``/``weights`` are the slots' rows and routing weights sorted by expert,
-    ``offs`` the int32 group ends, ``up_w``/``down_w`` ``[G, K, M]``/``[G, M, K]``. ``output_unused`` returns ``out``
-    uninitialized and computes only the up projection the backward reads, for a recompute whose combine is replayed;
+    ``offs`` the int32 group ends, ``up_w``/``down_w`` ``[G, K, M]``/``[G, M, K]``. ``x`` may be a receive's NaN carrier
+    (:func:`~halo.kernels.lowp.blocked_mxfp8.nan_carrier`) holding its packed MXFP8 rows as ``_halo_mxfp8_recv``, which
+    then stand in for its rows. ``output_unused`` returns ``out`` as a NaN carrier and computes only the up projection
+    the backward reads, for a recompute whose combine is replayed;
     ``preact``, a first pass's up projection of the same rows, stands in for it there. ``kept``, a dict, receives the
     up projection under ``"preact"``. ``out_width`` lays ``out`` and ``x``'s gradient at that row width, zero past
     ``x``'s, as views of ``x``'s width (see ``gather_reduce_rows``), for a transport that pads its rows. ``mxfp8`` runs
@@ -484,8 +520,27 @@ def expert_ffn(
         raise ValueError("expert_ffn replays a first pass's up projection only where the output goes unused.")
     a_idx = sorted_token_idx.to(torch.int32)
     cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
+    mxfp8_recv = getattr(x, "_halo_mxfp8_recv", None)
+    if mxfp8_recv is None and x.numel() and x.stride(0) == 0:
+        raise RuntimeError(
+            "expert_ffn was handed a receive's NaN carrier without its packed MXFP8 rows: an op between the dispatch "
+            "and the expert compute (a slice, a cast, a copy) dropped them. Set HALO_EP_MXFP8_RECV_CACHE=0."
+        )
     return _ExpertFFN.apply(
-        x, weights, up_w, down_w, a_idx, cu_seqlens, inv_map, activation, output_unused, out_width, preact, kept, mxfp8
+        x,
+        weights,
+        up_w,
+        down_w,
+        a_idx,
+        cu_seqlens,
+        inv_map,
+        activation,
+        output_unused,
+        out_width,
+        preact,
+        kept,
+        mxfp8,
+        mxfp8_recv,
     )
 
 
@@ -514,6 +569,11 @@ def warm_expert_ffn(
     inv_map = torch.full((num_groups, top_k), num_groups, device=device, dtype=torch.long)
     inv_map[:, 0] = sorted_token_idx
     precisions = precisions if precisions is not None else ((False, True) if mxfp8 else (False,))
+    if True in precisions and hidden % 128 == 0:
+        with torch.no_grad():
+            q_w, packs_w = quantize_rows(rows.contiguous(), packed=True)
+            cu_w = F.pad(offs.to(torch.int32), (1, 0))
+            gather_mxfp8_rows(q_w, packs_w, rows=sorted_token_idx.to(torch.int32), cu_seqlens=cu_w)
     for precision, output_unused in itertools.product(precisions, (False, True)):
         out = expert_ffn(
             x,

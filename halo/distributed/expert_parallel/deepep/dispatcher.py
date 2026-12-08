@@ -151,14 +151,21 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, sync_free, mxfp8
+        ctx,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        dispatcher,
+        sync_free,
+        mxfp8,
+        keep_mxfp8=False,
     ):
         x = x.contiguous()
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
-            x, topk_idx, topk_weights, sync_free=sync_free, mxfp8=mxfp8
+            x, topk_idx, topk_weights, sync_free=sync_free, mxfp8=mxfp8, keep_mxfp8=keep_mxfp8
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -168,7 +175,7 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle, grad_recv_counts):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None, None
+        return grad_x, None, grad_topk_weights, None, None, None, None
 
 
 class DeepEPCombineFunction(torch.autograd.Function):
@@ -266,6 +273,8 @@ class DeepEPDispatcher:
         # The last agreement and what it was for: (forward generation, tokens, top-k). The layer asks before its
         # dispatch whether to keep the counts on the device, to overlap and to replay, and the dispatch asks again.
         self._agreed: tuple[tuple[int, int, int], AgreedDispatch] | None = None
+        # A dispatch's packed MXFP8 receive, which the backend hands over beside its NaN carrier, read once by dispatch.
+        self._last_mxfp8_recv: tuple[torch.Tensor, torch.Tensor] | None = None
 
         if self._noop:
             if is_global_main_process():
@@ -297,13 +306,16 @@ class DeepEPDispatcher:
         owner: nn.Module,
         sync_free: bool = False,
         mxfp8: bool = False,
+        keep_mxfp8: bool = False,
     ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
         DeepEP dispatch invalidates the original backward's handle and corrupts every gradient. ``sync_free``: see
         :meth:`DeepEPBackend.dispatch_forward`. ``mxfp8``, a layer whose experts take MXFP8 operands, sends the rows as
-        MXFP8 where :meth:`dispatches_mxfp8` says so."""
+        MXFP8 where :meth:`dispatches_mxfp8` says so; ``keep_mxfp8`` (``HALO_EP_MXFP8_RECV_CACHE``) then keeps a non-empty
+        receive packed, ``recv_x`` its NaN carrier holding the packed rows as ``_halo_mxfp8_recv``, in the recompute's
+        replay too."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -326,17 +338,24 @@ class DeepEPDispatcher:
                 slot["recv_topk_weights"],
                 slot["handle"],
             )
+            if (mxfp8_recv := slot.get("mxfp8_recv")) is not None:
+                replayed[0]._halo_mxfp8_recv = mxfp8_recv
             return (*replayed, slot["recv_counts"])
         agreed = self.agree_dispatch(x.shape[0], topk_idx.shape[1])
         mxfp8 = mxfp8 and self.dispatches_mxfp8(agreed, sync_free=sync_free)
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
-            x, topk_idx, topk_weights, self, sync_free, mxfp8
+            x, topk_idx, topk_weights, self, sync_free, mxfp8, keep_mxfp8
         )
+        mxfp8_recv = self._last_mxfp8_recv
+        self._last_mxfp8_recv = None
+        if mxfp8_recv is not None:
+            recv_x._halo_mxfp8_recv = mxfp8_recv
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
             slot.update(
                 recv_x=recv_x.detach(),
+                mxfp8_recv=mxfp8_recv,
                 recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
                 handle=handle,

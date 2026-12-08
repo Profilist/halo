@@ -511,6 +511,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_moe_expert_ffn.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
     ),
+    "kernels/test_moe_mxfp8_receive.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
+    ),
     "kernels/test_mamba_mxfp8_projections.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
