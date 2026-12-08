@@ -149,7 +149,8 @@ def test_repeat_calls_are_identical(device, geometry, batch, length) -> None:
 
 def test_the_projection_gradient_takes_the_gate_rows_whole(device) -> None:
     """``HALO_GATED_NORM_DGATE_AT_GATE_STRIDE``: the gated norm writes the gate's gradient into rows of the projection's
-    width, which the conv-scan backward takes whole, copying only dt's columns in, to the copying path's bits."""
+    width, which the conv-scan backward takes whole, to the copying path's bits; the scan's backward writes dt's
+    gradient into its columns either way, so only the copying path copies, the gate's columns alone."""
     geometry = _GEOMETRIES["lightning"]
     inputs = _inputs(2, 333, geometry, device)
     weights = torch.randn(2, 333, geometry.inner, device=device, dtype=torch.float64)
@@ -165,7 +166,7 @@ def test_the_projection_gradient_takes_the_gate_rows_whole(device) -> None:
         ):
             runs[strided] = _run(_fused, inputs, weights, geometry)
         copies[strided] = calls
-    assert copies == {False: [geometry.inner, geometry.heads], True: [geometry.heads]}, copies
+    assert copies == {False: [geometry.inner], True: []}, copies
     (output, grads), (strided_output, strided_grads) = runs[False], runs[True]
     assert torch.equal(output, strided_output)
     for name, grad in grads.items():

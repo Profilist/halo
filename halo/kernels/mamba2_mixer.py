@@ -14,7 +14,12 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.causal_conv1d import MAX_WIDTH, causal_conv1d_backward, causal_conv1d_forward
+from halo.kernels.causal_conv1d import (
+    MAX_WIDTH,
+    causal_conv1d_backward,
+    causal_conv1d_forward,
+    warm_causal_conv1d_backward,
+)
 from halo.kernels.gated_rms_norm import is_dgate_in_own_rows
 from halo.kernels.mamba2_scan import (
     MAX_GRID_YZ,
@@ -142,26 +147,25 @@ class _ConvScan(torch.autograd.Function):
         batch, length, _ = projected.shape
         inner, channels = geometry.inner, geometry.conv_channels
         dconv_out = torch.empty_like(conv_out)
-        ddt = torch.empty(batch, length, geometry.heads, device=projected.device, dtype=projected.dtype)
-        if dy is None:
-            dy = projected.new_zeros(batch, length, geometry.heads, geometry.head_dim)
-        x, B, C = _scan_views(conv_out, geometry)
-        dx, dB, dC = _scan_views(dconv_out, geometry)
-        _, _, dA_log, _, _, dD, ddt_bias, _ = chunk_scan_backward(
-            dy, None, x, projected[..., inner + channels :], A_log, B, C, D, dt_bias, None, SavedChunkScan(*saved),
-            geometry.chunk, True, geometry.dt_limit, ScanGradients(dx, ddt, dB, dC), log_a=True,
-        )  # fmt: skip
         if _rows_around(dgate, projected):
             # The gated norm wrote the gate's gradient into rows of the projection's width (its strided dgate).
             dprojected = dgate.as_strided(projected.shape, projected.stride())
         else:
-            # Allocated once the scan's backward has released its state, as the eager path's joined gradient is.
             dprojected = torch.empty_like(projected)
             if dgate is None:
                 dprojected[..., :inner].zero_()
             else:
                 _copy_columns(dgate if dgate.stride(-1) == 1 else dgate.contiguous(), dprojected[..., :inner])
-        _copy_columns(ddt, dprojected[..., inner + channels :])
+        if dy is None:
+            dy = projected.new_zeros(batch, length, geometry.heads, geometry.head_dim)
+        x, B, C = _scan_views(conv_out, geometry)
+        dx, dB, dC = _scan_views(dconv_out, geometry)
+        # The time steps' gradient goes straight into its columns of the projection's.
+        ddt = dprojected[..., inner + channels :]
+        _, _, dA_log, _, _, dD, ddt_bias, _ = chunk_scan_backward(
+            dy, None, x, projected[..., inner + channels :], A_log, B, C, D, dt_bias, None, SavedChunkScan(*saved),
+            geometry.chunk, True, geometry.dt_limit, ScanGradients(dx, ddt, dB, dC), log_a=True,
+        )  # fmt: skip
         dconv_weight, dconv_bias = causal_conv1d_backward(
             dconv_out,
             projected[..., inner : inner + channels],
@@ -169,6 +173,7 @@ class _ConvScan(torch.autograd.Function):
             conv_bias,
             True,
             dprojected[..., inner : inner + channels],
+            conv_weight.dtype if conv_bias is None or conv_bias.dtype == conv_weight.dtype else torch.float32,
         )
         dconv_weight = dconv_weight.reshape(conv_weight.shape).to(conv_weight.dtype)
         dconv_bias = None if dconv_bias is None else dconv_bias.to(conv_bias.dtype)
@@ -249,7 +254,8 @@ def warm_mamba2_conv_scan(
     device: torch.device, dtype: torch.dtype, geometry: Mamba2Geometry, conv_width: int, conv_bias: bool
 ) -> None:
     """Compile every kernel :func:`mamba2_conv_scan` launches for one mixer computing in ``dtype``, forward and
-    backward, on a ragged two-chunk row, so no step compiles one. Rank-local."""
+    backward, on a ragged two-chunk row and the conv backward's binaries for longer rows, so no step compiles one.
+    Rank-local."""
     length = geometry.chunk + geometry.chunk // 2 + 1
     channels = geometry.conv_channels
     options = {"device": device, "requires_grad": True}
@@ -264,3 +270,4 @@ def warm_mamba2_conv_scan(
     scanned, gate, _ = mamba2_conv_scan(projected, *parameters, geometry)
     leaves = [projected] + [parameter for parameter in parameters if parameter is not None]
     torch.autograd.grad(scanned.float().sum() + gate.float().sum(), leaves)
+    warm_causal_conv1d_backward(device, dtype, channels, conv_width, conv_bias)
