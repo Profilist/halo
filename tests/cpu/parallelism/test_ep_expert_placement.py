@@ -8,6 +8,7 @@ import contextlib
 import datetime
 import json
 import logging
+import math
 import random
 from types import SimpleNamespace
 
@@ -24,11 +25,14 @@ from halo.checkpoint.parallel.optimizer_meta import (
     write_optimizer_meta,
 )
 from halo.distributed.expert_parallel import placement
+from halo.distributed.expert_parallel.moe_layer import placement as layer_placement
 from halo.distributed.expert_parallel.moe_layer.gather import _reorder_to_logical
 from halo.distributed.expert_parallel.moe_layer.placement import (
+    MOVE_GATHER_BYTES,
     busiest_rank_rows,
     resolve_expert_placement,
     resolve_expert_source_slots,
+    resolve_move_parts,
 )
 from tests.common.ep_stubs import StubEPLayerBase
 from tests.common.gloo import run_gloo_ranks
@@ -140,6 +144,32 @@ def test_the_decision_keeps_the_expert_count_per_rank_and_lightens_a_skewed_rank
         assert busiest_rank_rows(loads, decided, RANKS) < busiest_rank_rows(loads, range(EXPERTS), RANKS)
 
 
+def test_a_move_gathers_a_large_bank_in_parts_within_the_budget_and_a_small_one_whole():
+    # Nemotron 3.5 Lightning's fp32 up projection at ep8: 16 local experts of 2688 x 1856, a 2.55 GB bank gathered.
+    shape, size, ranks = (16, 2688, 1856), 4, 8
+    parts = resolve_move_parts(shape, size, ranks)
+    columns = [index[1] for index in parts]
+    assert len(parts) > 1 and columns[0].start == 0 and columns[-1].stop == shape[1]
+    assert all(a.stop == b.start for a, b in zip(columns, columns[1:], strict=False)), (
+        "the parts skip or repeat columns"
+    )
+    gathered = [ranks * shape[0] * (c.stop - c.start) * shape[2] * size for c in columns]
+    assert max(gathered) <= MOVE_GATHER_BYTES and sum(gathered) == ranks * math.prod(shape) * size
+    assert resolve_move_parts((3, 4, 2), 4, RANKS) == [(slice(None), slice(0, 4))]
+    assert resolve_move_parts((3,), 4, RANKS) == [(slice(None),)]
+
+
+def test_the_release_hands_cached_blocks_back_only_in_a_process_using_cuda(monkeypatch):
+    emptied = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    placement._release_moved_blocks()
+    assert emptied == []
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    placement._release_moved_blocks()
+    assert emptied == [True]
+
+
 def test_every_local_slot_takes_its_expert_from_where_the_current_placement_holds_it():
     rng = random.Random(1)
     for _ in range(50):
@@ -167,6 +197,8 @@ def test_the_export_reorder_puts_every_row_at_its_logical_expert_in_place():
 
 
 def _move_worker(rank: int, out: str) -> None:
+    # Gathers this small move every tensor a column or two at a time, as a large bank moves.
+    layer_placement.MOVE_GATHER_BYTES = 128
     layer = _PlacedLayer(rank)
     # A rank whose experts got no rows holds no gradient where its peers hold one: refused on every rank.
     for param in layer.parameters():
@@ -231,6 +263,9 @@ def test_the_move_lands_rows_and_gradients_in_place_and_exports_stay_logical(tmp
 
 
 def _measured_worker(rank: int, out: str) -> None:
+    # Each release of the move's cached blocks.
+    released = []
+    placement._release_moved_blocks = lambda: released.append(len(released))
     model = nn.ModuleList([_PlacedLayer(rank), _PlacedLayer(rank, salt=0.25)])
     exported = [layer.gather_expert_tensors(_weights(layer)) for layer in model]
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
@@ -246,6 +281,7 @@ def _measured_worker(rank: int, out: str) -> None:
     for param in model.parameters():
         param.grad = torch.ones_like(param)
     placement.apply_measured_expert_placement(model, optimizer)
+    result["released_after_placing"] = len(released)
     tables = placement.expert_placement_tables(model)
     result["tables"] = tables
     result["exports_logical"] = all(
@@ -262,6 +298,7 @@ def _measured_worker(rank: int, out: str) -> None:
 
     resumed = nn.ModuleList([_PlacedLayer(rank), _PlacedLayer(rank, salt=0.25)])
     placement.restore_expert_placement(resumed, saved.expert_placement)
+    result["released_after_restoring"] = len(released)
     result["restored_tables"] = placement.expert_placement_tables(resumed)
     result["restored_rows_equal"] = all(
         torch.equal(a, b) for a, b in zip(model.parameters(), resumed.parameters(), strict=True)
@@ -281,6 +318,7 @@ def _measured_worker(rank: int, out: str) -> None:
     stateful[0].train()
     stateful[0]._count_and_place_routing(_routing(rank, 0))
     placement.apply_measured_expert_placement(stateful, momentum)
+    result["released_after_keeping"] = len(released)
     result["placed_over_optimizer_state"] = placement.expert_placement_tables(stateful)
 
     # A rank whose first layer's experts got no rows holds no gradient for them where its peers hold one.
@@ -308,6 +346,9 @@ def test_a_placement_is_decided_from_the_counted_routing_recorded_and_restored(t
     for rank in range(RANKS):
         result = json.loads((tmp_path / f"measured_{rank}.json").read_text())
         assert result["armed"], f"rank {rank}"
+        assert [result[f"released_after_{when}"] for when in ("placing", "restoring", "keeping")] == [1, 2, 2], (
+            "the move's cached blocks went back once per placement, and not where nothing moved"
+        )
         assert result["tables"] == expected, f"rank {rank}: not the placement of the training pass's world counts"
         assert result["exports_logical"], f"rank {rank}"
         assert result["saved_tables"] == expected and result["saved_digest"] == placement.expert_placement_digest(
