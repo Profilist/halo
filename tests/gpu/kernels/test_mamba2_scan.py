@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The Triton Mamba-2 scan against an fp64 chunked reference: output, final state and every gradient, at Nemotron-H's
 geometries, at states other than 128 on the Triton kernels, on ragged lengths, with and without an entering state, and
-under decays whose prefix sums dwarf their segment sums; repeat calls bit-identical and finite; the load-time warm-up
+under decays whose prefix sums dwarf their segment sums; repeat calls bit-identical and finite; the per-head gradient
+sums equal torch's sums bit for bit, one part of the last step's gradient as its sum; the load-time warm-up
 compiling every kernel a short and a banded row take; the Nemotron-H dispatch taking the kernel for bf16 and the fp32
 body for fp32; and a scoped checkpoint's recompute replaying the first pass's output to the same gradients; on
 Blackwell each Gluon kernel against the Triton kernels it stands in for, the others held on one side, and the fused
@@ -719,6 +720,79 @@ def test_a_backward_through_a_discarding_pass_raises(device) -> None:
             raise AssertionError("a backward through a discarding pass ran")
 
 
+# Rows of the per-head sums: one row of 8 to 256 chunks and batch-max rows of 32x8 to 6x64, under and over torch's
+# split across warps and past its split across blocks.
+_HEAD_SUM_ROWS = (1, 2, 7, 8, 16, 32, 64, 127, 128, 256, 320, 352, 384, 1000, 2047, 2048, 4096)
+
+
+def _same_bits(first: torch.Tensor, second: torch.Tensor) -> bool:
+    return first.dtype == second.dtype and torch.equal(first.view(torch.uint8), second.view(torch.uint8))
+
+
+def _sum_parts(*shape, generator, device):
+    """Parts of wide range, with a head of -0s, a head holding a few -0s and a head whose later rows cancel its first."""
+    parts = torch.randn(*shape, generator=generator, device=device)
+    parts *= 10.0 ** torch.randint(-6, 7, shape, generator=generator, device=device)
+    rows = parts.view(-1, shape[-1])
+    rows[:, 0] = -0.0
+    rows[::3, 1] = -0.0
+    half = rows.shape[0] // 2
+    rows[half : 2 * half, 2] = -rows[:half, 2]
+    return parts
+
+
+def test_the_head_sums_keep_torchs_bits(device) -> None:
+    """The per-head gradients of A, D and dt_bias, summed from their parts in one launch, equal torch's CUDA sums and
+    casts bit for bit at every score shape's rows, at 32, 64 and 128 heads, in bf16, fp16 and fp32, from the group
+    backward's parts and the Triton dx kernel's row tiles."""
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    for heads in (64, 32, 128):
+        for rows in _HEAD_SUM_ROWS:
+            for dtype, row_tiles in ((torch.bfloat16, 1), (torch.float16, 1), (torch.float32, 2)):
+                da, dbias = (_sum_parts(1, rows, heads, generator=generator, device=device) for _ in range(2))
+                dd = _sum_parts(1, rows, row_tiles, heads, generator=generator, device=device)
+                parameter = torch.zeros(heads, device=device, dtype=dtype)
+                got = mamba2_scan._head_gradients(da, dd, dbias, parameter, parameter, parameter)
+                want = (da.sum((0, 1)).to(dtype), dd.sum((0, 1, 2)).to(dtype), dbias.sum((0, 1)).to(dtype))
+                for name, value, expected in zip(("dA", "dD", "ddt_bias"), got, want, strict=True):
+                    assert _same_bits(value, expected), (name, heads, rows, dtype, row_tiles)
+    da = _sum_parts(6, 64, 64, generator=generator, device=device)
+    got = mamba2_scan._head_gradients(da, None, da, torch.zeros(64, device=device), None, None)
+    assert _same_bits(got[0], da.sum((0, 1))) and got[1] is None and got[2] is None
+
+
+def test_one_part_of_the_last_steps_gradient_is_its_own_sum(device) -> None:
+    """The time-step backward reads one part of the last step's gradient per chunk as it reads torch's sum of it, bit for
+    bit, where the part is -0, +0 or not and every other term of its chunk is -0 or +0."""
+    batch, heads, chunks, chunk = 2, 64, 3, 128
+    padded = chunks * chunk
+    length = padded - 77
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    fp32 = {"device": device, "dtype": torch.float32}
+    signed_zeros = torch.where(torch.rand(batch, heads, padded, generator=generator, device=device) < 0.5, 0.0, -0.0)
+    tables = [signed_zeros.clone() for _ in range(3)]
+    dintra = signed_zeros.expand(4, -1, -1, -1).contiguous()
+    dt = torch.rand(batch, heads, padded, generator=generator, **fp32)
+    dlast = torch.randn(batch, heads, chunks, 1, generator=generator, **fp32)
+    dlast[:, ::3] = -0.0
+    dlast[:, 1::3] = 0.0
+    dt_raw = torch.randn(batch, length, heads, generator=generator, device=device).to(torch.bfloat16)
+    dt_bias = torch.randn(heads, generator=generator, device=device).to(torch.bfloat16)
+    a_log = torch.linspace(-4.0, 2.5, heads, device=device).to(torch.bfloat16)
+    outputs = []
+    for last in (dlast, dlast.sum(-1)):
+        ddt_raw = torch.empty_like(dt_raw)
+        da, dbias = torch.empty(batch, chunks, heads, **fp32), torch.empty(batch, chunks, heads, **fp32)
+        mamba2_scan._time_step_bwd_kernel[(chunks, batch, heads // 16)](
+            dt_raw, dt_bias, a_log, dt, *tables, dintra, last, ddt_raw, da, dbias, length, chunks, heads,
+            dt_raw.stride(1), ddt_raw.stride(1), 0.0, inf, HAS_BIAS=True, SOFTPLUS=True, LOG_A=True, CHUNK=chunk,
+            BLOCK_H=16, ROW_TILES=4, TILE_ROWS=chunk // 4, STRICT=False, num_warps=4,
+        )  # fmt: skip
+        outputs.append((ddt_raw, da, dbias))
+    for name, part, summed in zip(("ddt", "dA parts", "dt_bias parts"), *outputs, strict=True):
+        assert _same_bits(part, summed), name
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba2_scan")
 def run(ctx):
     device = ctx.device
@@ -889,6 +963,12 @@ def run(ctx):
             f"repeat_calls_are_identical[lightning-1x2048{'-strict' * strict}]",
             functools.partial(test_repeat_calls_are_identical, device, _LIGHTNING, 1, 2048, strict),
         )
+    record_check(checks, "the_head_sums_keep_torchs_bits", lambda: test_the_head_sums_keep_torchs_bits(device))
+    record_check(
+        checks,
+        "one_part_of_the_last_steps_gradient_is_its_own_sum",
+        lambda: test_one_part_of_the_last_steps_gradient_is_its_own_sum(device),
+    )
     record_check(checks, "the_warm_up_covers_every_band", lambda: test_the_warm_up_covers_every_band(device))
     record_check(checks, "the_family_dispatch", lambda: test_the_family_dispatch(device))
     record_check(

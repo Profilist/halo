@@ -13,7 +13,7 @@ import hashlib
 import logging
 import weakref
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
@@ -39,8 +39,8 @@ CAPTURE_CALL = 2
 
 # Keyword values a graph takes by value; a tensor is copied into a static buffer before each replay.
 _SCALAR_TYPES = (bool, int, float, str, type(None))
-# A captured gradient at least this large copies into its static buffer on its own, a device memcpy near HBM speed;
-# the foreach copy moves large tensors at about a third of it, and it stays for the small ones, which share a launch.
+# A tensor at least this large copies into its static buffer on its own, a device memcpy near HBM speed; the foreach
+# copy moves large tensors at about a third of it, and it stays for the small ones, which share a launch.
 _MEMCPY_NUMEL = 1 << 20
 
 _graph_safe_layers: dict[type, tuple[Callable, Callable, Callable]] = {}
@@ -190,19 +190,65 @@ def _capture_resources_for(device: torch.device, *, collective: bool) -> tuple[t
 class _PoolGeneration:
     handle: tuple
     backward_replayed: bool = False
+    # The pool its captures' backward graphs take, and the backward pass (autograd's graph task) that captured into it.
+    backward_handle: tuple | None = None
+    backward_task: int = -1
+    # Per capture, each trainable parameter of its last backward replay and where the gradient it returned starts,
+    # kept past the capture's drop; and the backward pass that last released them.
+    taken: list[list[tuple[weakref.ref, int]]] = field(default_factory=list)
+    released_in: int = -1
+
+    def backward_pool(self) -> tuple:
+        """The pool for a backward graph captured at its layer's first backward. One backward pass's captures enter it
+        in the order they replay, so each graph's gradients, which it keeps as its outputs, sit at most in the
+        temporaries of those replaying before it; a capture in another pass takes a new pool."""
+        task = torch._C._current_graph_task_id()
+        if self.backward_handle is None or task != self.backward_task:
+            self.backward_handle, self.backward_task = torch.cuda.graph_pool_handle(), task
+        return self.backward_handle
+
+    def release_taken_gradients(self) -> None:
+        """Once per backward pass, before its first replay: a parameter gradient autograd took over from one of these
+        backward graphs in an earlier pass (accumulating, it outlives the pass), its capture dropped or not, becomes
+        its own copy, as a graph replaying before its own may overwrite it."""
+        task = torch._C._current_graph_task_id()
+        if task == self.released_in:
+            return
+        self.released_in = task
+        for reference, start in (pair for pairs in self.taken for pair in pairs):
+            parameter = reference()
+            grad = None if parameter is None else parameter.grad
+            if grad is not None and grad.data_ptr() == start:
+                parameter.grad = grad.clone()
 
 
 def _recompute_free_pool(device: torch.device) -> _PoolGeneration:
-    """The pool a recompute-free capture takes. Its saved activations stay allocated past the capture, so a later
-    capture places nothing in them, but it may place its own in an earlier graph's temporaries. Captured in one forward,
-    layer by layer, each graph replays its forward after the earlier ones and its backward before theirs, so that reuse
-    is safe; a capture in a later step (a layer the recompute plan unchecks in its second round) may sit before an
-    earlier-captured layer, whose replay would overwrite its activations. So once a graph of the pool replays its
-    backward, the next capture takes a new pool."""
+    """The pool a recompute-free capture takes for its forward graph. Its saved activations and output stay allocated
+    past the capture, so a later capture places nothing in them, but it may place its own in an earlier graph's
+    temporaries. Captured in one forward, layer by layer, each graph replays its forward after the earlier ones and its
+    backward before theirs, so that reuse is safe; a capture in a later step (a layer the recompute plan unchecks in its
+    second round) may sit before an earlier-captured layer, whose replay would overwrite its activations. So once a
+    graph of the pool replays its backward, the next capture takes a new pool."""
     generation = _recompute_free_pools.get(device)
     if generation is None or generation.backward_replayed:
         generation = _recompute_free_pools[device] = _PoolGeneration(torch.cuda.graph_pool_handle())
     return generation
+
+
+def _copy_into(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+    """Each ``(buffer, source)``: a large source copied alone, the small ones in one foreach copy per dtype, as one of
+    mixed dtypes copies each tensor apart. Through ``.data``, so no buffer's version moves: each call refills the
+    static buffers by design, and the held forward's autograd graph, which the backward capture walks at the layer's
+    first backward, saved the parameters' copies when it was captured."""
+    small: dict[torch.dtype, list] = {}
+    for buffer, source in pairs:
+        buffer = buffer.data
+        if buffer.numel() >= _MEMCPY_NUMEL:
+            buffer.copy_(source)
+        else:
+            small.setdefault(source.dtype, []).append((buffer, source))
+    for group in small.values():
+        torch._foreach_copy_(*map(list, zip(*group, strict=True)))
 
 
 def _log_refusal(layer: nn.Module, reason: str) -> None:
@@ -303,9 +349,10 @@ class _Refused(Exception):
 class _CapturedLayer:
     """One layer's two graphs over static buffers: its first pass (no grad, nothing kept) and its recompute with the
     gradients of its input and trainable parameters from a static output gradient; or, not ``recomputes``, its forward
-    with grad, whose saved activations stay in the pool, and its backward. The parameters are static copies, refreshed
-    before each first pass, as FSDP2 re-gathers them each step, possibly elsewhere; a pinned one (an EP layer's, or one
-    :func:`register_pinned_parameters` names) is read in place."""
+    with grad, whose saved activations and output stay in the pool, and its backward, captured at its first backward
+    into the generation's backward pool, whose gradients are the graph's own outputs. The parameters are static copies,
+    refreshed before each first pass, as FSDP2 re-gathers them each step, possibly elsewhere; a pinned one (an EP
+    layer's, or one :func:`register_pinned_parameters` names) is read in place."""
 
     def __init__(
         self,
@@ -318,6 +365,8 @@ class _CapturedLayer:
         self.key = call.key
         self.recomputes = recomputes
         self.pending = False
+        # A recompute-free backward graph that failed to capture: the layer's graphs go.
+        self.dropped = False
         self.live_parameters: list[torch.Tensor] = []
         self.hidden = torch.empty_like(call.hidden, memory_format=torch.contiguous_format)
         self.keyword_buffers = [torch.empty_like(tensor) for _, tensor in call.keyword_tensors]
@@ -349,6 +398,7 @@ class _CapturedLayer:
         self.swapped = [self.parameters[index] for index in swapped]
         self.trainable = [index for index, parameter in enumerate(call.parameters) if parameter.requires_grad]
         self.new_scope = hooks.scope if hooks is not None else contextlib.nullcontext
+        self.agree = hooks.agree if hooks is not None else None
         self.forward_context = getattr(hooks, "forward", None) or contextlib.nullcontext
         self.scope: contextlib.AbstractContextManager = contextlib.nullcontext()
         # The first pass's results the backward graph reads, kept out of the pool's reuse.
@@ -371,6 +421,9 @@ class _CapturedLayer:
         self.pool_generation = None if recomputes else _recompute_free_pool(call.hidden.device)
         if self.pool_generation is not None:
             pool = self.pool_generation.handle
+            # Where this capture lists what autograd takes from its backward replays.
+            self.taken_slot = len(self.pool_generation.taken)
+            self.pool_generation.taken.append([])
         self._load(call)
         state = hooks.state() if hooks is not None else []
         saved_state = [tensor.clone() for tensor in state]
@@ -415,14 +468,17 @@ class _CapturedLayer:
         return output, gradients
 
     def _capture(self, output: torch.Tensor, gradients: tuple, pool: tuple, *, collective: bool) -> bool:
-        """Capture both graphs; whether they captured. A layer running collectives reports a capture that raised, for
-        its ranks to agree on; any other layer raises, or under ``FALL_BACK`` is refused and keeps its eager checkpoint."""
-        # Outputs stay out of the shared pool, which then holds only what each graph is done with by its end: a later
-        # capture's output placed in an earlier graph's temporaries would be overwritten by that graph's next replay,
-        # and the backward graphs replay in the reverse of their capture.
-        self.output = torch.empty_like(output)
-        self.gradients = [None if gradient is None else torch.empty_like(gradient) for gradient in gradients]
-        self.first_graph, self.backward_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        """Capture both graphs, or without recompute the forward graph; whether they captured. A layer running
+        collectives reports a capture that raised, for its ranks to agree on; any other layer raises, or under
+        ``FALL_BACK`` is refused and keeps its eager checkpoint."""
+        # With recompute, outputs stay out of the shared pool, which then holds only what each graph is done with by its
+        # end: a later capture's output placed in an earlier graph's temporaries would be overwritten by that graph's
+        # next replay, and the backward graphs replay in the reverse of their capture.
+        self.first_graph, self.backward_graph = torch.cuda.CUDAGraph(), None
+        if self.recomputes:
+            self.output = torch.empty_like(output)
+            self.gradients = [None if gradient is None else torch.empty_like(gradient) for gradient in gradients]
+            self.backward_graph = torch.cuda.CUDAGraph()
         try:
             with _collector_paused():
                 with torch.cuda.graph(
@@ -432,20 +488,14 @@ class _CapturedLayer:
                         self.output.copy_(self._first_pass())
                     else:
                         # Held past the capture, so the pool never hands its saved activations to another capture.
-                        self.held_output = self._forward()
-                        with torch.no_grad():
-                            self.output.copy_(self.held_output)
-                self.kept = self.scope.held() if collective and self.recomputes else []
-                with torch.cuda.graph(
-                    self.backward_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"
-                ):
-                    computed = self._recompute_backward() if self.recomputes else self._backward(self.held_output)
-                    pairs = [(b, g) for b, g in zip(self.gradients, computed, strict=True) if g is not None]
-                    for buffer, gradient in pairs:
-                        if buffer.numel() >= _MEMCPY_NUMEL:
-                            buffer.copy_(gradient)
-                    if small := [(b, g) for b, g in pairs if b.numel() < _MEMCPY_NUMEL]:
-                        torch._foreach_copy_(*map(list, zip(*small, strict=True)))
+                        self.output = self.held_output = self._forward()
+                if self.recomputes:
+                    self.kept = self.scope.held() if collective else []
+                    with torch.cuda.graph(
+                        self.backward_graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"
+                    ):
+                        computed = self._recompute_backward()
+                        _copy_into([(b, g) for b, g in zip(self.gradients, computed, strict=True) if g is not None])
         except RuntimeError as error:
             if not collective:
                 if not gpu_fallback.FALL_BACK:
@@ -455,13 +505,50 @@ class _CapturedLayer:
             return False
         return True
 
+    def _capture_backward(self) -> bool:
+        """Capture the recompute-free backward graph at the layer's first backward, its gradients the graph's outputs,
+        in the backward pool; whether it captured, on every rank of a layer running collectives."""
+        graph = torch.cuda.CUDAGraph()
+        self.stream.wait_stream(torch.cuda.current_stream())
+        try:
+            pool = self.pool_generation.backward_pool()
+            with (
+                _collector_paused(),
+                torch.cuda.graph(graph, pool=pool, stream=self.stream, capture_error_mode="thread_local"),
+            ):
+                gradients = []
+                # A gradient on the output gradient's slot, which each replay refills, or on another's storage is
+                # copied, so each parameter takes a storage of its own.
+                seen = {self.output_gradient.untyped_storage().data_ptr()}
+                for gradient in self._backward(self.held_output):
+                    if gradient is not None and gradient.untyped_storage().data_ptr() in seen:
+                        gradient = gradient.clone()
+                    if gradient is not None:
+                        seen.add(gradient.untyped_storage().data_ptr())
+                    gradients.append(gradient)
+            captured = True
+        except RuntimeError as error:
+            if self.agree is None and not gpu_fallback.FALL_BACK:
+                raise
+            logger.warning(f"Capturing a layer's backward graph raised {error}; it runs this backward eagerly.")
+            captured = False
+        finally:
+            torch.cuda.current_stream().wait_stream(self.stream)
+        if self.agree is not None:
+            captured = self.agree(captured)
+        if captured:
+            self.backward_graph, self.gradients = graph, gradients
+        return captured
+
     def _load(self, call: _Call) -> None:
         with torch.no_grad():
-            copies = [self.parameters[index] for index in self.copied]
-            live = [call.parameters[index] for index in self.copied]
-            torch._foreach_copy_([self.hidden, *copies], [call.hidden, *live])
-            for buffer, (_, tensor) in zip(self.keyword_buffers, call.keyword_tensors, strict=True):
-                buffer.copy_(tensor)
+            pairs = [(self.hidden, call.hidden)]
+            pairs += [(self.parameters[index], call.parameters[index]) for index in self.copied]
+            pairs += [
+                (buffer, tensor)
+                for buffer, (_, tensor) in zip(self.keyword_buffers, call.keyword_tensors, strict=True)
+            ]
+            _copy_into(pairs)
 
     def _first_pass(self) -> torch.Tensor:
         # Opened under the call's grad mode, which the scope reads to tell the reentrant passes apart.
@@ -512,13 +599,27 @@ class _CapturedLayer:
                 "call's. Set HALO_CHECKPOINT_GRAPH_TOKENS=0 and HALO_GRAPHS_NO_RECOMPUTE=0 to run the layer eagerly."
             )
         self.output_gradient.copy_(output_gradient)
+        if self.recomputes:
+            for index, gradient in zip(self.trainable, self.gradients[1:], strict=True):
+                live = self.live_parameters[index]
+                # A gradient autograd took over from the last replay would take this replay's values before it
+                # accumulates.
+                if gradient is not None and live.grad is not None and live.grad.data_ptr() == gradient.data_ptr():
+                    live.grad = live.grad.clone()
+            self.backward_graph.replay()
+        else:
+            self.pool_generation.release_taken_gradients()
+            if self.backward_graph is not None or self._capture_backward():
+                self.backward_graph.replay()
+            else:
+                self.dropped = True
+                self.gradients = list(self._backward(self.held_output))
+            self.pool_generation.taken[self.taken_slot] = [
+                (weakref.ref(self.live_parameters[index]), gradient.data_ptr())
+                for index, gradient in zip(self.trainable, self.gradients[1:], strict=True)
+                if gradient is not None
+            ]
         static_gradients = self.gradients[1:]
-        for index, gradient in zip(self.trainable, static_gradients, strict=True):
-            live = self.live_parameters[index]
-            # A gradient autograd took over from the last replay would take this replay's values before it accumulates.
-            if gradient is not None and live.grad is not None and live.grad.data_ptr() == gradient.data_ptr():
-                live.grad = live.grad.clone()
-        self.backward_graph.replay()
         self.pending = False
         if self.pool_generation is not None:
             self.pool_generation.backward_replayed = True
@@ -676,7 +777,7 @@ class _LayerGraphs:
         forward in flight), so the forward's agreement keeps such a call off the graphs on every rank."""
         layer = self.layer()
         self.calls += 1
-        captured = self.captured
+        captured = self._live_capture(layer)
         if captured is not None:
             if call is None:
                 return eager()
@@ -714,7 +815,7 @@ class _LayerGraphs:
         (its checkpoint, or its plain forward where unchecked). Without recompute, one capture serves both."""
         self.calls += 1
         layer = self.layer()
-        captured = self.captured
+        captured = self._live_capture(layer)
         if captured is not None:
             if captured.key == call.key and not captured.pending and captured.reads_parameters_of(call):
                 return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
@@ -766,6 +867,14 @@ class _LayerGraphs:
         _log_refusal(
             self.layer(), "checkpointed again past the checkpoint's budget, it drops its recompute-free graphs"
         )
+
+    def _live_capture(self, layer: nn.Module) -> _CapturedLayer | None:
+        """The capture, dropped where its backward graph failed to capture, on every rank of a layer running
+        collectives alike."""
+        if self.captured is not None and self.captured.dropped:
+            self.captured, self.refused = None, True
+            _log_refusal(layer, "its backward graph failed to capture")
+        return self.captured
 
     def _collective_hooks(self) -> CollectiveGraphHooks | None:
         if not self.hooks_read:
