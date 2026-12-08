@@ -269,9 +269,10 @@ What an EP run has to plan around:
   throughput under EP, so set it only to fit
   ([measured](../optimization/throughput-benchmarks.md#allocator-expandable-segments)).
 - **Dtype contract** (`halo/distributed/expert_parallel/deepep/dispatcher.py`): `topk_weights` must be FP32
-  contiguous; token tensors keep their dtype across dispatch/combine. The wire zero-pads the feature
-  dimension to a multiple of 256 and slices it back symmetrically (GPT-OSS pads its hidden size 2880
-  to 3072), so gradients are exact.
+  contiguous; token tensors keep their dtype across dispatch/combine. The combines zero-pad the feature
+  dimension to a multiple of 256 on the wire and slice it back (GPT-OSS pads its hidden size 2880 to 3072), and the
+  dispatches send the hidden width, so gradients are exact
+  ([Hidden padding](../infrastructure/deepep.md#hidden-padding-hidden--256)).
 - **`ep_buffer_backend: legacy`** selects the V1 CUDA-IPC `deep_ep.Buffer`: numerically identical,
   intranode only. It is rejected at config time for a cross-node group, a dispatch width above 8
   NVLink peers or above `gpus_per_node`, or a rank count DeepEP ships no tuned `Config` for.
