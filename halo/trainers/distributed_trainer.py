@@ -1,12 +1,15 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import contextlib
+import functools
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
+from transformers import PreTrainedModel
 
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
@@ -113,6 +116,39 @@ logger = logging.getLogger(__name__)
 MEMORY_MARGIN_WARN_RATIO = 0.92
 # A batch its collator marks unpadded reaches the model without its all-ones attention mask; 0 keeps the mask.
 DROP_UNPADDED_MASK = env_flag("HALO_DROP_UNPADDED_MASK", True)
+# transformers' per-step ``model.train()`` returns at once where every module already trains; 0 walks the modules.
+SKIP_KEPT_TRAIN_MODE = env_flag("HALO_SKIP_KEPT_TRAIN_MODE", True)
+# The ``train`` methods that set nothing but mode flags when the mode stays (transformers' recasts kernels on a change).
+_FLAG_ONLY_TRAIN = (nn.Module.train, PreTrainedModel.train)
+
+
+def _trains_throughout(module: nn.Module) -> bool:
+    """Whether ``module`` and every submodule train, each under a :data:`_FLAG_ONLY_TRAIN` method."""
+    return (
+        module.training
+        and type(module).train in _FLAG_ONLY_TRAIN
+        and all(_trains_throughout(child) for child in module._modules.values() if child is not None)
+    )
+
+
+def _train_unless_kept(model: nn.Module, mode: bool = True) -> nn.Module:
+    return model if mode is True else type(model).train(model, mode)
+
+
+@contextlib.contextmanager
+def kept_train_mode(model: nn.Module) -> Iterator[None]:
+    """Inside, ``model.train()`` returns at once where every module already trains, which leaves every flag as the
+    walk would. transformers' ``training_step`` calls it every step, and the walk sets each module's flag through
+    ``nn.Module.__setattr__``: ~1 ms of host on Lightning's ~500 modules, at the step's head with the device idle.
+    ``train(False)``, a module in eval mode and a ``train`` of a module's own still take the walk."""
+    if not SKIP_KEPT_TRAIN_MODE or "train" in vars(model) or not _trains_throughout(model):
+        yield
+        return
+    model.train = functools.partial(_train_unless_kept, model)
+    try:
+        yield
+    finally:
+        del model.train
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -634,7 +670,7 @@ class DistributedTrainerMixin(
         self._set_window_end(self.accelerator.sync_gradients)
         try:
             # The EP router hooks' reduces stay in flight across the reentrant checkpoints' nested backwards.
-            with deferred_grad_reductions():
+            with deferred_grad_reductions(), kept_train_mode(model):
                 loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
