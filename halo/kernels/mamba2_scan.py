@@ -39,6 +39,8 @@ MAX_GRID_YZ = 65535
 # forward, which builds every decay-mask factor of the chunk per head.
 _TIME_STEP_HEADS = 16
 _TIME_STEP_FWD_HEADS = 4
+# Rounds of four rows per warp each loop of the per-head sums loads before it adds them, so their loads overlap.
+_HEAD_SUM_UNROLL = 4
 # Steps per block of the intra-chunk decay mask, which the time-step kernel stores as per-step, per-block-pair and
 # within-block factors, so the kernels that apply it take no exponential.
 _DECAY_GROUP = 8
@@ -1082,6 +1084,120 @@ def _time_step_bwd_kernel(
     tl.store(dbias_ptr + out, tl.sum(ddt, axis=0), mask=in_head)
 
 
+@triton.jit
+def _row_sum(src_ptr, rows, split, heads, WARPS: tl.constexpr, BLOCK_H: tl.constexpr, UNROLL: tl.constexpr):
+    """Each head's sum over the rows of a contiguous fp32 ``[rows, heads]``, added as torch's CUDA sum adds them: each
+    of ``split`` warps (1 or ``WARPS``) takes every ``split``-th row into four sums begun at +0 in turn and adds them in
+    order, then each warp in the first half adds its partner's, halving to one."""
+    warp = tl.arange(0, WARPS)[:, None]
+    head = tl.arange(0, BLOCK_H)[None, :]
+    lanes = (warp < split) & (head < heads)
+    sum0 = tl.zeros((WARPS, BLOCK_H), dtype=tl.float32)
+    sum1, sum2, sum3 = sum0, sum0, sum0
+    # A masked row adds +0, which leaves a sum begun at +0 as it is.
+    for start in range(0, rows, 4 * UNROLL * split):
+        for turn in tl.static_range(4 * UNROLL):
+            row = start + turn * split + warp
+            part = tl.load(src_ptr + row * heads + head, mask=lanes & (row < rows), other=0.0)
+            if turn % 4 == 0:
+                sum0 += part
+            elif turn % 4 == 1:
+                sum1 += part
+            elif turn % 4 == 2:
+                sum2 += part
+            else:
+                sum3 += part
+    total = ((sum0 + sum1) + sum2) + sum3
+    for level in tl.static_range(7):
+        if WARPS >> level > 1:
+            total = tl.sum(tl.reshape(total, (2, WARPS >> (level + 1), BLOCK_H)), axis=0)
+    return tl.reshape(total, (BLOCK_H,))
+
+
+@triton.jit(do_not_specialize=["rows", "rows_d", "split", "split_d"])
+def _head_sums_kernel(
+    da_ptr,
+    dbias_ptr,
+    dd_ptr,
+    dA_ptr,
+    ddt_bias_ptr,
+    dD_ptr,
+    rows,
+    rows_d,
+    split,
+    split_d,
+    heads,
+    HAS_BIAS: tl.constexpr,
+    HAS_D: tl.constexpr,
+    WARPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    UNROLL: tl.constexpr,
+):
+    """``dA``, ``d dt_bias`` and ``dD`` in their parameters' dtypes from their parts, one program each."""
+    which = tl.program_id(0)
+    head = tl.arange(0, BLOCK_H)
+    if which == 0:
+        total = _row_sum(da_ptr, rows, split, heads, WARPS, BLOCK_H, UNROLL)
+        tl.store(dA_ptr + head, total.to(dA_ptr.dtype.element_ty), mask=head < heads)
+    elif which == 1:
+        if HAS_BIAS:
+            total = _row_sum(dbias_ptr, rows, split, heads, WARPS, BLOCK_H, UNROLL)
+            tl.store(ddt_bias_ptr + head, total.to(ddt_bias_ptr.dtype.element_ty), mask=head < heads)
+    elif HAS_D:
+        total = _row_sum(dd_ptr, rows_d, split_d, heads, WARPS, BLOCK_H, UNROLL)
+        tl.store(dD_ptr + head, total.to(dD_ptr.dtype.element_ty), mask=head < heads)
+
+
+def _last_pow2(value: int) -> int:
+    return 1 << (value.bit_length() - 1)
+
+
+def _row_sum_split(rows: int, heads: int) -> int | None:
+    """The warps torch's CUDA sum of a contiguous fp32 ``[rows, heads]`` over its rows, from a 16-byte aligned start,
+    splits each head's rows across, as its ``setReduceConfig`` picks them at four heads per thread and 128 threads: 1
+    where one thread adds them all; None where it would split them across blocks too, or heads are not a multiple of
+    four, which takes fewer heads per thread: orders :func:`_row_sum` does not follow."""
+    if heads % 4:
+        return None
+    lanes = min(_last_pow2(heads // 4), 32)
+    warps = min(_last_pow2(rows) if rows < 128 else 128, 128 // lanes)
+    if rows < min(warps * 16, 256):
+        return 1
+    return warps if triton.cdiv(rows, warps) < 256 else None
+
+
+def _head_gradients(
+    da: torch.Tensor,
+    dd: torch.Tensor | None,
+    dbias: torch.Tensor,
+    A: torch.Tensor,
+    D: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """The gradients of ``A``, ``D`` and ``dt_bias`` in their dtypes from the parts the backward stores per chunk, and
+    per row tile for ``D``: one launch where torch's sums and casts take six, with torch's bits, as each head adds its
+    parts in the order torch's sum does. Torch's sum takes the parts where its order is not that one."""
+    heads = da.shape[-1]
+    rows, rows_d = da.numel() // heads, 1 if dd is None else dd.numel() // heads
+    split, split_d = _row_sum_split(rows, heads), _row_sum_split(rows_d, heads)
+    aligned = all(part.data_ptr() % 16 == 0 for part in (da, dbias, dd) if part is not None)
+    if split is None or split_d is None or not aligned:
+        return (
+            da.sum((0, 1)).to(A.dtype),
+            None if D is None else dd.sum((0, 1, 2)).to(D.dtype),
+            None if dt_bias is None else dbias.sum((0, 1)).to(dt_bias.dtype),
+        )
+    dA = torch.empty(heads, device=da.device, dtype=A.dtype)
+    dD = None if D is None else torch.empty(heads, device=da.device, dtype=D.dtype)
+    ddt_bias = None if dt_bias is None else torch.empty(heads, device=da.device, dtype=dt_bias.dtype)
+    _head_sums_kernel[(3,)](
+        da, dbias, dd, dA, ddt_bias, dD, rows, rows_d, split, split_d, heads, HAS_BIAS=dt_bias is not None,
+        HAS_D=D is not None, WARPS=128 // min(_last_pow2(heads // 4), 32), BLOCK_H=triton.next_power_of_2(heads),
+        UNROLL=_HEAD_SUM_UNROLL, num_warps=4,
+    )  # fmt: skip
+    return dA, dD, ddt_bias
+
+
 def _dcb_bands(chunk: int, rows: int, groups: int, chunk_rows: int) -> tuple[_Band, ...]:
     """The dCB kernel's blocks of ``rows`` target rows grouped by the power-of-two width of the sources through their
     last row, at least :data:`_NARROWEST_BAND`, one launch per band, so the masked part of the chunk is not computed;
@@ -1357,16 +1473,18 @@ def chunk_scan_backward(
     da = torch.empty(batch, chunks, heads, **fp32)
     dbias = torch.empty_like(da)
     block_h = min(_TIME_STEP_HEADS, triton.next_power_of_2(heads))
+    # One part goes in as its own sum: torch's sum adds it to +0, which turns only -0 into +0, and the kernel adds it to
+    # a sum begun at +0, which -0 and +0 leave alike.
+    dlast = dlast if dlast.shape[-1] == 1 else dlast.sum(-1)
     _time_step_bwd_kernel[(chunks, batch, triton.cdiv(heads, block_h))](
-        dt_raw, dt_bias, A, scan.dt, ddt_x, dstate_cumsum, dout_cumsum, dintra, dlast.sum(-1), ddt_raw, da, dbias,
+        dt_raw, dt_bias, A, scan.dt, ddt_x, dstate_cumsum, dout_cumsum, dintra, dlast, ddt_raw, da, dbias,
         length, chunks, heads, dt_raw.stride(1), ddt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]),
         HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, LOG_A=log_a, CHUNK=chunk, BLOCK_H=block_h,
         ROW_TILES=dintra.shape[0], TILE_ROWS=chunk // dintra.shape[0], STRICT=strict, num_warps=4,
     )  # fmt: skip
-    dD = None if D is None else dd.sum((0, 1, 2)).to(D.dtype)
-    ddt_bias = None if dt_bias is None else dbias.sum((0, 1)).to(dt_bias.dtype)
+    dA, dD, ddt_bias = _head_gradients(da, dd, dbias, A, D, dt_bias)
     dinitial = None if dinitial is None else dinitial.to(initial_states.dtype)
-    return dx, ddt_raw, da.sum((0, 1)).to(A.dtype), dB, dC, dD, ddt_bias, dinitial
+    return dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinitial
 
 
 class _ChunkScan(torch.autograd.Function):

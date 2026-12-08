@@ -229,10 +229,10 @@ def test_the_recompute_replays_the_scan_and_skips_the_projection(device) -> None
     replayed, discarded = [], []
     stock = nemotron_h.mamba2_conv_scan
 
-    def spy(*arguments, discards_saved, states):
+    def spy(*arguments, discards_saved, states, **options):
         replayed.append(arguments[-1] is not None)
         discarded.append(discards_saved)
-        return stock(*arguments, discards_saved=discards_saved, states=states)
+        return stock(*arguments, discards_saved=discards_saved, states=states, **options)
 
     results, products = [], []
     for wrap in (lambda function: function, scoped_checkpoint_func):
