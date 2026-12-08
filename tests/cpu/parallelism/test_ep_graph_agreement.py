@@ -136,6 +136,7 @@ def test_a_block_every_rank_refused_runs_eagerly_beside_a_replayed_forward(monke
     digest of its own that differs from the forward's agreed one, and as a forward's first block it makes the forward
     agree on no call, so no later block replays either."""
     agreed = AgreedDispatch(buffer=object(), capacity=1024, tokens_uniform=True, call_digest=7)
+    monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", 2048)
     _, replayable = ep_layer.EPMoELayerBase._agree_graph_call(
         SimpleNamespace(
             expert_load_counter=None,
