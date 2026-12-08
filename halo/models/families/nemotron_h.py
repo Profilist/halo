@@ -40,7 +40,12 @@ from halo.kernels.moe_gate_scale import relu_squared, warm_relu_squared
 from halo.kernels.moe_topk_select import warm_topk_select
 from halo.kernels.residual_rms_norm import residual_rms_norm, supports_residual_rms_norm, warm_residual_rms_norm
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.checkpoint_graphs import CollectiveGraphHooks, register_graph_safe_layer, unchecked_graphs_forward
+from halo.models.checkpoint_graphs import (
+    CollectiveGraphHooks,
+    graph_tokens,
+    register_graph_safe_layer,
+    unchecked_graphs_forward,
+)
 from halo.models.gradient_checkpointing import (
     active_recompute_scope,
     install_output_projection,
@@ -61,8 +66,11 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 # Tokens a block's forward must reach for its norm to take the residual kernel: at fewer the host cost of its launches
-# and autograd function outweighs the GPU time it saves, and the step is bound by the host.
+# and autograd function outweighs the GPU time it saves, and the step is bound by the host. A block whose calls replay
+# as CUDA graphs (at most HALO_CHECKPOINT_GRAPH_TOKENS) pays no host cost per replay, so it takes the kernel from
+# _RESIDUAL_NORM_GRAPH_MIN_TOKENS, below which torch's norm is too short to cost more.
 _RESIDUAL_NORM_MIN_TOKENS = 8192
+_RESIDUAL_NORM_GRAPH_MIN_TOKENS = 1024
 
 
 def _projection_kernels_knob(name: str, default: str) -> LinearKernels | None:
@@ -556,11 +564,16 @@ def _patch_gated_norm() -> None:
 
 
 def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
-    """A long forward through a hook-free norm whose weight the hidden state already matches in dtype, so upstream's
-    cast is a no-op."""
+    """A long forward, or a graphed block's forward, through a hook-free norm whose weight the hidden state already
+    matches in dtype, so upstream's cast is a no-op."""
+    tokens = hidden_states.numel() // hidden_states.shape[-1]
+    graphed = (
+        getattr(block, "_checkpoint_graphs", None) is not None
+        and _RESIDUAL_NORM_GRAPH_MIN_TOKENS <= tokens <= graph_tokens()
+    )
     return (
         "past_key_values" not in kwargs
-        and hidden_states.numel() >= _RESIDUAL_NORM_MIN_TOKENS * hidden_states.shape[-1]
+        and (tokens >= _RESIDUAL_NORM_MIN_TOKENS or graphed)
         and uses_block_norm_kernel()
         and isinstance(block.norm, nemotron_modeling.NemotronHRMSNorm)
         and _hook_free(block.norm)
