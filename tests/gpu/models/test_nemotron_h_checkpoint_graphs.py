@@ -362,7 +362,17 @@ def test_recompute_free_refusals_run_eager(device: torch.device) -> None:
 
 def test_refused_calls_run_eager(device: torch.device) -> None:
     """A row of several documents, a call past the token budget, a hook on a submodule and a second forward before the
-    first's backward each run the eager checkpoint."""
+    first's backward each run the eager checkpoint, and the capture replays again after them. With recompute: a
+    recompute-free capture drops for good at a checkpointed call past the budget, which
+    test_recompute_free_refusals_run_eager checks."""
+    os.environ[_NO_RECOMPUTE] = "0"
+    try:
+        _refused_calls_run_eager(device)
+    finally:
+        os.environ.pop(_NO_RECOMPUTE, None)
+
+
+def _refused_calls_run_eager(device: torch.device) -> None:
     model, _ = _model(device, fsdp=False)
     block = next(
         layer for layer in model.model.layers if isinstance(layer.mixer, nemotron_modeling.NemotronHAttention)

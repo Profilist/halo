@@ -63,7 +63,9 @@ class CollectiveGraphHooks:
     in (the transport buffer), a change of which drops the graphs, and whether the call can replay, both the same on
     every rank, so all of them replay a call or none does. ``digest()`` is what this rank's decision reads (the call's
     :func:`call_geometry_digest`, a refusal, its parameters, the capture's state), for the collectives to carry: a call
-    replays only where every rank's is the same, so no rank runs eagerly a call its peers replay. ``state()`` lists the tensors the forward updates in place, put back after the warm-up; ``scope()``
+    replays only where every rank's is the same, so no rank runs eagerly a call its peers replay. A layer whose graphs
+    every rank refused together passes no digest and replays nothing. ``state()`` lists the tensors the forward updates
+    in place, put back after the warm-up; ``scope()``
     opens the recompute scope the two passes share, whose first-pass results stay alive for the backward graph;
     ``forward()``, where given, opens the context a recompute-free forward with grad runs in, as no scope does, and
     without it the layer's graphs recompute;
@@ -72,7 +74,7 @@ class CollectiveGraphHooks:
     EP layer's sync-free budget, beyond which ``prepare`` finds no call replayable anyway)."""
 
     agree: Callable[[bool], bool]
-    prepare: Callable[[int, Callable[[], int]], tuple[tuple, bool]]
+    prepare: Callable[[int, Callable[[], int] | None], tuple[tuple, bool]]
     state: Callable[[], list[torch.Tensor]]
     scope: Callable[[], contextlib.AbstractContextManager]
     pinned: frozenset[int]
@@ -754,7 +756,10 @@ class _LayerGraphs:
             self.replayable = False
             return self.hooks
         keywords = function.keywords if isinstance(function, functools.partial) else {}
-        digest = functools.cache(lambda: self._call_digest(call(), hidden, keywords))
+        # Every rank refuses a layer running collectives together (an agreed capture failure, a rebuilt buffer), so a
+        # refused layer sends no digest: it runs eagerly on every rank, where its own digest would differ from the
+        # forward's first graphed layer's.
+        digest = None if self.refused else functools.cache(lambda: self._call_digest(call(), hidden, keywords))
         self.prepared, self.replayable = self.hooks.prepare(hidden.numel() // max(hidden.shape[-1], 1), digest)
         if self.captured is not None and not _same_key(self.baked, self.prepared):
             self.captured, self.refused = None, True

@@ -67,9 +67,10 @@ _FAST_ADAM_NUM_WARPS = 4
 _SOS_FAST_BLOCK = 2048
 _SOS_FAST_NUM_WARPS = 8
 _SOS_FAST_BLOCKS_PER_PROGRAM = 32
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# H100/H200, B200 and B300, where the multi-tensor launch is plain Triton with nothing architecture-specific and steps
+# each tensor's elements as a lone launch does. Elsewhere each launch steps one tensor at TABLE_SIZE 1, which compiles
+# to a lone tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
