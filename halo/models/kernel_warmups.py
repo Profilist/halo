@@ -25,6 +25,26 @@ _parts: dict[KernelWarmup, int] = {}
 SPLIT_WARMUP_PARTS = env_flag("HALO_KERNEL_WARMUP_PARTS", True)
 
 
+# Tokens one forward of the run carries per device, as it declares them (0: unknown), for warm-ups that skip kernels no
+# forward can reach; set around a load by the loader that knows it (:func:`declared_forward_tokens`).
+_forward_token_budget = 0
+
+
+@contextlib.contextmanager
+def declared_forward_tokens(tokens: int):
+    global _forward_token_budget
+    previous, _forward_token_budget = _forward_token_budget, tokens
+    try:
+        yield
+    finally:
+        _forward_token_budget = previous
+
+
+def forward_token_budget() -> int:
+    """The declared tokens per forward per device of the load in progress, 0 where no loader declared them."""
+    return _forward_token_budget
+
+
 def register_kernel_warmup(warmup: KernelWarmup, fallback: Callable[[], None] | None = None, parts: int = 1) -> None:
     """Idempotent. ``warmup(model)`` is rank-local, takes no collective and compiles only what ``model``'s own
     modules run. ``fallback()`` turns its kernels off for the process, where a GPU cannot build one of them. With

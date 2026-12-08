@@ -46,6 +46,7 @@ from halo.model_loading.parallel.whole_model import (
     load_whole_model,
     move_model_to_local_device,
 )
+from halo.models.kernel_warmups import declared_forward_tokens
 from halo.models.moe.config_fields import require_expert_count
 from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.filesystem import fs_aware_main_first
@@ -294,7 +295,26 @@ def load_ep_model(
 ) -> nn.Module:
     """COLLECTIVE: a MoE distributed by EP, streamed lazily where allowed and readable, else through
     ``from_pretrained``. ``preserve_checkpoint_precision`` marks a full-finetune resume and makes fp32-master coverage
-    strict. A random init draws each rank's slice under the same rule, else the whole model."""
+    strict. A random init draws each rank's slice under the same rule, else the whole model. The load's warm-ups see the
+    run's declared tokens per forward (:func:`declared_forward_tokens`)."""
+    with declared_forward_tokens(pc.forward_token_budget):
+        return _load_ep_model(
+            source,
+            pc,
+            model_class,
+            from_pretrained_kwargs,
+            preserve_checkpoint_precision=preserve_checkpoint_precision,
+        )
+
+
+def _load_ep_model(
+    source: ModelSource,
+    pc: ParallelismConfig,
+    model_class,
+    from_pretrained_kwargs: dict,
+    *,
+    preserve_checkpoint_precision: bool,
+) -> nn.Module:
     # First: ep_config() builds the EP groups on every rank, which no per-rank filesystem probe may precede.
     ep_config = pc.ep_config()
     main = is_global_main_process()
