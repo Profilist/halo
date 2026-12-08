@@ -118,6 +118,22 @@ def test_a_combine_takes_the_choice_once(monkeypatch):
     assert dispatcher.backend.gradient_formats == [True, False, False]
 
 
+def test_the_first_mxfp8_gradient_dispatch_is_logged_once(monkeypatch, caplog):
+    monkeypatch.setattr(ep_dispatcher, "EP_MXFP8_BACKWARD_DISPATCH", True)
+    monkeypatch.setattr(ep_dispatcher, "active_recompute_scope", lambda: None)
+    monkeypatch.setattr(ep_dispatcher, "_mxfp8_gradient_logged", set())
+    monkeypatch.setattr(ep_dispatcher, "is_global_main_process", lambda: True)
+    owner = SimpleNamespace(training=False)
+    bf16 = _dispatcher(monkeypatch, forward_mxfp8=False)
+    with caplog.at_level("INFO", logger=ep_dispatcher.__name__):
+        _combine_and_backward(bf16, _dispatch(bf16, owner), owner, under=False)
+        assert "MXFP8 rows" not in caplog.text, "a bf16 gradient dispatch logged the MXFP8 line"
+        mxfp8 = _dispatcher(monkeypatch, forward_mxfp8=True)
+        for _ in range(3):
+            _combine_and_backward(mxfp8, _dispatch(mxfp8, owner), owner, under=False)
+    assert caplog.text.count("sends its gradient as MXFP8 rows") == 1
+
+
 @pytest.mark.parametrize("under", [False, True])
 @pytest.mark.parametrize("forward_mxfp8", [False, True])
 def test_the_recompute_replays_its_first_pass_choice(monkeypatch, under, forward_mxfp8):

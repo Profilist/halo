@@ -38,6 +38,9 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
+# Holds one entry once this process sent a backward dispatch's gradient as MXFP8 rows and logged it.
+_mxfp8_gradient_logged: set[str] = set()
+
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
 _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
@@ -379,6 +382,10 @@ class DeepEPDispatcher:
         self._mxfp8_gradient_handle = None
         if slot is not None:
             slot["mxfp8_gradient"] = sends
+        if sends and not _mxfp8_gradient_logged:
+            _mxfp8_gradient_logged.add("sent")
+            if is_global_main_process():
+                logger.info("A backward dispatch sends its gradient as MXFP8 rows (HALO_EP_MXFP8_BACKWARD_DISPATCH).")
         return sends
 
     def agree_dispatch(
