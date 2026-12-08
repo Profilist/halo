@@ -1,14 +1,17 @@
 """World-level metrics folded from rank-local sums. TRL's ``log`` averages each process's own ``_metrics`` and only the
-main process reports, so a value over one rank's rows would be logged as the batch's."""
+main process reports, so a value over one rank's rows would be logged as the batch's. A reduction can also be launched
+ahead of its read, which then waits for its host copy alone."""
 
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from itertools import chain
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
 
+from halo.kernels.pinned_staging import PendingRead
 from halo.runtime.collectives import collective_device
 from halo.runtime.ranks import is_multi_rank_run
 
@@ -221,14 +224,14 @@ def _pooled_states(records: Records) -> dict[str, tuple[str, State]]:
     }
 
 
-def _all_reduce_columns(
+def _reduced_columns(
     rank_fold: _RankFold, header: list[float], layout: Schema, group: dist.ProcessGroup | None
-) -> tuple[list[float], list[float], list[float]]:
+) -> tuple[torch.Tensor | None, int]:
     """COLLECTIVE over ``group``: ``header`` and the summed columns in one float64 SUM all-reduce, the max-folded ones
-    in one MAX all-reduce, read back in one host sync."""
+    in one MAX all-reduce, left on their device; returns them (None when empty) and how many are summed."""
     sums, maxes = rank_fold.columns(layout)
     if not (header or sums or maxes):
-        return [], [], []
+        return None, 0
     columns = _column(header + sums + maxes, rank_fold.device or collective_device(group))
     summed = len(header) + len(sums)
     if is_multi_rank_run():
@@ -237,8 +240,23 @@ def _all_reduce_columns(
             dist.all_reduce(columns[:summed], group=group)
         if maxes:
             dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
-    reduced = columns.tolist()
-    return reduced[: len(header)], reduced[len(header) : summed], reduced[summed:]
+    return columns, summed
+
+
+def _split_columns(
+    reduced: list[float], header_width: int, summed: int
+) -> tuple[list[float], list[float], list[float]]:
+    return reduced[:header_width], reduced[header_width:summed], reduced[summed:]
+
+
+def _all_reduce_columns(
+    rank_fold: _RankFold, header: list[float], layout: Schema, group: dist.ProcessGroup | None
+) -> tuple[list[float], list[float], list[float]]:
+    """COLLECTIVE over ``group``: :func:`_reduced_columns` read back in one host sync."""
+    columns, summed = _reduced_columns(rank_fold, header, layout, group)
+    if columns is None:
+        return [], [], []
+    return _split_columns(columns.tolist(), len(header), summed)
 
 
 def _decoded(
@@ -256,6 +274,25 @@ def _decoded(
     return world
 
 
+def _layout_header(schema: Schema, layout: Schema) -> list[float]:
+    """Whether this rank holds a key outside ``layout``, whether it records at all, and which layout keys it holds."""
+    held = {key for key, _ in schema}
+    return [float(not set(schema) <= set(layout)), float(bool(schema)), *(float(key in held) for key, _ in layout)]
+
+
+def _decoded_over_layout(
+    reduced: tuple[list[float], list[float], list[float]],
+    layout: Schema,
+    key_mismatch_error: MismatchErrorFactory | None,
+) -> dict[str, tuple[str, State]] | None:
+    """The world states over ``layout`` off its reduced header and columns, or None when a rank's keys do not fit it
+    or, with ``key_mismatch_error``, the ranks hold different keys; the header makes either verdict every rank's."""
+    (misfits, recording, *holders), sums, maxes = reduced
+    if misfits or (key_mismatch_error is not None and any(0 < count < recording for count in holders)):
+        return None
+    return _decoded(layout, sums, maxes, holders)
+
+
 def _reduce_over_layout(
     rank_fold: _RankFold,
     schema: Schema,
@@ -263,14 +300,9 @@ def _reduce_over_layout(
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
 ) -> dict[str, tuple[str, State]] | None:
-    """COLLECTIVE over ``group``. The world states over ``layout``, or None on every rank when a rank's keys do not fit
-    it or, with ``key_mismatch_error``, the ranks hold different keys."""
-    held = {key for key, _ in schema}
-    header = [float(not set(schema) <= set(layout)), float(bool(schema)), *(float(key in held) for key, _ in layout)]
-    (misfits, recording, *holders), sums, maxes = _all_reduce_columns(rank_fold, header, layout, group)
-    if misfits or (key_mismatch_error is not None and any(0 < count < recording for count in holders)):
-        return None
-    return _decoded(layout, sums, maxes, holders)
+    """COLLECTIVE over ``group``. :func:`_decoded_over_layout` over this flush's reduction."""
+    reduced = _all_reduce_columns(rank_fold, _layout_header(schema, layout), layout, group)
+    return _decoded_over_layout(reduced, layout, key_mismatch_error)
 
 
 def _reduce_over_gathered_schemas(
@@ -292,6 +324,19 @@ def _reduce_over_gathered_schemas(
     return world, union
 
 
+class _LayoutReadAhead(NamedTuple):
+    """A flush's reduction over its layout, launched by :meth:`WorldMetrics.read_ahead` over its first ``recorded``
+    records."""
+
+    group: dist.ProcessGroup | None
+    recorded: int
+    rank_fold: _RankFold
+    schema: Schema
+    reduced: PendingRead
+    header_width: int
+    summed: int
+
+
 def _world_states(
     records: Records,
     layout: Schema,
@@ -306,18 +351,56 @@ def _world_states(
         world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error)
         if world is not None:
             return world, layout
+    return _world_states_over_union(rank_fold, records, schema, layout, group, key_mismatch_error)
+
+
+def _world_states_read_ahead(
+    ahead: _LayoutReadAhead,
+    records: Records,
+    layout: Schema,
+    key_mismatch_error: MismatchErrorFactory | None,
+) -> tuple[dict[str, tuple[str, State]], Schema]:
+    """COLLECTIVE over the read-ahead's group where its reduction misfits: :func:`_world_states` off the reduction
+    ``ahead`` launched."""
+    reduced = _split_columns(ahead.reduced.read(), ahead.header_width, ahead.summed)
+    world = _decoded_over_layout(reduced, layout, key_mismatch_error)
+    if world is not None:
+        return world, layout
+    return _world_states_over_union(ahead.rank_fold, records, ahead.schema, layout, ahead.group, key_mismatch_error)
+
+
+def _world_states_over_union(
+    rank_fold: _RankFold,
+    records: Records,
+    schema: Schema,
+    layout: Schema,
+    group: dist.ProcessGroup | None,
+    key_mismatch_error: MismatchErrorFactory | None,
+) -> tuple[dict[str, tuple[str, State]], Schema]:
+    """COLLECTIVE over ``group``. The world states over the union of the ranks' keys, and the layout the next flush
+    reduces over."""
     world, union = _reduce_over_gathered_schemas(rank_fold, records, schema, group, key_mismatch_error)
     return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
+
+
+def _world_summed(values: Sequence[Count]) -> torch.Tensor:
+    """COLLECTIVE. ``values`` as one float64 column summed over the world, on its device."""
+    local = _column(values, _home_device(values) or collective_device())
+    if is_multi_rank_run():
+        local = local.to(collective_device())
+        dist.all_reduce(local)
+    return local
 
 
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
     counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
-    if is_multi_rank_run():
-        local = local.to(collective_device())
-        dist.all_reduce(local)
-    return local.tolist()
+    return _world_summed(values).tolist()
+
+
+def world_sums_ahead(values: Sequence[Count]) -> PendingRead:
+    """COLLECTIVE. :func:`world_sums`' all-reduce launched on the current stream, read back by the returned read."""
+    return PendingRead(_world_summed(values), inputs=tuple(value for value in values if torch.is_tensor(value)))
 
 
 class WorldMetrics:
@@ -329,6 +412,9 @@ class WorldMetrics:
         self._records: Records = {}
         # Per group, the (key, kind) layout its ranks agreed on last, which the next flush reduces over.
         self._layouts: dict[dist.ProcessGroup | None, Schema] = {}
+        # Records taken so far, which tells a read-ahead whether its flush covers the same ones.
+        self._recorded = 0
+        self._ahead: _LayoutReadAhead | None = None
 
     def __bool__(self) -> bool:
         return bool(self._records)
@@ -375,11 +461,28 @@ class WorldMetrics:
         """One value of the population whose ``q``-th percentile (``q`` in [0, 100]) the key reports."""
         self._record(key, "percentile", q, value)
 
+    def read_ahead(self, *, group: dist.ProcessGroup | None = None) -> None:
+        """COLLECTIVE over ``group`` once a flush agreed its layout: the next :meth:`flush`'s all-reduces, launched on
+        the current stream and copied to host memory without a wait. That flush reads them where nothing was recorded
+        in between, else reduces afresh, so every rank must record alike in between: a train loop records nothing
+        between an optimizer step and its log."""
+        layout = self._layouts.get(group, ())
+        self._ahead = None
+        if not layout or not is_multi_rank_run() or any(_pooled(kind) for _, kind in layout):
+            return
+        rank_fold, schema = _RankFold(self._records), _schema(self._records)
+        header = _layout_header(schema, layout)
+        columns, summed = _reduced_columns(rank_fold, header, layout, group)
+        recorded = tuple(value for _, rows in self._records.values() for row in rows for value in row)
+        reduced = PendingRead(columns, inputs=tuple(value for value in recorded if torch.is_tensor(value)))
+        self._ahead = _LayoutReadAhead(group, self._recorded, rank_fold, schema, reduced, len(header), summed)
+
     def _record(self, key: str, kind: str, *values: Count) -> None:
         recorded, records = self._records.setdefault(key, (kind, []))
         if recorded != kind:
             raise ValueError(f"{key} was recorded as {recorded} and as {kind}")
         records.append(values)
+        self._recorded += 1
 
     def flush(
         self,
@@ -391,7 +494,16 @@ class WorldMetrics:
         """COLLECTIVE over ``group`` (the world when None): every rank calls it, records or not. With
         ``key_mismatch_error`` every rank holding records must name the same keys, else every rank raises it."""
         records, self._records = self._records, {}
-        states, self._layouts[group] = _world_states(records, self._layouts.get(group, ()), group, key_mismatch_error)
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None and (ahead.group is not group or ahead.recorded != self._recorded):
+            # Waited out before the records it reads are dropped.
+            ahead.reduced.read()
+            ahead = None
+        layout = self._layouts.get(group, ())
+        if ahead is None:
+            states, self._layouts[group] = _world_states(records, layout, group, key_mismatch_error)
+        else:
+            states, self._layouts[group] = _world_states_read_ahead(ahead, records, layout, key_mismatch_error)
         world: dict[str, float] = {}
         for key, (kind, state) in states.items():
             world.update(_KINDS[kind][1](key, *state))

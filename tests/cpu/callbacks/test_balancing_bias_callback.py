@@ -102,6 +102,61 @@ def test_deferred_reads_log_and_update_as_the_step_end_reads(monkeypatch):
     assert runs[False][1] == runs[True][1]
 
 
+@pytest.mark.parametrize("exclude_last_slot", [False, True], ids=["all_slots", "discard_slot"])
+def test_a_step_end_read_ahead_steps_counts_and_logs_as_the_step_end(exclude_last_slot):
+    """``read_step_end_ahead``, which the trainer launches during the optimizer update: from step 2 on, the biases, the
+    run totals and the logged ``moe/*`` match the step end's own bit for bit, and the step end then reduces nothing."""
+    runs = {}
+    for ahead in (False, True):
+        model = _Model([_Router(counts=[1, 2, 3, 4]), _Router(counts=[4, 0, 7, 1])])
+        callback, logged, step_end_reduces = BalancingBiasCallback(exclude_last_slot=exclude_last_slot), [], []
+        reduce = callback._reduced_counters
+        callback._reduced_counters = lambda step, routers: step_end_reduces.append(step) or reduce(step, routers)
+        for step in range(1, 5):
+            for router, counts in zip(
+                model.routers, ([1.0, 2.0, 3.0, 4.0], [4.0, float(step), 7.0, 1.0]), strict=True
+            ):
+                router.expert_load_counter = torch.tensor(counts)
+            state = SimpleNamespace(global_step=step - 1)
+            if ahead:
+                callback.read_step_end_ahead(model, state)
+            reduces_before = len(step_end_reduces)
+            state.global_step = step
+            callback.on_step_end(args=None, state=state, control=None, model=model)
+            if ahead and step > 1:
+                assert len(step_end_reduces) == reduces_before, "the step end reduced the counters again"
+                assert all(not router.expert_load_counter.any() for router in model.routers)
+            logs: dict = {}
+            callback.on_log(args=None, state=None, control=None, logs=logs)
+            logged.append(logs)
+        runs[ahead] = (
+            [router.balancing_biases.clone() for router in model.routers],
+            [counts.clone() for counts in callback._run_counts],
+            logged,
+            step_end_reduces,
+        )
+    assert all(torch.equal(a, b) for a, b in zip(runs[False][0], runs[True][0], strict=True))
+    assert all(torch.equal(a, b) for a, b in zip(runs[False][1], runs[True][1], strict=True))
+    assert runs[False][2] == runs[True][2] and all("moe/load_cv" in logs for logs in runs[True][2])
+    assert runs[True][3] == [1, 2, 3, 4], "premise: step 1 reduces at its end, the later steps ahead of it"
+
+
+def test_a_read_ahead_of_another_run_never_stands_in_for_a_step_end():
+    """A run interrupted between its read-ahead and its step end leaves the read-ahead behind; a later ``train()``,
+    whose state is new, steps its biases at its own step end even at the same step number."""
+    model = _Model([_Router(counts=[1, 2, 3, 4])])
+    callback = BalancingBiasCallback()
+    _step(callback, model)
+    interrupted = SimpleNamespace(global_step=1)
+    callback.read_step_end_ahead(model, interrupted)
+    stepped = model.routers[0].balancing_biases.clone()
+    model.routers[0].expert_load_counter = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    callback.on_step_end(args=None, state=SimpleNamespace(global_step=2), control=None, model=model)
+    assert not torch.equal(model.routers[0].balancing_biases, stepped), (
+        "the new run's step 2 took the stale read-ahead"
+    )
+
+
 def test_missing_counter_is_created_at_the_bias_width():
     router = _Router(counts=None, num_experts=5)
     _step(BalancingBiasCallback(), _Model([router]))

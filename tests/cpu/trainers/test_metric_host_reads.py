@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""Between logs a step reads metrics back only for the efficiency callback; a log reads world metrics and tokens once.
-On a host-bound step every device-to-host read drains the stream, turning the GPU's queue into idle time."""
+"""Between logs a step reads metrics back only for the efficiency callback; a log reads world metrics, tokens and the
+loss once. On a host-bound step every device-to-host read drains the stream, turning the GPU's queue into idle time, so
+each is a host copy the optimizer update launched (``HALO_STEP_TAIL_READS``), read where it is due."""
 
 import datetime
 import json
@@ -20,6 +21,7 @@ from trl import SFTConfig
 
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.distributed import fsdp, mesh
+from halo.kernels.pinned_staging import PendingRead
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.gloo import run_gloo_ranks
@@ -42,6 +44,7 @@ METRIC_SOURCES = (
     "halo/trainers/metrics/world_metrics.py",
     "halo/trainers/metrics/token_metrics.py",
     "halo/trainers/metrics/stored_metrics.py",
+    "halo/trainers/metrics/step_tail.py",
     "halo/trainers/sft.py",
     "halo/callbacks/efficiency.py",
     "halo/runtime/consensus.py",
@@ -83,16 +86,26 @@ class _TokenLedger(TrainerCallback):
 
 
 def _count_reads(windows: _StepWindows) -> None:
+    """Each tensor read, and each read of a host copy a ``PendingRead`` holds as one ``pending`` read of its caller."""
+    muted = []
+
     def counting(name, original):
         def read(self, *args, **kwargs):
-            if windows.step is not None:
+            if windows.step is not None and not muted:
                 windows.reads[windows.step][(name, _source(sys._getframe(1).f_code.co_filename))] += 1
-            return original(self, *args, **kwargs)
+            if name != "pending":
+                return original(self, *args, **kwargs)
+            muted.append(True)
+            try:
+                return original(self, *args, **kwargs)
+            finally:
+                muted.pop()
 
         return read
 
     for name in _READS:
         setattr(torch.Tensor, name, counting(name, getattr(torch.Tensor, name)))
+    PendingRead.read = counting("pending", PendingRead.read)
 
 
 def _record_batch_tokens(seen: list[int]) -> None:
@@ -193,15 +206,12 @@ def _metric_reads(counts: dict) -> dict:
     return {key: count for key, count in counts.items() if key[1].startswith(METRIC_SOURCES)}
 
 
-# The callback's step end: the input-token world sum and the step's attention work.
-_MEASURED_STEP_READS = {
-    ("tolist", "halo/trainers/metrics/world_metrics.py"): 1,
-    ("tolist", "halo/trainers/metrics/token_metrics.py"): 1,
-}
+# The callback's step end: the input-token and data-wait world sum (no attention work while MFU is not reported).
+_MEASURED_STEP_READS = {("pending", "halo/trainers/metrics/token_metrics.py"): 1}
 
 
 def test_a_plain_step_reads_its_metrics_back_only_for_the_efficiency_callback(runs):
-    """The callback reads the input-token sum and attention work at the boundary its step clock already waits on."""
+    """The callback reads the input-token sum at the boundary its step clock already waits on."""
     efficiency, results = runs
     expected = _MEASURED_STEP_READS if efficiency else {}
     for rank, result in enumerate(results):
@@ -209,10 +219,16 @@ def test_a_plain_step_reads_its_metrics_back_only_for_the_efficiency_callback(ru
         assert _metric_reads(reads) == expected, f"rank {rank}: {reads}"
 
 
-def test_a_logged_step_reads_the_world_metrics_and_the_token_counts_once_each(runs):
-    """The loss metrics' flush and the token counters' sum, beside a measured step's own."""
+def test_a_logged_step_reads_the_world_metrics_the_token_counts_and_the_loss_once_each(runs):
+    """The loss metrics' flush, the token counters' sum and the loss gather, beside a measured step's own; the gradient
+    norm is the one read off a tensor."""
     efficiency, results = runs
-    logged = {("tolist", "halo/trainers/metrics/world_metrics.py"): 2}
+    logged = {
+        ("pending", "halo/trainers/metrics/world_metrics.py"): 1,
+        ("pending", "halo/trainers/metrics/token_metrics.py"): 1,
+        ("pending", "halo/trainers/metrics/step_tail.py"): 1,
+        ("item", "halo/trainers/metrics/step_tail.py"): 1,
+    }
     expected = Counter(logged) + Counter(_MEASURED_STEP_READS) if efficiency else logged
     for rank, result in enumerate(results):
         reads = result["reads"][LOGGED_STEP]

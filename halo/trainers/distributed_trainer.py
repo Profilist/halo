@@ -91,6 +91,7 @@ from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.metrics.step_tail import StepTailReadsMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
@@ -230,6 +231,7 @@ class DistributedTrainerMixin(
     ModeSetupMixin,
     NonFiniteStepGuardMixin,
     PipelineTrainerMixin,
+    StepTailReadsMixin,
     TokenMetricsMixin,
     TPLeaderBroadcastMixin,
 ):
@@ -738,6 +740,8 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        # Last, so its step-end reads launch behind every other hook's work.
+        self._install_step_tail_reads()
         return self.optimizer
 
     def cleanup_ep(self):

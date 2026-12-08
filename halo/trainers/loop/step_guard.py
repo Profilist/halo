@@ -204,13 +204,15 @@ class NonFiniteStepGuardMixin:
 
     def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
         """Settle the unread verdict first, so a log reports it and a checkpoint's optimizer state counts applied steps
-        only. A window's loss is over its applied steps, NaN at none."""
+        only. A window's loss is over its applied steps, NaN at none. A step whose log was read during its update logs
+        through ``StepTailReadsMixin._finish_step_tail``, which the host class must also carry."""
         control = self.control
         if control.should_log or control.should_evaluate or control.should_save:
             self._settle_device_verdict()
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan
+        self._finish_step_tail(tr_loss, *args, **kwargs)
         super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
         self._window_loss_scale = 1.0
         if self._globalstep_last_logged == self.state.global_step:

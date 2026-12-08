@@ -1,5 +1,6 @@
 """Small host tables staged to the GPU through reusable pinned buffers, so a launch's argument table neither allocates
-pinned memory nor waits on a pageable copy each call."""
+pinned memory nor waits on a pageable copy each call; and small device results read back through pinned memory, so the
+copy queues on the stream and its reader waits for it alone."""
 
 from __future__ import annotations
 
@@ -41,3 +42,25 @@ def stage_to_device(rows: Sequence[Sequence[int | float]], dtype: torch.dtype, d
     slots[cursor] = (buf, done)
     _pinned_rings[key] = (slots, (cursor + 1) % len(slots))
     return out
+
+
+class PendingRead:
+    """``values`` copied to host memory on the current stream without a wait; :meth:`read` waits for that copy alone.
+    ``inputs``, tensors another stream allocated that the queued work reads, are recorded on this one, so their memory
+    is not handed out under it however early they are dropped."""
+
+    def __init__(self, values: torch.Tensor, inputs: tuple = ()):
+        for tensor in inputs:
+            if tensor.is_cuda:
+                tensor.record_stream(torch.cuda.current_stream(tensor.device))
+        # Non-blocking to the CPU lands in pinned memory, so the copy queues on the stream.
+        self._host = values.detach().to("cpu", non_blocking=True)
+        self._landed = None
+        if values.is_cuda:
+            self._landed = torch.cuda.Event()
+            self._landed.record()
+
+    def read(self) -> list[float]:
+        if self._landed is not None:
+            self._landed.synchronize()
+        return self._host.tolist()

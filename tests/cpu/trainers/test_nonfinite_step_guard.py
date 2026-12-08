@@ -20,6 +20,7 @@ from halo.configs.parser import HaloArgumentParser
 from halo.configs.script_arguments import CommonScriptArguments
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.metrics.step_tail import StepTailReadsMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, is_clipping_enabled
 from halo.trainers.sft import DistributedSFTTrainer
@@ -352,9 +353,9 @@ class _Rows(torch.utils.data.Dataset):
         return {"x": self.x[i], "y": self.y[i]}
 
 
-class _GuardedTrainer(GradientClippingMixin, NonFiniteStepGuardMixin, TokenMetricsMixin, Trainer):
+class _GuardedTrainer(GradientClippingMixin, NonFiniteStepGuardMixin, StepTailReadsMixin, TokenMetricsMixin, Trainer):
     """``DistributedTrainerMixin.create_optimizer``'s install, behind the clipping mixin as the spine composes them; the guard's
-    batch fetch is timed through the token-metrics mixin."""
+    batch fetch is timed through the token-metrics mixin, and its log pass reaches the step tail's."""
 
     def create_optimizer(self, model=None):
         super().create_optimizer(model)

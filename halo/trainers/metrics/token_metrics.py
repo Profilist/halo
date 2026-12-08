@@ -1,5 +1,6 @@
 """Per-batch token accounting and attention-score work. Nothing syncs the host per micro-batch: counts sum over the
-world in one all-reduce per log, and the attention work is read once per optimizer step."""
+world in one all-reduce per log, and the attention work is read once per optimizer step. Either reduction can be
+launched during the step's optimizer update and read where it was due."""
 
 from __future__ import annotations
 
@@ -9,11 +10,13 @@ from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import torch
+from transformers import TrainerState
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.pinned_staging import PendingRead
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
-from halo.trainers.metrics.world_metrics import world_sums
+from halo.trainers.metrics.world_metrics import world_sums, world_sums_ahead
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +83,12 @@ class TokenMetricsMixin:
     _unsummed_input_tokens: int | torch.Tensor = 0
     # Seconds this rank blocked fetching batches since the last :meth:`drain_step_work`.
     _data_wait_seconds: float = 0.0
+    # Set by the first ``training_step`` where a callback took the trainer as its step-work source.
+    _step_work_source_bound: bool = False
+    # (train state, optimizer step, its step work or token counts) launched during that step's update, read where each
+    # was due; the state, which each ``train()`` builds afresh, keeps an interrupted run's from a later run's step.
+    _step_work_ahead: tuple[TrainerState, int, PendingRead, PendingRead | None] | None = None
+    _token_counts_ahead: tuple[TrainerState, int, PendingRead] | None = None
 
     def _track_num_input_tokens(self, inputs) -> None:
         """In HF's ``"all"`` mode each micro-batch adds its attended tokens (:func:`count_attended_tokens`), padding
@@ -172,6 +181,7 @@ class TokenMetricsMixin:
             for callback in self.callback_handler.callbacks:
                 bind = getattr(callback, "bind_attention_work_source", None)
                 if bind is not None:
+                    self._step_work_source_bound = True
                     self._attention_layout = bind(self)
         if self._attention_layout is None:
             return
@@ -186,19 +196,41 @@ class TokenMetricsMixin:
         self._local_attention_work_accum = step if prev is None else prev + step
 
     def drain_step_work(self) -> tuple[float, int, float]:
-        """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
-        seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
-        the wait is the mean over ranks."""
+        """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step, unless :meth:`read_step_work_ahead` launched it
+        during the step's update: ``(attention FLOPs, documents, data-wait seconds)``. The first two are rank-local, as
+        each pipeline stage costs documents through its own layer slice; the wait is the mean over ranks."""
+        ahead, self._step_work_ahead = self._step_work_ahead, None
+        if ahead is not None and ahead[0] is self.state and ahead[1] == self.state.global_step:
+            _, _, sums, work = ahead
+            return self._settle_step_work(*sums.read(), None if work is None else work.read())
         wait_sum = self._sum_input_tokens(self._data_wait_seconds)
         self._data_wait_seconds = 0.0
+        accum = getattr(self, "_local_attention_work_accum", None)
+        self._local_attention_work_accum = None
+        return self._settle_step_work(None, wait_sum, None if accum is None else accum.tolist())
+
+    def read_step_work_ahead(self) -> None:
+        """COLLECTIVE. In HF's ``"all"`` mode, :meth:`drain_step_work`'s all-reduce and reads, launched on the current
+        stream during the update of the optimizer step after ``state.global_step``, once its batches are all counted."""
+        sums = world_sums_ahead([self._unsummed_input_tokens, self._data_wait_seconds])
+        self._unsummed_input_tokens, self._data_wait_seconds = 0, 0.0
+        accum = getattr(self, "_local_attention_work_accum", None)
+        self._local_attention_work_accum = None
+        work = None if accum is None else PendingRead(accum, inputs=(accum,))
+        self._step_work_ahead = (self.state, self.state.global_step + 1, sums, work)
+
+    def _settle_step_work(
+        self, tokens: float | None, wait_sum: float, work: list[float] | None
+    ) -> tuple[float, int, float]:
+        """The drained step work off its host numbers; ``tokens``, a world input-token sum not yet counted, is added."""
+        if tokens is not None and self.args.include_num_input_tokens_seen == "all":
+            self.state.num_input_tokens_seen += int(tokens)
         data_wait = (
             wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
         )
-        accum = getattr(self, "_local_attention_work_accum", None)
-        if accum is None:
+        if work is None:
             return 0.0, 0, data_wait
-        self._local_attention_work_accum = None
-        flops, documents = accum.tolist()
+        flops, documents = work
         return flops, int(documents), data_wait
 
     def _extract_output_token_count(self, inputs):
@@ -223,17 +255,35 @@ class TokenMetricsMixin:
         self._local_unmasked_token_accum = local if prev is None else prev + local
 
     def _drain_token_counts(self):
-        """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
-        rank contributes, so sequence-level trainers log nothing."""
-        accum = getattr(self, "_local_unmasked_token_accum", None)
-        input_tokens, output_tokens, flos = world_sums(
-            [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
+        """COLLECTIVE unless :meth:`read_token_counts_ahead` launched this step's during its update. One all-reduce read
+        back once, and all three reset. The loss-token total stays unset until some rank contributes, so
+        sequence-level trainers log nothing."""
+        ahead, self._token_counts_ahead = self._token_counts_ahead, None
+        if ahead is not None and ahead[0] is self.state:
+            self._count_tokens(*ahead[2].read())
+            if ahead[1] == self.state.global_step:
+                return
+        self._count_tokens(*world_sums(self._take_token_counts()))
+
+    def read_token_counts_ahead(self) -> None:
+        """COLLECTIVE. :meth:`_drain_token_counts`' all-reduce, launched on the current stream during the update of the
+        optimizer step after ``state.global_step``; the drain of its log counts it."""
+        self._token_counts_ahead = (
+            self.state,
+            self.state.global_step + 1,
+            world_sums_ahead(self._take_token_counts()),
         )
+
+    def _take_token_counts(self) -> list[int | float | torch.Tensor]:
+        """This rank's input tokens, loss tokens and FLOPs not yet summed, each reset."""
+        accum = getattr(self, "_local_unmasked_token_accum", None)
+        counts = [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
+        self._unsummed_input_tokens, self.current_flos, self._local_unmasked_token_accum = 0, 0, None
+        return counts
+
+    def _count_tokens(self, input_tokens: float, output_tokens: float, flos: float) -> None:
         self.state.num_input_tokens_seen += int(input_tokens)
         self.state.total_flos += flos
-        self._unsummed_input_tokens = 0
-        self.current_flos = 0
-        self._local_unmasked_token_accum = None
         output_tokens = int(output_tokens) // self.parallelism_config.non_dp_replication_factor
         previous = getattr(self, "_cumulative_unmasked_output_tokens", None)
         if previous is not None or output_tokens > 0:
