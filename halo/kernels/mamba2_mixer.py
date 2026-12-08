@@ -127,26 +127,25 @@ class _ConvScan(torch.autograd.Function):
         batch, length, _ = projected.shape
         inner, channels = geometry.inner, geometry.conv_channels
         dconv_out = torch.empty_like(conv_out)
-        ddt = torch.empty(batch, length, geometry.heads, device=projected.device, dtype=projected.dtype)
-        if dy is None:
-            dy = projected.new_zeros(batch, length, geometry.heads, geometry.head_dim)
-        x, B, C = _scan_views(conv_out, geometry)
-        dx, dB, dC = _scan_views(dconv_out, geometry)
-        _, _, dA_log, _, _, dD, ddt_bias, _ = chunk_scan_backward(
-            dy, None, x, projected[..., inner + channels :], A_log, B, C, D, dt_bias, None, SavedChunkScan(*saved),
-            geometry.chunk, True, geometry.dt_limit, ScanGradients(dx, ddt, dB, dC), log_a=True,
-        )  # fmt: skip
         if _rows_around(dgate, projected):
             # The gated norm wrote the gate's gradient into rows of the projection's width (its strided dgate).
             dprojected = dgate.as_strided(projected.shape, projected.stride())
         else:
-            # Allocated once the scan's backward has released its state, as the eager path's joined gradient is.
             dprojected = torch.empty_like(projected)
             if dgate is None:
                 dprojected[..., :inner].zero_()
             else:
                 _copy_columns(dgate if dgate.stride(-1) == 1 else dgate.contiguous(), dprojected[..., :inner])
-        _copy_columns(ddt, dprojected[..., inner + channels :])
+        if dy is None:
+            dy = projected.new_zeros(batch, length, geometry.heads, geometry.head_dim)
+        x, B, C = _scan_views(conv_out, geometry)
+        dx, dB, dC = _scan_views(dconv_out, geometry)
+        # The time steps' gradient goes straight into its columns of the projection's.
+        ddt = dprojected[..., inner + channels :]
+        _, _, dA_log, _, _, dD, ddt_bias, _ = chunk_scan_backward(
+            dy, None, x, projected[..., inner + channels :], A_log, B, C, D, dt_bias, None, SavedChunkScan(*saved),
+            geometry.chunk, True, geometry.dt_limit, ScanGradients(dx, ddt, dB, dC), log_a=True,
+        )  # fmt: skip
         dconv_weight, dconv_bias = causal_conv1d_backward(
             dconv_out,
             projected[..., inner : inner + channels],
