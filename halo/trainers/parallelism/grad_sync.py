@@ -15,6 +15,7 @@ from halo.distributed.fsdp import (
     fsdp2_modules,
     fsdp2_param_groups,
     install_bf16_wire_reduce,
+    install_next_forward_gathers,
     reject_unfinished_fsdp2_backward,
 )
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
@@ -166,6 +167,17 @@ class GradientSyncMixin:
             lambda: getattr(self, "_qlora_grad_sync", False),
             self._sync_qlora_grads,
         )
+
+    def _install_next_forward_gathers(self) -> None:
+        """Start the next forward's FSDP2 all-gathers inside each optimizer step (``HALO_FSDP_OPT_OVERLAP``), except the
+        zero-LR step a state restore takes, after which the restored weights may still be written. Idempotent."""
+        if self.optimizer is None or getattr(self, "_next_forward_gathers_installed", False):
+            return
+        optimizer = getattr(self.optimizer, "optimizer", self.optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        install_next_forward_gathers(
+            self.model, optimizer, lambda: not getattr(self, "_materializing_optimizer_state", False)
+        )
+        self._next_forward_gathers_installed = True
 
     def _sync_qlora_grads(self) -> None:
         """DP-average every trainable grad once per optimizer step, over the membership :func:`agree_grad_presence`

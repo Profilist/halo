@@ -75,6 +75,12 @@ MOE_UNITS = env_flag("HALO_FSDP_MOE_UNITS", True)
 # takes a group of its own, gathered last (and unsharded as the backbone's forward returns, since a fused loss reads its
 # weight without calling it) instead of first with the root's. 0 keeps each gather at its group's forward.
 FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+# The next forward's all-gathers under the optimizer step: an optimizer that can step a subset first (AdamWBF16) updates
+# the parameters of every group the outermost ZeRO-2 group gathers, FSDP2's gather streams wait for that alone, and
+# once the step has queued the rest (the EP experts, about 8 ms of update at Lightning ep8) each group starts its gather
+# as the forward's prefetch would, beside that update; the forward's pre-hooks find them in flight. 0 keeps every
+# gather at the forward's start.
+OPT_OVERLAP = env_flag("HALO_FSDP_OPT_OVERLAP", False)
 # When no MTP head reuses the untied output head, reduce-scatter and reshard it as soon as its weight gradient
 # accumulates at the start of backward rather than at the root final callback (overlaps its 1.41 GB RS across all
 # decoder layers and frees ~1.31 GiB during backward). 0 restores the deferred root-callback reduce.
@@ -797,6 +803,57 @@ def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
     """Each ``fully_shard`` module's parameter group, once each (a multi-layer unit's layers share one)."""
     groups = (module._get_fsdp_state()._fsdp_param_group for module in fsdp2_modules(model))
     return list({id(group): group for group in groups if group is not None}.values())
+
+
+def _next_forward_groups(model: nn.Module) -> list[FSDPParamGroup]:
+    """The groups the outermost FSDP2 module of ``model`` gathers as its forward starts, in its order: its own, then
+    each it prefetches; none where it prefetches nothing or any of them reshards after its forward (ZeRO-3), which
+    holds no gather across the step."""
+    root = next(iter(fsdp2_modules(model)), None)
+    if root is None:
+        return []
+    state = root._get_fsdp_state()
+    if not state._states_to_forward_prefetch:
+        return []
+    states = [state, *state._states_to_forward_prefetch]
+    groups = [s._fsdp_param_group for s in states if s._fsdp_param_group is not None]
+    return [] if any(group._reshard_after_forward for group in groups) else groups
+
+
+def install_next_forward_gathers(model: nn.Module, optimizer, active: Callable[[], bool]) -> int:
+    """Under :data:`OPT_OVERLAP`, start the next forward's all-gathers inside each step of ``optimizer`` that
+    ``active`` admits: the step queues the update of the gathered parameters first, FSDP2's gather streams wait for that
+    work alone, and after the step every group of :func:`_next_forward_groups` starts its gather as the forward's
+    prefetch would, which the forward's pre-hooks find in flight. Returns the group count: 0 with the knob off, for
+    an optimizer without ``register_lead_hook``, or with no group to gather. Every rank issues the same gathers in the
+    same order, as the forward's prefetch does."""
+    groups = _next_forward_groups(model) if OPT_OVERLAP and hasattr(optimizer, "register_lead_hook") else []
+    if not groups:
+        return 0
+
+    def ready() -> bool:
+        # The gather streams exist once the first forward's lazy init ran; a zero-LR state restore can step before.
+        return active() and hasattr(groups[0].comm_ctx, "all_gather_stream")
+
+    def wait_for_lead() -> None:
+        if ready():
+            comm_ctx = groups[0].comm_ctx
+            stream = comm_ctx.device_handle.current_stream()
+            comm_ctx.all_gather_copy_in_stream.wait_stream(stream)
+            comm_ctx.all_gather_stream.wait_stream(stream)
+
+    def gather(*_) -> None:
+        if ready():
+            for group in groups:
+                FSDPParamGroup._prefetch_unshard(group, "forward")
+
+    optimizer.register_lead_hook(
+        [param.sharded_param for group in groups for param in group.fsdp_params], wait_for_lead
+    )
+    optimizer.register_step_post_hook(gather)
+    if is_global_main_process():
+        logger.info(f"  ✓ {len(groups)} FSDP2 groups start their next-forward all-gather under the optimizer step")
+    return len(groups)
 
 
 class Bf16WireReduceScatter(ReduceScatter):
