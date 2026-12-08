@@ -556,7 +556,9 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
 The first pass of a reentrant checkpoint whose agreed capacity (the largest token count of the dispatch group,
 `ep_dispatch_capacity`) is at most `HALO_EP_SYNC_FREE_TOKENS` (2,048) dispatches with `do_cpu_sync=False`, on a family
 that declares its block graph-safe (`_CHECKPOINT_GRAPHS`, Nemotron-H) and a dispatch group within one NVLink domain
-(`HALO_EP_SYNC_FREE_DISPATCH`). The reentrant scope keeps the worst-case receive's saved tensors to one layer at a time. The host then waits for no receive count: DeepEP sizes
+(`HALO_EP_SYNC_FREE_DISPATCH`), on an SM100/SM103 GPU: elsewhere the quack expert FFN is off, and torch's grouped path
+saves four activations at every slot of the worst case (1.7 GiB a Lightning layer at 2,048 tokens), which the
+recompute-free graphs below would hold for the step on an 80 GB GPU with no recompute plan to see them. The reentrant scope keeps the worst-case receive's saved tensors to one layer at a time. The host then waits for no receive count: DeepEP sizes
 the receive for the most every rank can send at that capacity, the rows past the received count
 (`psum_num_recv_tokens_per_scaleup_rank[-1]`) hold garbage, and the counting sort reads that count on the device,
 treats the rows past it as padding and sizes its outputs for every slot, zeros past `offs[-1]`. The grouped GEMMs stop
