@@ -55,6 +55,10 @@ LABELLED_ROW_GRANULE = 512
 # beside the largest batches. Each extra chunk re-reads and re-writes the whole head gradient and adds three GEMMs and
 # kernel launches.
 FUSED_LOSS_CHUNK_LOGITS = 2**30
+# Elements per program where the backward scales a contiguous gradient as one flat run, one 16-element stretch a thread:
+# Liger's launch, one program per row of the head's 2,688 columns, masks a third of each 4,096-lane block and moves the
+# head gradient at under half of the bandwidth. The arithmetic per element is the kernel's own either way.
+_FLAT_SCALE_COLUMNS = 16384
 
 
 @functools.lru_cache(maxsize=1)
@@ -124,6 +128,23 @@ def patch_loss_utils_cross_entropy() -> None:
     loss_utils.nn = _LOSS_UTILS_NN
 
 
+def _scale_flat(grad: torch.Tensor, grad_output: torch.Tensor, num_warps: int) -> None:
+    """``grad *= grad_output`` in place for a contiguous ``grad``, by Liger's kernel over its elements as rows of
+    :data:`_FLAT_SCALE_COLUMNS`, the remainder in one more program: the same per-element product and rounding as its
+    launch over the gradient's own rows."""
+    flat = grad.view(-1)
+    rows, tail = divmod(flat.numel(), _FLAT_SCALE_COLUMNS)
+    block = min(liger_flce_ops.MAX_FUSED_SIZE, _FLAT_SCALE_COLUMNS)
+    if rows:
+        liger_flce_ops.element_mul_kernel[(rows,)](
+            flat, _FLAT_SCALE_COLUMNS, grad_output, _FLAT_SCALE_COLUMNS, BLOCK_SIZE=block, num_warps=num_warps
+        )
+    if tail:
+        liger_flce_ops.element_mul_kernel[(1,)](
+            flat[rows * _FLAT_SCALE_COLUMNS :], tail, grad_output, tail, BLOCK_SIZE=block, num_warps=num_warps
+        )
+
+
 def _scale_flce_gradients(
     grad_output: torch.Tensor,
     grad_input: torch.Tensor,
@@ -141,7 +162,9 @@ def _scale_flce_gradients(
         (grad_weight, None if grad_weight is None else grad_weight.stride(-2), grad_input.shape[-1]),
         (grad_bias, None if grad_bias is None else grad_bias.stride(-1), 1),
     ):
-        if grad is not None:
+        if grad is not None and grad.is_contiguous() and grad.numel() >= _FLAT_SCALE_COLUMNS:
+            _scale_flat(grad, grad_output, num_warps)
+        elif grad is not None:
             liger_flce_ops.element_mul_kernel[(grad.shape[0],)](
                 grad, stride, grad_output, columns, BLOCK_SIZE=block, num_warps=num_warps
             )
@@ -329,7 +352,7 @@ def _labelled_rows_forward(
 def _warm_head_gemms(weight: torch.Tensor) -> None:
     """Launch the head GEMMs :func:`_labelled_rows_forward` runs, logits, input gradient (MXFP8 ones too under
     ``HALO_FLCE_MXFP8``) and both weight-gradient accumulators, at every row count a chunk of padded labelled rows can
-    take, then the forward itself once."""
+    take, then the forward itself once, and the backward's flat gradient scale over a whole run and a remainder."""
     vocab, width = weight.shape
     widest = FUSED_LOSS_CHUNK_LOGITS // vocab
     if widest < LABELLED_ROW_GRANULE:
@@ -374,11 +397,14 @@ def _warm_head_gemms(weight: torch.Tensor) -> None:
             return_predicted_tokens=False,
             chunk_mem_const=fused_loss_chunk_budget(rows, weight),
         )
+    unit = torch.ones((), device=weight.device, dtype=torch.float32)
+    _scale_flce_gradients(unit, hidden[: _FLAT_SCALE_COLUMNS // width + 1], None, None)
 
 
 def warm_labelled_rows_loss(model: nn.Module) -> None:
     """Load the kernels the labelled-rows fused loss can launch, its head GEMMs at every padded row count, the
-    compaction and the cross-entropy kernel, so no step loads or compiles one mid-run. Rank-local, no collective; a no-op with the knob off or a head that is not a plain CUDA ``nn.Linear`` in a half
+    compaction, the cross-entropy kernel and the backward's gradient scale, so no step loads or compiles one mid-run.
+    Rank-local, no collective; a no-op with the knob off or a head that is not a plain CUDA ``nn.Linear`` in a half
     dtype."""
     head = base_transformers_model(model).get_output_embeddings()
     if not (SKIP_UNLABELLED_ROWS and isinstance(head, nn.Linear)):
