@@ -1,7 +1,11 @@
 """Job-wide DeepEP knobs, read once from the environment. Imports no backend or process group, so the rank-uniform
 check reads them without loading DeepEP, and a test reloads this module alone to re-resolve them."""
 
-from halo.env import env_flag, env_non_negative_int, env_positive_int
+import logging
+
+from halo.env import env_flag, env_int, env_non_negative_int, env_positive_int
+
+logger = logging.getLogger(__name__)
 
 # 0 restores the per-layer capacity all-reduce, for a model whose later MoE layers dispatch more
 # tokens than its first.
@@ -23,8 +27,9 @@ DEEPEP_COMBINE_GRAD_NUM_SMS = env_non_negative_int("HALO_DEEPEP_COMBINE_GRAD_NUM
 DEEPEP_DISPATCH_NUM_SMS = env_non_negative_int("HALO_DEEPEP_DISPATCH_NUM_SMS", 64)
 # The forward dispatch and the output gradient's dispatch send rows at the hidden width rather than zero-padded to the
 # 256-column multiple only the combine kernels assert (the dispatch kernel takes its row bytes from the tensor): no pad
-# pass and fewer bytes on the wire. Off until a GPU run shows DeepEP's host side takes the narrower rows.
-EP_UNPADDED_DISPATCH = env_flag("HALO_EP_UNPADDED_DISPATCH", False)
+# pass and fewer bytes on the wire. DeepEP takes the narrower rows: the 2-GPU dispatch-width test holds losses and
+# gradients bit for bit against padded rows (on). 0 pads them to the wire.
+EP_UNPADDED_DISPATCH = env_flag("HALO_EP_UNPADDED_DISPATCH", True)
 # RDMA queue-pair count (0 = auto); more QPs help the latency-bound all-to-all on EFA Gin. The
 # elastic backend only: V1 takes no per-call QP count, so the legacy backend warns instead.
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
@@ -36,12 +41,23 @@ DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
 EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 4096)
 # The expert weight-gradient GEMMs computed while the dispatch's backward combine transfers, not before it.
 EP_WGRAD_OVERLAP = env_flag("HALO_EP_WGRAD_OVERLAP", True)
-# A forward whose agreed capacity is at most HALO_EP_SYNC_FREE_TOKENS tokens per rank dispatches with its receive counts
+# A forward whose agreed capacity is at most the sync-free budget in tokens per rank dispatches with its receive counts
 # kept on the device, the receive sized for the most every rank can send: no host wait per layer, and the block can
-# replay as CUDA graphs. Its expert kernels run over that worst case, ep_size times the tokens a rank holds, so it pays
-# where the host bounds a step.
+# replay as CUDA graphs. Its buffers are sized for that worst case, ep_size times the tokens a rank holds; the quack
+# expert FFN's kernels stop at the received count, torch's grouped path's elementwise kernels run over the bound.
 EP_SYNC_FREE_DISPATCH = env_flag("HALO_EP_SYNC_FREE_DISPATCH", True)
-EP_SYNC_FREE_TOKENS = env_non_negative_int("HALO_EP_SYNC_FREE_TOKENS", 2048)
+# The budget: set, these tokens per rank on every layer; unset (None), each EP layer takes the largest of
+# EP_SYNC_FREE_BUDGETS whose worst-case buffers fit its device, above the last only on the quack expert FFN's GPUs
+# (moe_layer.layer.resolve_sync_free_tokens).
+EP_SYNC_FREE_TOKENS = env_int("HALO_EP_SYNC_FREE_TOKENS", None)
+if EP_SYNC_FREE_TOKENS is not None and EP_SYNC_FREE_TOKENS < 0:
+    logger.warning(f"Ignoring HALO_EP_SYNC_FREE_TOKENS={EP_SYNC_FREE_TOKENS} (expected a non-negative integer).")
+    EP_SYNC_FREE_TOKENS = None
+EP_SYNC_FREE_BUDGETS = (8192, 4096, 2048)
+# Opt-in: a sync-free sort sizes its slots for 3x the balanced load instead of every slot of the receive (ep_size times
+# it), and a routing that overruns that raises on the device (torch._assert_async), ending the run. Off by default, as
+# skew such as identical padding tokens routed to the same experts can overrun it.
+EP_BOUNDED_SYNC_FREE = env_flag("HALO_EP_BOUNDED_SYNC_FREE", False)
 # The block of an EP layer that dispatches sync-free replays its reentrant checkpoint as CUDA graphs, as the Mamba and
 # attention blocks do.
 EP_CHECKPOINT_GRAPHS = env_flag("HALO_EP_CHECKPOINT_GRAPHS", True)
@@ -56,3 +72,11 @@ EP_GATHER_AT_WIRE_WIDTH = env_flag("HALO_EP_GATHER_AT_WIRE_WIDTH", True)
 # HALO_EP_MXFP8_DISPATCH_MIN_TOKENS tokens per rank; the receiving rank widens them back to bf16 rows. Elastic backend.
 EP_MXFP8_DISPATCH = env_flag("HALO_EP_MXFP8_DISPATCH", True)
 EP_MXFP8_DISPATCH_MIN_TOKENS = env_non_negative_int("HALO_EP_MXFP8_DISPATCH_MIN_TOKENS", 16384)
+# A receive of the MXFP8 dispatch bound for the quack expert FFN stays packed (e4m3 rows and packed scales, cached so for
+# the recompute) behind a NaN carrier, gathered as the up projection's MXFP8 operand and widened only for the up weight's
+# gradient, instead of widened to bf16 rows on arrival: the same bits in about half the cached bytes.
+EP_MXFP8_RECV_CACHE = env_flag("HALO_EP_MXFP8_RECV_CACHE", True)
+# The gradient a combine's backward dispatches to the expert ranks (the expert output's gradient) travels as MXFP8 rows
+# too, where that layer's forward dispatch sent MXFP8 rows, and is widened back to bf16 rows on arrival: half of the
+# backward dispatch's bytes, for an e4m3-rounded gradient in the activation gradient and down weight gradient GEMMs.
+EP_MXFP8_BACKWARD_DISPATCH = env_flag("HALO_EP_MXFP8_BACKWARD_DISPATCH", False)

@@ -2,7 +2,8 @@
 """The elastic backend's combines with compute under them: the dispatch backward's and the forward combine's current
 stream waits for the combine after that compute, and still waits when the compute raises, as the combine keeps reading
 and writing its buffers on DeepEP's stream; the overlapped combine backward leaves its transfer running and hands the
-wait to its caller."""
+wait to its caller. The forward combine sends no top-k weights, which nothing reads back; the dispatch's backward sends
+the weights' gradient."""
 
 from types import SimpleNamespace
 
@@ -25,9 +26,12 @@ class _Event:
 class _Buffer:
     def __init__(self, log: list):
         self._log = log
+        # The top-k weights each combine was handed.
+        self.weights: list = []
 
-    def combine(self, x, *, handle, topk_weights, num_qps, async_with_compute_stream, num_sms=0):
+    def combine(self, x, *, handle, num_qps, topk_weights=None, async_with_compute_stream=False, num_sms=0):
         self._log.append(("combine", async_with_compute_stream))
+        self.weights.append(topk_weights)
         return x, topk_weights, _Event(self._log)
 
     def dispatch(self, x, *, handle, num_sms, num_qps, async_with_compute_stream):
@@ -72,7 +76,7 @@ def test_without_compute_the_combine_runs_on_the_stream():
 @pytest.mark.cpu
 def test_the_forward_combine_waits_after_the_compute_under_it():
     log = []
-    _backend(log).combine_forward_under(torch.ones(2, HIDDEN), None, "handle", lambda: log.append("under"))
+    _backend(log).combine_forward_under(torch.ones(2, HIDDEN), "handle", lambda: log.append("under"))
     assert log == [("combine", True), "under", "wait"]
 
 
@@ -85,7 +89,7 @@ def test_a_raise_under_the_forward_combine_still_waits_for_it():
         raise RuntimeError("shared expert")
 
     with pytest.raises(RuntimeError, match="shared expert"):
-        _backend(log).combine_forward_under(torch.ones(2, HIDDEN), None, "handle", under)
+        _backend(log).combine_forward_under(torch.ones(2, HIDDEN), "handle", under)
     assert log == [("combine", True), "under", "wait"], "the stream went on without waiting for the combine"
 
 
@@ -103,6 +107,28 @@ def test_the_plain_gradient_dispatch_runs_on_the_stream():
     log = []
     _backend(log).combine_backward(torch.ones(2, HIDDEN), "handle")
     assert log == [("dispatch", False)]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("under", [False, True], ids=["plain", "under"])
+def test_the_forward_combine_sends_no_topk_weights(under):
+    log = []
+    backend = _backend(log)
+    x = torch.ones(2, HIDDEN)
+    if under:
+        backend.combine_forward_under(x, "handle", lambda: None)
+    else:
+        backend.combine_forward(x, "handle")
+    assert backend.buffer.weights == [None], "the forward combine shipped top-k weights nothing reads back"
+
+
+@pytest.mark.cpu
+def test_the_dispatch_backward_sends_the_weights_gradient():
+    log = []
+    backend = _backend(log)
+    grad_weights = torch.ones(2, 2)
+    _, sent = backend.dispatch_backward(torch.ones(2, HIDDEN), grad_weights, "handle")
+    assert backend.buffer.weights == [grad_weights] and sent is grad_weights
 
 
 if __name__ == "__main__":

@@ -63,6 +63,10 @@ SHORT_FORWARD_UNIT_BYTES = 1 << 30
 SHORT_FORWARD_MIN_UNITS = 4
 # Short forwards take those wider units (on); 0 keeps LAYERS_PER_UNIT at every length.
 SHORT_FORWARD_UNITS = env_flag("HALO_FSDP_SHORT_FORWARD_UNITS", True)
+# The forward waits for the first unit's gather and the step ends on its reduce-scatter, so its width is exposed twice.
+# On, a short forward's units widen from one layer, doubling up to the width: each later unit's gather runs beside the
+# forward of the narrower units before it and its reduce-scatter beside their backward. 0 keeps every unit at the width.
+SHORT_FORWARD_UNIT_RAMP = env_flag("HALO_FSDP_SHORT_FORWARD_UNIT_RAMP", True)
 # A unit reduce-scatters once its first layer's backward ends, and the backward runs next into the layer before it. An
 # EP MoE block's backward opens on its combine's backward, a DeepEP dispatch with nothing to hide it once the block
 # recomputes nothing (kept or unchecked by the plan), and a reduce-scatter beside it slows both. On, a ZeRO-2 unit of a
@@ -75,6 +79,12 @@ MOE_UNITS = env_flag("HALO_FSDP_MOE_UNITS", True)
 # takes a group of its own, gathered last (and unsharded as the backbone's forward returns, since a fused loss reads its
 # weight without calling it) instead of first with the root's. 0 keeps each gather at its group's forward.
 FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+# The next forward's all-gathers under the optimizer step: an optimizer that can step a subset first (AdamWBF16) updates
+# the parameters of every group the outermost ZeRO-2 group gathers, FSDP2's gather streams wait for that alone, and
+# once the step has queued the rest (the EP experts, about 8 ms of update at Lightning ep8) each group starts its gather
+# as the forward's prefetch would, beside that update; the forward's pre-hooks find them in flight. 0 keeps every
+# gather at the forward's start.
+OPT_OVERLAP = env_flag("HALO_FSDP_OPT_OVERLAP", False)
 # When no MTP head reuses the untied output head, reduce-scatter and reshard it as soon as its weight gradient
 # accumulates at the start of backward rather than at the root final callback (overlaps its 1.41 GB RS across all
 # decoder layers and frees ~1.31 GiB during backward). 0 restores the deferred root-callback reduce.
@@ -264,16 +274,19 @@ def _layer_units(
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
     moe: Sequence[bool] | None = None,
+    ramp: bool = False,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip. An
-    MoE block (``moe``, under :data:`MOE_UNITS`) that would fill its unit after a layer that is not one opens the next
-    instead, so a unit ends on the layer before it; consecutive MoE blocks (an all-MoE model) group as before."""
+    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit, and with ``ramp`` up to ``2**k`` in
+    the ``k``-th unit below that. A layer whose trainable dtype (outside ``splits`` and ``left_out``) differs from its
+    unit's opens the next, since FSDP2 asserts one per group, and so does a layer called a different number of times per
+    forward (``calls``, a looped model's loop bound): the unit's hooks gather at its first layer and reduce after its
+    last, which a layer called alone between them would skip. An MoE block (``moe``, under :data:`MOE_UNITS`) that
+    would fill its unit after a layer that is not one opens the next instead, so a unit ends on the layer before it;
+    consecutive MoE blocks (an all-MoE model) group as before."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
     for index, layer in enumerate(layers):
+        width = min(layers_per_unit, 1 << (len(units) - 1)) if ramp and units else layers_per_unit
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
         dtypes = {
             p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
@@ -285,15 +298,9 @@ def _layer_units(
             and index > 0
             and not moe[index - 1]
             and bool(units)
-            and len(units[-1]) + 1 == layers_per_unit
+            and len(units[-1]) + 1 == width
         )
-        if (
-            units
-            and len(units[-1]) < layers_per_unit
-            and len(unit_dtypes | dtypes) <= 1
-            and same_calls
-            and not fills_on_moe
-        ):
+        if units and len(units[-1]) < width and len(unit_dtypes | dtypes) <= 1 and same_calls and not fills_on_moe:
             units[-1].append(index)
             unit_dtypes |= dtypes
         else:
@@ -512,15 +519,18 @@ def apply_fsdp2_per_layer(
             per_unit = layers_per_shard_group(reshard_after_forward, forward_tokens, layer_bytes, width)
         else:
             per_unit = layers_per_unit
+        # Only a width the short-forward rule widened ramps; a given width is taken as it is.
+        ramp = SHORT_FORWARD_UNIT_RAMP and layers_per_unit is None and per_unit > LAYERS_PER_UNIT
         if is_global_main_process():
-            logger.info(f"    - Decoder layers per shard group: {per_unit}")
+            widening = ", the first groups widening from one layer" if ramp else ""
+            logger.info(f"    - Decoder layers per shard group: {per_unit}{widening}")
         layer_calls = module_calls(model)
         moe_ids = {id(module) for module in moe_layers} if MOE_UNITS else set()
         moe = [any(id(module) in moe_ids for module in layer.modules()) for layer in trunk] if moe_ids else None
         if moe is not None and (all(moe) or not any(moe)):
             moe = None  # no MoE block follows another kind of layer, so nothing moves
         units = _layer_units(
-            trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk], moe=moe
+            trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk], moe=moe, ramp=ramp
         )
         if moe is not None and is_global_main_process():
             logger.info(f"    - No shard group ends on an MoE block ({sum(moe)} of them): {len(units)} decoder groups")
@@ -786,17 +796,90 @@ def fsdp2_modules(model: nn.Module) -> list[FSDPModule]:
 
 
 def reshard_fsdp2_modules(model: nn.Module) -> None:
-    """Re-register every FSDP2 module's sharded DTensor params before a state-dict API call (per-rank). An eval forward
-    leaves the transient unsharded params registered: ``get_optimizer_state_dict`` maps params by identity
-    (``KeyError: 0``) and ``set_model_state_dict`` would write into buffers the next unshard discards."""
+    """Re-register every FSDP2 module's sharded DTensor params before a state-dict API call (per-rank), and drop an
+    all-gather still in flight (:func:`install_next_forward_gathers`). An eval forward leaves the transient unsharded
+    params registered: ``get_optimizer_state_dict`` maps params by identity (``KeyError: 0``) and
+    ``set_model_state_dict`` would write into buffers the next unshard discards; a pending gather read the shards
+    before such a write, and the next forward would copy it out."""
     for module in fsdp2_modules(model):
         module.reshard()
+    for group in fsdp2_param_groups(model):
+        _drop_pending_gather(group)
 
 
 def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
     """Each ``fully_shard`` module's parameter group, once each (a multi-layer unit's layers share one)."""
     groups = (module._get_fsdp_state()._fsdp_param_group for module in fsdp2_modules(model))
     return list({id(group): group for group in groups if group is not None}.values())
+
+
+def _drop_pending_gather(group: FSDPParamGroup) -> None:
+    """Forget ``group``'s all-gather no forward consumed, as FSDP2's ``finalize_backward`` forgets a mistargeted one:
+    the current stream waits for it first, so its buffers outlive the collective writing them."""
+    result = group._all_gather_result
+    if result is None:
+        return
+    if result.all_gather_event is not None:
+        group.comm_ctx.device_handle.current_stream().wait_event(result.all_gather_event)
+    if isinstance(result.all_gather_work, dist.distributed_c10d.Work):
+        result.all_gather_work.wait()
+    group._all_gather_result = None
+
+
+def _next_forward_groups(model: nn.Module) -> list[FSDPParamGroup]:
+    """The groups the outermost FSDP2 module of ``model`` gathers as its forward starts, in its order: its own, then
+    each it prefetches; none where it prefetches nothing or any of them reshards after its forward (ZeRO-3), which
+    holds no gather across the step."""
+    root = next(iter(fsdp2_modules(model)), None)
+    if root is None:
+        return []
+    state = root._get_fsdp_state()
+    if not state._states_to_forward_prefetch:
+        return []
+    states = [state, *state._states_to_forward_prefetch]
+    groups = [s._fsdp_param_group for s in states if s._fsdp_param_group is not None]
+    return [] if any(group._reshard_after_forward for group in groups) else groups
+
+
+def install_next_forward_gathers(
+    model: nn.Module, optimizer: torch.optim.Optimizer, active: Callable[[], bool]
+) -> int:
+    """Under :data:`OPT_OVERLAP`, start the next forward's all-gathers inside each step of ``optimizer`` that
+    ``active`` admits: the step queues the update of the gathered parameters first, FSDP2's gather streams wait for that
+    work alone, and after the step every group of :func:`_next_forward_groups` starts its gather as the forward's
+    prefetch would, which the forward's pre-hooks find in flight (:func:`reshard_fsdp2_modules` drops the gathers ahead
+    of a state-dict call). Returns the group count: 0 with the knob off, for an optimizer without
+    ``register_lead_hook``, with no group to gather, or where an earlier call installed it. Every rank issues the same
+    gathers in the same order, as the forward's prefetch does."""
+    installed = getattr(optimizer, "_next_forward_gathers_installed", False)
+    groups = _next_forward_groups(model) if OPT_OVERLAP and hasattr(optimizer, "register_lead_hook") else []
+    if installed or not groups:
+        return 0
+
+    def ready() -> bool:
+        # The gather streams exist once the first forward's lazy init ran; a zero-LR state restore can step before.
+        return active() and hasattr(groups[0].comm_ctx, "all_gather_stream")
+
+    def wait_for_lead() -> None:
+        if ready():
+            comm_ctx = groups[0].comm_ctx
+            stream = comm_ctx.device_handle.current_stream()
+            comm_ctx.all_gather_copy_in_stream.wait_stream(stream)
+            comm_ctx.all_gather_stream.wait_stream(stream)
+
+    def gather(*_) -> None:
+        if ready():
+            for group in groups:
+                FSDPParamGroup._prefetch_unshard(group, "forward")
+
+    optimizer.register_lead_hook(
+        [param.sharded_param for group in groups for param in group.fsdp_params], wait_for_lead
+    )
+    optimizer.register_step_post_hook(gather)
+    optimizer._next_forward_gathers_installed = True
+    if is_global_main_process():
+        logger.info(f"  ✓ {len(groups)} FSDP2 groups start their next-forward all-gather under the optimizer step")
+    return len(groups)
 
 
 class Bf16WireReduceScatter(ReduceScatter):

@@ -32,7 +32,7 @@ class LoopbackBackend(DeepEPBackend):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         pass
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False, keep_mxfp8=False):
         handle = f"handle{len(self._log)}"
         self._log.append(("dispatch_forward", self._d, handle))
         counts = tuple(torch.bincount(topk_idx[topk_idx >= 0], minlength=self._d.num_experts).tolist())
@@ -46,11 +46,11 @@ class LoopbackBackend(DeepEPBackend):
         grad_topk_weights = None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()
         return grad_recv_x.clone(), grad_topk_weights
 
-    def combine_forward(self, x, topk_weights, handle):
+    def combine_forward(self, x, handle):
         self._log.append(("combine_forward", self._d, handle))
         return x.clone()
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
         self._log.append(("combine_backward", self._d, handle))
         return grad_combined_x.clone()
 

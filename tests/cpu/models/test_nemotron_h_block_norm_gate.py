@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Which Nemotron-H block forwards take the residual norm kernel: a plain block past 8,192 tokens, where its host cost
+"""Which Nemotron-H block forwards take the residual norm kernel: a plain block from 8,192 tokens, where its host cost
 pays off, and a block with CUDA graphs from 1,024 tokens up to the length its checkpoint graphs replay at, where a
 replay pays none. The tensors report CUDA so the kernel's own input check passes on the CPU."""
 
@@ -33,9 +33,9 @@ def test_the_kernel_takes_long_forwards_and_graphed_ones(monkeypatch, graphed):
     monkeypatch.setenv("HALO_NEMOTRON_H_BLOCK_NORM", "1")
     block = _block(graphed)
     replayed = graph_tokens()
-    lengths = (1023, 1024, replayed, replayed + 1, 8192, 8193)
+    lengths = (1023, 1024, replayed, replayed + 1, 8191, 8192)
     taken = [length for length in lengths if _takes(block, length)]
-    expected = [1024, replayed, 8193] if graphed else [8193]
+    expected = [1024, replayed, 8192] if graphed else [8192]
     assert taken == expected, f"{'graphed' if graphed else 'plain'} block took the kernel at {taken}"
 
 

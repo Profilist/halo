@@ -287,7 +287,10 @@ def _labelled_rows_forward(
     needs_grads = input_needs_grad or weight_needs_grad
     labelled = target != ignore_index
     count = int(labelled.sum()) if labelled_count is None else labelled_count
-    grad_weight = torch.zeros_like(weight, dtype=accum_dtype or weight.dtype) if weight_needs_grad else None
+    # Written whole by the first chunk's GEMM (beta 0, which reads nothing of it) where a row is labelled, so it starts
+    # uninitialized there instead of zeroed.
+    head_grad_buffer = torch.zeros_like if count == 0 else torch.empty_like
+    grad_weight = head_grad_buffer(weight, dtype=accum_dtype or weight.dtype) if weight_needs_grad else None
     if count == 0:
         # Nothing to score: a zero loss and accuracy, where Liger's count division gives NaN accuracy.
         grad_input = torch.zeros_like(hidden)
@@ -372,10 +375,14 @@ def _labelled_rows_forward(
             torch.mm(logits_chunk, weight, out=rows_grad)
         if input_needs_grad and kept is not None:
             grad_input.index_copy_(0, kept[start:end], rows_grad)
+        # The first chunk (start 0, never empty: scored >= count > 0) overwrites the uninitialized buffer.
+        beta = 0.0 if start == 0 else 1.0
         if grad_weight is not None and grad_weight.dtype == torch.float32:
-            torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out_dtype=torch.float32, out=grad_weight)
+            torch.addmm(
+                grad_weight, logits_chunk.t(), hidden_chunk, beta=beta, out_dtype=torch.float32, out=grad_weight
+            )
         elif grad_weight is not None:
-            torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, out=grad_weight)
+            torch.addmm(grad_weight, logits_chunk.t(), hidden_chunk, beta=beta, out=grad_weight)
 
     loss = loss_1d.sum()
     token_accuracy = accuracy_1d.sum() / count if return_token_accuracy else None

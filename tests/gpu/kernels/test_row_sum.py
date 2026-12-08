@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The row-sum kernel against torch's add, bit for bit with its gradients, over a row-strided term on either side or
-both, 2-D and 3-D, in each floating dtype; contiguous pairs, mismatched shapes and unmerged rows left to torch;
-``output_sum`` taking it for an EP combine's padded view; one binary across row counts."""
+both, 2-D and 3-D, in each floating dtype, and with a residual against torch's two adds; contiguous pairs, mismatched
+shapes and unmerged rows left to torch; ``output_sum`` taking it for an EP combine's padded view and a block's residual;
+one binary each across row counts."""
 
 import functools
 
@@ -86,17 +87,43 @@ def test_output_sum_takes_it_for_a_padded_view() -> None:
     assert calls == ([1] if torch.cuda.get_device_capability()[0] == 10 else [])
 
 
+def test_a_residual_sums_as_torchs_two_adds(dtype) -> None:
+    """``residual + (routed + shared)`` in one pass, an MoE block's three terms, against torch's adds with gradients."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    rows, width, padded = 4099, 2688, 2816
+    terms = [
+        _padded_view(rows, width, padded, dtype, generator),
+        torch.randn(rows, width, generator=generator, device="cuda").to(dtype),
+        torch.randn(rows, width, generator=generator, device="cuda").to(dtype),
+    ]
+    grad = torch.randn(rows, width, generator=generator, device="cuda").to(dtype)
+    results = []
+    for function in (row_sum, lambda routed, shared, residual: residual + (routed + shared)):
+        leaves = [t.detach().clone().requires_grad_(True) if t.is_contiguous() else _leaf_view(t) for t in terms]
+        out = function(*leaves)
+        out.backward(grad)
+        results.append([out.detach(), *(leaf.grad for leaf in leaves)])
+    assert uses_row_sum(*terms) == (torch.cuda.get_device_capability()[0] == 10)
+    for name, ours, theirs in zip(("sum", "drouted", "dshared", "dresidual"), *results, strict=True):
+        assert torch.equal(ours, theirs), name
+    contiguous = [t.contiguous() for t in terms]
+    assert uses_row_sum(*contiguous) == (torch.cuda.get_device_capability()[0] == 10)
+    assert torch.equal(output_sum(contiguous[2], contiguous[0], contiguous[1]), results[1][0])
+
+
 def test_the_warm_up_serves_every_row_count() -> None:
     """After the warm-up at the combine's widths, no row count compiles a binary."""
     kernel = row_sum_module._row_sum_kernel
     kernel.device_caches.clear()
     warm_row_sum(torch.device("cuda"), torch.bfloat16, 2688, 2816)
     warm = len(kernel.device_caches[torch.cuda.current_device()][0])
-    assert warm == (1 if torch.cuda.get_device_capability()[0] == 10 else 0)
+    assert warm == (2 if torch.cuda.get_device_capability()[0] == 10 else 0)
     for rows in (2, 3, 17, 4096, 49153):
         routed = torch.randn(rows, 2816, device="cuda").bfloat16()[:, :2688].requires_grad_(True)
         shared = torch.randn(rows, 2688, device="cuda").bfloat16().requires_grad_(True)
+        residual = torch.randn(rows, 2688, device="cuda").bfloat16().requires_grad_(True)
         output_sum(routed, shared).sum().backward()
+        output_sum(residual, routed, shared).sum().backward()
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm
 
 
@@ -111,6 +138,12 @@ def run(ctx) -> dict:
                     f"the_kernel_matches_torch[{rows}x{width}-{padded}-{dtype}-{'+'.join(strided)}]",
                     functools.partial(test_the_kernel_matches_torch, rows, width, padded, dtype, strided),
                 )
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        record_check(
+            checks,
+            f"a_residual_sums_as_torchs_two_adds[{dtype}]",
+            functools.partial(test_a_residual_sums_as_torchs_two_adds, dtype),
+        )
     record_check(checks, "three_dimensional_views_merge_their_rows", test_three_dimensional_views_merge_their_rows)
     record_check(checks, "what_torch_keeps", test_what_torch_keeps)
     record_check(checks, "output_sum_takes_it_for_a_padded_view", test_output_sum_takes_it_for_a_padded_view)

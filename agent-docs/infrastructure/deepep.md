@@ -379,15 +379,16 @@ all-reduce (token counts and the graphs' call digest, once per forward; per laye
 
 ### Hidden padding (`hidden % 256`)
 
-V2's TMA-vectorized combine kernel requires `hidden % 256 == 0`. The elastic backend zero-pads the
+V2's TMA-vectorized combine kernel requires `hidden % 256 == 0`. The elastic backend zero-pads each combine's
 feature dimension to the next multiple of 256 on the wire, from 2880 to 3072 on GPT-OSS, in one Triton pass
 (`halo/kernels/row_pad.py`, compiled when the buffer is built), where a copy into a slice of the padded buffer is a
-strided copy at a fraction of the bandwidth. It slices the result back as
-a row-strided view before it re-enters autograd, symmetrically in forward and backward, so gradients are exact and
-the MoE layer sees the real hidden. The view keeps its padded buffer alive, so the GC
-replay cache pins received tensors at the padded width, `padded/hidden − 1` more: about 6.7% on GPT-OSS, about
-0.5 GiB more peak on gpt-oss-20b `ep8`, and more on Gemma 4, padded from 2816 to 3072. The transport carries the same
-extra bandwidth. Conforming models (Qwen3 MoE) and the legacy backend need no padding.
+strided copy at a fraction of the bandwidth. The dispatch kernel takes its row bytes from the tensor, so the forward
+dispatch and the output gradient's dispatch send their rows at the hidden width (`HALO_EP_UNPADDED_DISPATCH`; `0` pads
+them too). A padded result is sliced back as a row-strided view before it re-enters autograd, so gradients are exact
+and the MoE layer sees the real hidden. The view keeps its padded buffer alive, so where received rows arrive padded
+(`HALO_EP_UNPADDED_DISPATCH=0`, or an MXFP8 dispatch widened on arrival) the GC replay cache pins them at the padded
+width, `padded/hidden − 1` more: about 6.7% on GPT-OSS, about 0.5 GiB more peak on gpt-oss-20b `ep8`, and more on
+Gemma 4, padded from 2816 to 3072. Conforming models (Qwen3 MoE) and the legacy backend need no padding.
 
 ## Expert parallelism over AWS EFA
 
