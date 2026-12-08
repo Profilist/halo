@@ -500,17 +500,19 @@ def _block_failing_under_capture(device: torch.device):
 
 
 def test_a_capture_that_raises_keeps_the_eager_checkpoint(device: torch.device) -> None:
-    """An op that fails only under capture refuses the block under ``FALL_BACK``, which keeps its eager checkpoint
-    instead of failing; off, the default while kernels are tuned, the capture's error ends the step."""
+    """An op that fails only under capture refuses the block under ``FALL_BACK`` (the default), which keeps its eager
+    checkpoint instead of failing; off (``HALO_KERNEL_FALLBACK=0``, the strict mode for tuning), the capture's error
+    ends the step."""
     hidden = torch.randn(1, _TOKENS, _CONFIG["hidden_size"], device=device, dtype=torch.bfloat16, requires_grad=True)
     strict = _block_failing_under_capture(device)
-    strict(hidden).float().sum().backward()
-    try:
-        strict(hidden)
-    except RuntimeError as error:
-        assert "stream is capturing" in str(error), error
-    else:
-        raise AssertionError("a strict capture that raised did not fail the call")
+    with mock.patch.object(gpu_fallback, "FALL_BACK", False):
+        strict(hidden).float().sum().backward()
+        try:
+            strict(hidden)
+        except RuntimeError as error:
+            assert "stream is capturing" in str(error), error
+        else:
+            raise AssertionError("a strict capture that raised did not fail the call")
     block = _block_failing_under_capture(device)
     nodes = []
     with mock.patch.object(gpu_fallback, "FALL_BACK", True):
