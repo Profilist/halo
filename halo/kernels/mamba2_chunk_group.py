@@ -13,6 +13,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     TensorMemoryLayout,
     allocate_tensor_memory,
     fence_async_shared,
+    float2,
     get_tmem_reg_layout,
     mbarrier,
     tcgen05_commit,
@@ -404,20 +405,25 @@ def _fused_mask_partition(
                     gl.reshape(gl.broadcast(within[:, None, :], widths)[0], [CHUNK, QUARTER]), layout
                 )
                 diagonal = (source // GROUP)[None, :] == target_group[:, None]
-                decay = into * between * out_of + gl.where(diagonal, within_wide, 0.0)
-                dweights = product_dy_x * decay * dt
+                # Column pairs per instruction (f32x2), each lane the scalar operation it replaces.
+                inside = float2.pack(gl.where(diagonal, within_wide, 0.0), 1)
+                decay = float2.fma(float2.pack(into * between, 1), float2.pack(out_of, 1), inside)
+                dweights = float2.pack(product_dy_x, 1) * decay * float2.pack(dt, 1)
                 dcb = dcb_tmem.index(quarter)
                 if member == 0:
-                    dcb.store(gl.convert_layout(dweights, tmem_layout))
+                    dcb.store(gl.convert_layout(float2.unpack(dweights, 1), tmem_layout))
                 else:
-                    dcb.store(dcb.load(tmem_layout) + gl.convert_layout(dweights, tmem_layout))
+                    total = float2.pack(gl.convert_layout(dcb.load(tmem_layout), layout), 1) + dweights
+                    dcb.store(gl.convert_layout(float2.unpack(total, 1), tmem_layout))
                 # W for dx, one source quarter's columns (the dx MMA reads it transposed): C·Bᵀ times the decay, the
                 # time step applied after the dot.
                 if quarter == 0 and k >= 1:
                     mbarrier.wait(w_free, (k - 1) & 1)
-                w_smem.slice(quarter * QUARTER, QUARTER, dim=1).store((cb * decay).to(w_smem.dtype))
+                w_smem.slice(quarter * QUARTER, QUARTER, dim=1).store(
+                    float2.unpack(float2.pack(cb, 1) * decay, 1).to(w_smem.dtype)
+                )
                 # Each source's intra-chunk d(A·dt): the products before it in each later target row, summed directly.
-                product = dweights * cb
+                product = float2.unpack(dweights, 1) * cb
                 preceding, _ = gl.associative_scan((gl.zeros_like(product), product), 1, exclusive_sum)
                 preceding = carry[:, None] + preceding
                 carry = carry + gl.sum(product, 1)
