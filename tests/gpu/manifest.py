@@ -720,6 +720,7 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "optimizers/test_adamw_bf16.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_clip_sum_of_squares.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "optimizers/test_clip_early_expert_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_adamw_bf16_fast.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     # Pure FSDP2, so no parallelism-axis marker.
     "optimizers/test_adamw_bf16_fused.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
@@ -1062,7 +1063,12 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))),
         timeout=1200,
-        args_matrix=("--expert-path torch", "--expert-path quack"),
+        args_matrix=(
+            "--expert-path torch",
+            "--expert-path quack",
+            "--expert-path torch --graphs-recompute",
+            "--expert-path quack --graphs-recompute",
+        ),
     ),
     "parallelism/ep/test_ep_grad_hook_buckets.py": TestSpec(
         nproc=2,

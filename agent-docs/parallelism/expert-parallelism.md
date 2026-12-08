@@ -288,7 +288,9 @@ Hybrid sync, with one EP group:
   `halo/distributed/grad_reduce.py`). The hook moves the gradient into a slice of a flat bucket of
   `HALO_GRAD_BUCKET_MB` (`HALO_GRAD_HOOK_BUCKETS`, on by default; off, one copy and one collective per
   gradient), whose all-reduce starts once it is full or its backward ends, and adds the average back once it is
-  done, with the same sums and divides per element. The start and the add-back run on the default stream, where the
+  done, with the same sums and divides per element. From the second window on, a bucket starts once the last
+  window's next gradient would not fit it: at a layer's last hook, beside the backward's compute, rather than at the
+  next layer's first, beside its dispatch, with the same buckets. The start and the add-back run on the default stream, where the
   clip and the optimizer read the gradients, the start waiting for every stream a hook wrote from (a shared expert's
   side stream), so no side stream waits on the reduce. Inside the trainer's step (`deferred_grad_reductions`) a backward's end starts nothing: under reentrant checkpointing each nested
   backward fires one layer's hooks, and their buckets reduce beside the layers after it, finished as the
@@ -334,6 +336,10 @@ squared expert gradient norm; the TP shard norms are batch-`all_reduce(SUM)`ed v
 the expert norms are `all_reduce(SUM)`ed over the expert-TP group, then over the dispatch group; the
 total is `sqrt(expert² + non_expert² + tp_shard²)`. Replicas
 across EP groups need no reduce: the clip runs the deferred sweep first, which leaves them identical.
+With one EP group the expert squared norm is summed as the window's last backward ends
+(`HALO_EP_CLIP_EARLY_EXPERT_NORM`): a hook the clip prepends on the root's outputs queues a final callback ahead
+of FSDP2's, which queues the default stream behind the last reduce-scatters, so the sum runs on a side stream beside
+them, and the clip takes it where the sweep deferred its divide, over the same gradients.
 The [striped checkpoint save](../reference/checkpoints.md) relies on it: its writers take layers from different EP groups, so a
 change to the sweep's cadence that leaves the groups unequal at a save writes a mixed checkpoint.
 
@@ -525,7 +531,8 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   earlier graph's temporaries. A ZeRO-2 unit holding such a layer keeps its gathered parameters at one address
   (`install_kept_unsharded_storage`, `halo/distributed/fsdp.py`): a reshard leaves their storage allocated and the
   next all-gather writes into it, and from their first gather they are pinned for the graphs, which read them in place
-  with no static copy. An MoE block keeps its recompute graphs. `test_nemotron_h_checkpoint_graphs.py` holds each step's
+  with no static copy. An MoE block replays without recompute too, within its checkpoint
+  ([MoE blocks](#moe-blocks-as-cuda-graphs)). `test_nemotron_h_checkpoint_graphs.py` holds each step's
   loss and gradients to the eager run's bit for bit, captured on either path and in two steps.
 - **Refused.** Autocast, a hook on a submodule (a replay skips it), a dropout module (the recompute would draw anew), a
   parameter that is not a plain tensor (a sharded DTensor), a non-reentrant checkpoint, and what the family refuses: on
@@ -562,13 +569,21 @@ The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HA
 - Its ranks agree (`rank_consensus` over the dispatch group) to capture at the same replayable call, as the warm-up
   runs DeepEP's collectives. A capture that raises on any rank leaves every rank on the eager checkpoint, since a
   capture runs no collective; a warm-up that raises ends the run, as its peers wait in the warm-up's collectives.
-- The two graphs share one recompute scope, so the backward graph replays the first pass's dispatch and combine as the
-  eager reentrant recompute does; those results stay alive outside the pool's reuse.
+- Under `HALO_GRAPHS_NO_RECOMPUTE` and `HALO_EP_GRAPHS_NO_RECOMPUTE` (both on) the graphs are the block's forward with grad, which dispatches with the
+  receive counts on the device as the first pass would, and its backward, DeepEP's backward passes included; the
+  saved activations and DeepEP's handle stay in the recompute-free pool the forward's Mamba and attention captures
+  share, the worst-case receive's among them, for the step.
+  The block stays checkpointed: with every block replaying, the recompute plan plans nothing. The backward computes
+  the expert output, so its gradients are the no-checkpoint step's, not those of a recompute that skips it
+  (`HALO_EP_RECOMPUTE_OUTPUT_SKIP`). Off, the two graphs are
+  the first pass and the recompute, which share one recompute scope, so the backward graph replays the first pass's
+  dispatch and combine as the eager reentrant recompute does; those results stay alive outside the pool's reuse.
 - The EP layer's parameters, which FSDP2 leaves out, are read in place; the expert-load counter is put back after the
   warm-up. Routing replay or capture, expert adapters and per-token expert-load weights are refused.
 
 `test_ep_checkpoint_graphs.py` holds six steps of fresh routings, with an optimizer step between them, to the eager
-checkpoint on the same dispatch bit for bit (loss, gradients and expert-load counts) and to the host-counted dispatch,
+checkpoint on the same dispatch bit for bit, on either kind of graphs (the recompute-free ones against a recompute
+that computes the expert output) (loss, gradients and expert-load counts) and to the host-counted dispatch,
 and checks that steps whose rows differ in length across ranks run eagerly on every rank.
 
 `test_nemotron_h_checkpoint_graphs.py` holds every step's loss and gradients to the eager checkpoint's bit for bit,

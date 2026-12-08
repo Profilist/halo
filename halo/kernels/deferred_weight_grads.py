@@ -35,6 +35,11 @@ def open_weight_grad_window() -> None:
     torch.autograd.Variable._execution_engine.queue_callback(partial(_close_at_backward_end, _window))
 
 
+def has_deferred_weight_grads() -> bool:
+    """Whether an open window holds weight gradients not yet computed, which its backward's end would accumulate."""
+    return bool(_window)
+
+
 def take_deferred_weight_grads() -> Callable[[], None] | None:
     """Close the window: one callable computing what it deferred in queue order, each gradient accumulated into its
     weight, or None when nothing was deferred."""

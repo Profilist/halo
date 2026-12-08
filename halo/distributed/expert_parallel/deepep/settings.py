@@ -31,8 +31,9 @@ DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
 # SM count when get_theoretical_num_sms divides by zero on an inter-node Blackwell topology.
 DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
 # Tokens per rank from which a MoE layer runs compute beside DeepEP by default (the shared expert beside the dispatch,
-# the expert weight gradients beside the dispatch's backward); shorter forwards are bound by the host, not the wire.
-EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 8192)
+# the expert weight gradients beside the dispatch's backward). From 4,096 tokens the backward is bound by the GPU, with
+# every DeepEP pass exposed, even where the forward is bound by the host; shorter forwards dispatch sync-free.
+EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 4096)
 # The expert weight-gradient GEMMs computed while the dispatch's backward combine transfers, not before it.
 EP_WGRAD_OVERLAP = env_flag("HALO_EP_WGRAD_OVERLAP", True)
 # A forward whose agreed capacity is at most HALO_EP_SYNC_FREE_TOKENS tokens per rank dispatches with its receive counts
@@ -44,6 +45,9 @@ EP_SYNC_FREE_TOKENS = env_non_negative_int("HALO_EP_SYNC_FREE_TOKENS", 2048)
 # The block of an EP layer that dispatches sync-free replays its reentrant checkpoint as CUDA graphs, as the Mamba and
 # attention blocks do.
 EP_CHECKPOINT_GRAPHS = env_flag("HALO_EP_CHECKPOINT_GRAPHS", True)
+# Under HALO_GRAPHS_NO_RECOMPUTE, those graphs run the block's forward with grad and its backward, holding its activations
+# and the worst-case receive for the step, instead of its first pass and its recompute (on).
+EP_GRAPHS_NO_RECOMPUTE = env_flag("HALO_EP_GRAPHS_NO_RECOMPUTE", True)
 # The quack expert FFN writes its combined output and the received rows' gradient at the transport's row width (zero
 # past the hidden width), which the elastic backend's wire then takes without a pad pass of its own.
 EP_GATHER_AT_WIRE_WIDTH = env_flag("HALO_EP_GATHER_AT_WIRE_WIDTH", True)
