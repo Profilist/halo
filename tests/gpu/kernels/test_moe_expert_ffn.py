@@ -4,7 +4,8 @@ Lightning's widths and a small one with empty experts, on DeepEP's row-strided i
 are the same, frozen banks take none, a routing never seen builds no launch plan and a replayed plan matches one built
 at its shape bit for bit, each weight gradient's B operand keeps the bytes quack's ragged TMA load reads from its base,
 at Lightning's width and a narrow one, and every kernel is compiled without programmatic dependent launch. The control
-drops the routing-weight gradient the down projection's epilogue reduces."""
+drops the routing-weight gradient the down projection's epilogue reduces. A sync-free receive of padding alone comes back
+zero."""
 
 import functools
 import sys
@@ -162,6 +163,33 @@ def test_at_the_wire_width_the_rows_are_the_same(device, shape) -> None:
         assert torch.equal(a, b), f"{name} moved at the wire width: {fro_rel_err(b, a):.3e}"
 
 
+def test_a_receive_of_padding_alone_is_zero(device) -> None:
+    """A sync-free receive whose device row count is zero (no token routed to this rank's experts): its worst-case slots
+    all sort as padding behind group ends of zero, and the output and every gradient come back zero, the weight
+    gradients written over memory the allocator last held as NaN rather than left as it was."""
+    rows, groups, hidden, width = 1500, 16, 2688, 1856
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    experts = torch.randint(0, groups, (rows, _TOP_K), generator=generator, device=device)
+    weights = torch.rand(rows, _TOP_K, generator=generator, device=device, requires_grad=True)
+    x = torch.randn(rows, hidden, generator=generator, device=device).bfloat16().requires_grad_(True)
+    up_w = (torch.randn(groups, hidden, width, generator=generator, device=device) / hidden**0.5).bfloat16()
+    down_w = (torch.randn(groups, width, hidden, generator=generator, device=device) / width**0.5).bfloat16()
+    up_w.requires_grad_(True)
+    down_w.requires_grad_(True)
+    valid_rows = torch.zeros(1, dtype=torch.int32, device=device)
+    sorted_token_idx, sorted_weights, _, offs, inv_map, _ = sort_routing_by_expert(
+        experts, weights, groups, None, valid_rows
+    )
+    assert sorted_token_idx.numel() == rows * _TOP_K and not offs.any()
+    out = expert_ffn(x, sorted_weights, up_w, down_w, sorted_token_idx, offs, inv_map, "relu_sq")
+    for like in (up_w, down_w):
+        torch.full_like(like, float("nan"))  # freed at once: the gradient below takes this block
+    out.backward(torch.randn(out.shape, generator=generator, device=device).to(out.dtype))
+    for name, tensor in (("out", out), ("dx", x.grad), ("dweights", weights.grad), ("dup", up_w.grad)):
+        assert tensor is not None and not tensor.isnan().any() and not tensor.any(), f"{name} is not zero"
+    assert down_w.grad is not None and not down_w.grad.isnan().any() and not down_w.grad.any(), "ddown is not zero"
+
+
 def test_frozen_banks_take_no_gradient(device, shape) -> None:
     wire, weights, experts, up_w, down_w, counts, dout = _operands(shape, device)
     run = functools.partial(
@@ -310,6 +338,11 @@ def run(ctx):
             f"frozen_banks_take_no_gradient[{tag}]",
             functools.partial(test_frozen_banks_take_no_gradient, device, shape),
         )
+    record_check(
+        checks,
+        "a_receive_of_padding_alone_is_zero",
+        functools.partial(test_a_receive_of_padding_alone_is_zero, device),
+    )
     record_check(checks, "a_new_routing_builds_no_plan", functools.partial(test_a_new_routing_builds_no_plan, device))
     record_check(
         checks,
