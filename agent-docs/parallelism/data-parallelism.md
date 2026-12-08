@@ -93,9 +93,9 @@ The throughput change of units of two against one-layer groups on 8× B300 at se
 three rounds) is gpt-oss-20b ep1 +11.3%, Qwen3-8B CP2 +8.2%, gpt-oss-20b ep4 × etp2 +3.2%, Qwen3-8B TP2 +2.1%,
 gpt-oss-20b ep2 +1.4%, Qwen3-8B FSDP2 +0.8%, gpt-oss-20b ep8 −0.5%.
 
-A forward of at most `SHORT_FORWARD_TOKENS` (4,096) declared tokens per device, `per_device_train_batch_size` rows
-times the row-length cap (`ParallelismConfig.forward_token_budget`), is bound by host time, where each group's hooks
-cost more than the overlap of its gather and reduce saves. Its ZeRO-2 units grow to as many of the largest layer as
+A forward of at most `HALO_FSDP_SHORT_FORWARD_TOKENS` (8,192) declared tokens per device, `per_device_train_batch_size`
+rows times the row-length cap (`ParallelismConfig.forward_token_budget`), is bound by host time or near it, where each
+group's hooks cost more than the overlap of its gather and reduce saves. Its ZeRO-2 units grow to as many of the largest layer as
 `SHORT_FORWARD_UNIT_BYTES` (1 GiB of this rank's parameters) holds, keeping at least `SHORT_FORWARD_MIN_UNITS` (4)
 units, since nothing overlaps the first gather or the last reduce, and never fewer than two layers: 13 layers on
 Nemotron 3.5 Lightning under EP, whose Mamba layer brings 77 MB, so 4 units instead of 26.
