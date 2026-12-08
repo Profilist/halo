@@ -30,7 +30,7 @@ from halo.checkpoint.parallel.optimizer_meta import (
     write_optimizer_meta,
 )
 from halo.checkpoint.parallel.sidecars import restore_lr_scheduler
-from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers, uses_fsdp_replicated_sync
 from halo.distributed.expert_parallel.placement import (
     expert_placement_digest,
     expert_placement_tables,
@@ -194,6 +194,7 @@ class OptimizerShardStore:
                         ctx.optimizer,
                         pp_partition,
                         expert_placement_tables(self.model),
+                        uses_fsdp_replicated_sync(self.model),
                     )
                 )
                 if guard.reason is None:
@@ -328,8 +329,9 @@ class OptimizerShardStore:
 
         # The shards hold expert state in the placement they were saved under, so on the topology that saved them the
         # experts move there first; a placement that cannot be restored leaves the fingerprints apart.
+        sharded = uses_fsdp_replicated_sync(self.model)
         contiguous_fp = OptimizerStateFingerprint.capture(
-            ctx.parallelism_config, ctx.optimizer, get_global_world_size()
+            ctx.parallelism_config, ctx.optimizer, get_global_world_size(), ep_replicated_sharded=sharded
         )
         same_topology = saved.fingerprint is not None and not contiguous_fp.mismatches(
             {**saved.fingerprint, "expert_placement": ""}
@@ -340,6 +342,7 @@ class OptimizerShardStore:
             ctx.optimizer,
             get_global_world_size(),
             expert_placement=expert_placement_digest(expert_placement_tables(self.model)),
+            ep_replicated_sharded=sharded,
         )
         mismatched = live_fp.mismatches(saved.fingerprint) if saved.fingerprint is not None else []
         if not rank_consensus(not mismatched).all_ok:

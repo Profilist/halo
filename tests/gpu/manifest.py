@@ -1104,6 +1104,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_fsdp_moe_units.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
+    "parallelism/ep/test_ep_fsdp_replicated.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
     "parallelism/ep/test_ep_recompute_keeps.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),

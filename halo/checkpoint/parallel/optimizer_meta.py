@@ -47,10 +47,18 @@ class OptimizerStateFingerprint:
     expert_replica_size: int
     # The digest of the experts' placement by measured load, empty while every EP layer is contiguous.
     expert_placement: str = ""
+    # Whether FSDP2 shards the EP router and replicated parameters, whose moments are then shards, not whole copies.
+    ep_replicated_sharded: bool = False
 
     @classmethod
     def capture(
-        cls, parallelism_config: ParallelismConfig, optimizer: Any, world_size: int, *, expert_placement: str = ""
+        cls,
+        parallelism_config: ParallelismConfig,
+        optimizer: Any,
+        world_size: int,
+        *,
+        expert_placement: str = "",
+        ep_replicated_sharded: bool = False,
     ) -> OptimizerStateFingerprint:
         """Rank-uniform, since ``parallelism_config`` and the placement every rank decides alike are."""
         pc = parallelism_config
@@ -72,6 +80,7 @@ class OptimizerStateFingerprint:
             nvlink_domain_size=int(pc.nvlink_domain_size),
             expert_replica_size=int(pc.num_ep_groups) if experts_replicated else 1,
             expert_placement=expert_placement,
+            ep_replicated_sharded=ep_replicated_sharded,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -80,14 +89,23 @@ class OptimizerStateFingerprint:
         saved = {("hsdp" if name == "use_hsdp" else name): value for name, value in asdict(self).items()}
         if not self.expert_placement:
             del saved["expert_placement"]
+        if not self.ep_replicated_sharded:
+            del saved["ep_replicated_sharded"]
         return saved
 
     def mismatches(self, saved: Mapping[str, Any]) -> list[str]:
         """Keys where ``saved`` differs from this fingerprint; empty means layout-compatible. A key either side lacks
         is a mismatch, except ``expert_replica_size``: a meta without it holds expert moments on every rank, restorable
-        anywhere; and ``expert_placement``, absent where every EP layer was contiguous."""
+        anywhere; ``expert_placement``, absent where every EP layer was contiguous; and ``ep_replicated_sharded``,
+        absent where the EP router and replicated parameters were whole copies."""
         live = {**self.to_dict(), "expert_placement": self.expert_placement}
-        saved = {"expert_replica_size": live["expert_replica_size"], "expert_placement": "", **saved}
+        live["ep_replicated_sharded"] = self.ep_replicated_sharded
+        saved = {
+            "expert_replica_size": live["expert_replica_size"],
+            "expert_placement": "",
+            "ep_replicated_sharded": False,
+            **saved,
+        }
         absent = "<absent>"
         return [
             f"{name}: saved={saved.get(name, absent)!r} current={live.get(name, absent)!r}"
@@ -151,7 +169,12 @@ def capture_pp_stage_partition(stage, parallelism_config) -> list[list[int] | No
 
 
 def write_optimizer_meta(
-    output_dir: str, parallelism_config, optimizer, pp_stage_partition, expert_placement: list[list[int]]
+    output_dir: str,
+    parallelism_config,
+    optimizer,
+    pp_stage_partition,
+    expert_placement: list[list[int]],
+    ep_replicated_sharded: bool = False,
 ) -> None:
     """Staged, so an interrupted write leaves no meta rather than a truncated one. ``expert_placement`` is
     :func:`~halo.distributed.expert_parallel.placement.expert_placement_tables`' record, empty while contiguous."""
@@ -160,6 +183,7 @@ def write_optimizer_meta(
         optimizer,
         get_global_world_size(),
         expert_placement=expert_placement_digest(expert_placement),
+        ep_replicated_sharded=ep_replicated_sharded,
     )
     meta = {"num_ranks": get_global_world_size(), "fingerprint": fingerprint.to_dict()}
     if pp_stage_partition is not None:
