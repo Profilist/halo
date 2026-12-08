@@ -94,6 +94,7 @@ def _ep_pc(ep_size: int, expert_tp_size: int, *, lazy: bool, fp32_non_ep: bool) 
         data_parallel_size=1,
         ep_lazy_loading=lazy,
         max_concurrent_loading=1,
+        forward_token_budget=0,
         fp32_non_ep_params=fp32_non_ep,
         ep_config=lambda: ep_config,
     )

@@ -8,6 +8,9 @@ and buckets small enough to start and finish inside the backward, they still mat
 Triton take and the write-back that divides in the same pass (``HALO_GRAD_HOOK_FUSED``) match torch's casting copy,
 divide and add bit for bit. Where a layer's end leaves room in a bucket, the first step starts it at the next hook,
 which does not fit, and a step that takes the gradients as the one before it did starts it at the last hook that fits.
+bf16 buckets (fp32 reduces off) never take the fused kernels. One bucket by hand: a bf16 one and an untouched fp32 one
+hold their averages, and a gradient a later microbatch accumulates into after its fused take holds that plus its
+average, not the average alone.
 
 The negative control never adds a bucket's average back, which the gradient check must catch.
 """
@@ -17,6 +20,7 @@ import contextlib
 from unittest import mock
 
 import torch
+import torch.distributed as dist
 from transformers.trainer_utils import enable_full_determinism
 
 from halo.distributed import grad_reduce
@@ -160,6 +164,38 @@ def counted_write_back(write_back):
     return wrapper
 
 
+def _bucket_add_backs(ctx) -> dict[str, bool]:
+    """Each gradient 1.0 on every rank, so its average is 1.0; the accumulated one takes 0.5 after its take."""
+    found = {}
+    for dtype, accumulated in ((torch.bfloat16, False), (torch.float32, False), (torch.float32, True)):
+        _fused_takes.clear()
+        _fused_write_backs.clear()
+        grad = torch.ones(4096, device=ctx.device, dtype=torch.bfloat16)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(grad_reduce, "GRAD_HOOK_FUSED", True))
+            stack.enter_context(mock.patch.object(grad_reduce, "take_into", counted(grad_reduce.take_into)))
+            stack.enter_context(
+                mock.patch.object(grad_reduce, "write_back", counted_write_back(grad_reduce.write_back))
+            )
+            key = (None, dist.ReduceOp.SUM, float(ctx.world_size), dtype, ctx.device)
+            bucket = grad_reduce._HookBucket(key, grad.numel())
+            bucket.take(grad)
+            if accumulated:
+                grad.add_(0.5)
+            bucket.start()
+            bucket.finish()
+        torch.cuda.synchronize()
+        name = str(dtype).removeprefix("torch.") + ("_accumulated" if accumulated else "")
+        fp32 = dtype == torch.float32
+        found[f"bucket_{name}_holds_its_values"] = torch.equal(
+            grad, torch.full_like(grad, 1.5 if accumulated else 1.0)
+        )
+        found[f"bucket_{name}_fuses_only_where_it_may"] = bool(_fused_takes) == fp32 and bool(_fused_write_backs) == (
+            fp32 and not accumulated
+        )
+    return found
+
+
 def _differing(grads: dict, reference: dict) -> list[str]:
     if grads.keys() != reference.keys():
         return sorted(grads.keys() ^ reference.keys())
@@ -178,6 +214,9 @@ def run(ctx):
     ref_loss, ref_grads, per_gradient, layers = _step(ctx, ARGS.family, buckets=False, deferred=False)
     checks["has_ep_layers"] = layers > 0
     checks["hooks_reduce_per_gradient"] = len(per_gradient) >= layers
+    checks.update(_bucket_add_backs(ctx))
+    _fused_takes.clear()
+    _fused_write_backs.clear()
     for label, deferred in (("per_layer", False), ("deferred", True)):
         loss, grads, reduces, _ = _step(ctx, ARGS.family, buckets=True, deferred=deferred)
         differing = _differing(grads, ref_grads)
@@ -191,6 +230,7 @@ def run(ctx):
         checks[f"{label}_grads_match_bitwise"] = not differing
         metrics[f"{label}_all_reduces"] = len(reduces)
     metrics["per_gradient_all_reduces"] = len(per_gradient)
+    checks["bf16_buckets_never_take_the_fused_kernels"] = not _fused_takes and not _fused_write_backs
     # At most one per layer: a block whose hooks fire in the outer backward shares the next nested backward's bucket.
     checks["per_layer_at_most_one_all_reduce_per_layer"] = metrics["per_layer_all_reduces"] <= layers
     checks["deferred_one_all_reduce_per_bucket"] = metrics["deferred_all_reduces"] < layers

@@ -43,6 +43,7 @@ def _stub_pc() -> SimpleNamespace:
         tp_size=2,
         data_parallel_size=1,
         max_concurrent_loading=1,
+        forward_token_budget=0,
         fp32_non_ep_params=False,
         frozen_quantized_experts=False,
         ep_config=lambda: "ep-config-sentinel",
@@ -109,6 +110,7 @@ def _moved_models_rank(rank, checkpoint, family):
                 data_parallel_size=1,
                 ep_lazy_loading=False,
                 max_concurrent_loading=1,
+                forward_token_budget=0,
                 fp32_non_ep_params=False,
                 ep_config=lambda ep_config=ep_config: ep_config,
             )

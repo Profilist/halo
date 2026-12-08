@@ -17,9 +17,11 @@ from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHCon
 
 from halo.kernels.lowp import mxfp8_linear
 from halo.kernels.lowp.mxfp8_linear import LinearKernels
+from halo.model_loading.parallel import ep
 from halo.models import gradient_checkpointing
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import layer_recompute, scoped_checkpoint_func
+from halo.models.kernel_warmups import declared_forward_tokens, forward_token_budget
 from tests.common.nemotron_h import tiny_lightning_config
 
 _TYPES = ["mamba", "moe", "mamba", "attention", "mamba", "moe", "mamba", "mamba"]  # Mamba at 0, 2, 4, 6, 7
@@ -77,6 +79,34 @@ def test_the_warm_up_takes_attentions_stacked_product(monkeypatch):
     assert nemotron_h._mxfp8_products(attention) == (("q", "k", "v"), ("o",))
     monkeypatch.setattr(nemotron_h, "ATTENTION_MXFP8_PROJECTIONS", False)
     assert nemotron_h._mxfp8_products(attention) == ()
+
+
+@pytest.mark.parametrize(
+    ("declared", "warms"), [(0, True), (8192, False), (32767, False), (32768, True), (49152, True)]
+)
+def test_the_warm_up_skips_the_mamba_products_no_forward_reaches(monkeypatch, declared, warms):
+    """Under a declared budget of tokens per forward below HALO_MAMBA_MXFP8_MIN_TOKENS (8192x1) no Mamba product warms;
+    at or above it (8192x6), or with none declared (a loader that knows none), both do."""
+    warmed = []
+    monkeypatch.setattr(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", True)
+    monkeypatch.setattr(nemotron_h, "MAMBA_MXFP8_MIN_TOKENS", 32768)
+    monkeypatch.setattr(nemotron_h, "warm_mxfp8_linear", lambda device, shapes: warmed.extend(sorted(shapes)))
+    mixer = object.__new__(nemotron_h.nemotron_modeling.NemotronHMamba2Mixer)
+    weight = functools.partial(SimpleNamespace, is_cuda=True, dtype=torch.bfloat16, device="cuda:0")
+    mixer.__dict__.update(
+        in_proj=SimpleNamespace(weight=weight(shape=(10304, 2688))),
+        out_proj=SimpleNamespace(weight=weight(shape=(2688, 4096))),
+    )
+    with declared_forward_tokens(declared):
+        nemotron_h.warm_mxfp8_projections(SimpleNamespace(modules=lambda: [mixer]))
+    assert warmed == ([(2688, 4096), (10304, 2688)] if warms else [])
+
+
+def test_the_ep_load_declares_the_runs_tokens_per_forward(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ep, "_load_ep_model", lambda *args, **kwargs: seen.append(forward_token_budget()))
+    ep.load_ep_model(None, SimpleNamespace(forward_token_budget=8192), None, {}, preserve_checkpoint_precision=False)
+    assert seen == [8192] and forward_token_budget() == 0
 
 
 def test_the_warm_up_skips_what_the_kernels_do_not_take(monkeypatch):

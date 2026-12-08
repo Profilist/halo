@@ -14,6 +14,7 @@ from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.training_gc import TrainingGCCallback
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.segment_markers import single_row_varlen_kwargs
+from tests.common.repo import probe_findings
 
 pytestmark = pytest.mark.cpu
 
@@ -77,6 +78,16 @@ def test_recompute_check_interval_skips_steady_state_steps():
     assert len(calls) == 0
     cb._check(8)
     assert len(calls) == 1
+
+
+def test_the_check_interval_defaults_to_every_fourth_step():
+    """Unset, the settled plan checks world memory every fourth step: the OOM guard's window outweighs the ~0.1 ms a
+    skipped check saves."""
+    probe = (
+        "import os; os.environ.pop('HALO_RECOMPUTE_CHECK_INTERVAL', None); "
+        "from halo.callbacks import recompute_plan; print('INTERVAL:' + str(recompute_plan.RECOMPUTE_CHECK_INTERVAL))"
+    )
+    assert probe_findings(probe, "INTERVAL:") == ["4"]
 
 
 def test_single_row_varlen_kwargs_matches_shape():

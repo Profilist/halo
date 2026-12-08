@@ -46,7 +46,7 @@ from halo.models.gradient_checkpointing import (
     recompute_keep,
     replayed_projection,
 )
-from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.kernel_warmups import forward_token_budget, register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -412,6 +412,7 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
         output,
         discards_saved=_is_saved_state_discarded(projected, *parameters),
         states=keep.kept,
+        time_states=keep.timed,
     )
     if keep.kept is None:
         # The walk's MMAs: per chunk and head, the state's head_dim x state values over the chunk's steps.
@@ -593,9 +594,13 @@ def _mxfp8_products(module: nn.Module) -> tuple[tuple[nn.Linear, ...], ...]:
 def warm_mxfp8_projections(model: nn.Module) -> None:
     """Compile and load what each CUDA Mamba mixer's, MLP's and attention's projections run on MXFP8 under their knobs
     (:func:`warm_mxfp8_linear`), forward and backward, so no step does. Rank-local, no collective; a no-op with the
-    knobs off."""
+    knobs off. A Mamba mixer's are skipped where the run declares fewer tokens per forward than
+    ``HALO_MAMBA_MXFP8_MIN_TOKENS``, as no forward of it then takes them (every shape below 32k tokens)."""
     shapes: dict[torch.device, set[tuple[int, int]]] = {}
+    unreachable = 0 < forward_token_budget() < MAMBA_MXFP8_MIN_TOKENS
     for module in model.modules():
+        if unreachable and isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            continue
         for linears in _mxfp8_products(module):
             weight = linears[0].weight
             if weight.is_cuda and weight.dtype == torch.bfloat16:

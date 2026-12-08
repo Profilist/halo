@@ -7,7 +7,8 @@ forward and input gradient, within fp8's error of bf16, a scoped reentrant check
 out projection graph-only) gives the plain run's gradients bit for bit, the model's first Mamba layer stays bf16, and
 the control, scales read from the wrong tile, fails the error bound. Lightning's shared expert and attention (Q, K and V
 stacked into one product) the same way: within fp8's error of bf16 with every parameter's gradient, and bit for bit
-under the recompute."""
+under the recompute. The mixer's warm-up runs no MXFP8 GEMM under a declared 8,192 tokens per forward, and all four at
+32,768 or with none declared."""
 
 import functools
 from unittest.mock import patch
@@ -24,6 +25,7 @@ from halo.kernels.lowp.mxfp8_linear import mxfp8_input_grad, mxfp8_matmul
 from halo.kernels.lowp.mxfp8_linear import mxfp8_linear as mx_linear
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
+from halo.models.kernel_warmups import declared_forward_tokens
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.nemotron_h import nemotron_h_lightning_config
 from tests.common.numerics import fro_rel_err
@@ -235,6 +237,22 @@ def test_the_first_mamba_layer_stays_bf16(device) -> None:
     assert scaled_mm.call_count == 0, f"MXFP8 GEMMs in an edge layer: {scaled_mm.call_count}"
 
 
+def test_the_warm_up_skips_the_products_no_forward_reaches(device) -> None:
+    mixer, _ = _lightning_mixer(device, 1)
+    counts = {}
+    for declared in (8192, 32768, 0):
+        with (
+            patch.object(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", True),
+            patch.object(nemotron_h, "MAMBA_MXFP8_MIN_TOKENS", 32768),
+            patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm) as scaled_mm,
+            declared_forward_tokens(declared),
+        ):
+            nemotron_h.warm_mxfp8_projections(mixer)
+        counts[declared] = scaled_mm.call_count
+    # Both products and both input gradients, or none.
+    assert counts == {8192: 0, 32768: 4, 0: 4}, f"MXFP8 GEMMs by declared tokens per forward: {counts}"
+
+
 def test_the_control_with_scales_one_tile_off_fails(device) -> None:
     stock = blocked_mxfp8.quantize_rows
 
@@ -288,6 +306,11 @@ def run(ctx):
     )
     record_check(
         checks, "the_first_mamba_layer_stays_bf16", functools.partial(test_the_first_mamba_layer_stays_bf16, device)
+    )
+    record_check(
+        checks,
+        "the_warm_up_skips_the_products_no_forward_reaches",
+        functools.partial(test_the_warm_up_skips_the_products_no_forward_reaches, device),
     )
     record_check(
         checks,

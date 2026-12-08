@@ -35,7 +35,7 @@ def _ep_pc(**overrides) -> SimpleNamespace:
         "fp32_non_ep_params": False,
         "frozen_quantized_experts": False,
     }
-    return SimpleNamespace(**{**fields, "max_concurrent_loading": 1, **overrides})
+    return SimpleNamespace(**{**fields, "max_concurrent_loading": 1, "forward_token_budget": 0, **overrides})
 
 
 # Every load here is patched out, so only its threading matters.
