@@ -3249,6 +3249,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "optimizers/bench_muon_qwen3_5.py",
     "profiling/bench_ep_arena_headroom.py",
     "profiling/bench_ep_buffer_backends.py",
+    "profiling/bench_ep_combine_weights.py",
     "profiling/benchmark_attention_implementations.py",
     "profiling/benchmark_attention_scaling.py",
     "profiling/benchmark_collators.py",
