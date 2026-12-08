@@ -90,7 +90,11 @@ def test_coalesced_fsdp_ep_grad_norm_uses_single_all_reduce_when_groups_match():
 
         return _ar
 
-    with patch("halo.trainers.parallelism.grad_clipping.current_device", return_value=torch.device("cpu")):
+    ranks = {id(shared_group): [0, 1], id(other_group): [2, 3]}
+    with (
+        patch("halo.trainers.parallelism.grad_clipping.current_device", return_value=torch.device("cpu")),
+        patch.object(grad_clipping.dist, "get_process_group_ranks", side_effect=lambda group: ranks[id(group)]),
+    ):
         with patch("halo.trainers.parallelism.grad_clipping.dist.all_reduce", side_effect=fake_ar(calls_same)):
             norm_same = _FakeClipTrainer(shared_group, shared_group)._compute_global_grad_norm(
                 params, expert_divisor=4
