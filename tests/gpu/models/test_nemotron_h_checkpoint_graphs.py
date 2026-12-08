@@ -272,13 +272,11 @@ def test_recompute_free_graphs_equal_eager(
 
 class _DumpedGraph(torch.cuda.CUDAGraph):
     """A CUDA graph that keeps its captured form for ``debug_dump``: torch 2.11 destroys it at instantiation unless
-    ``keep_graph`` (debug mode alone no longer keeps it), and a kept graph instantiates at its first replay."""
-
-    def __new__(cls, keep_graph: bool = False):
-        return super().__new__(cls, True)
+    built with ``keep_graph`` (an argument of the C++ object's ``__init__``; debug mode alone no longer keeps it), and a
+    kept graph instantiates at its first replay."""
 
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        super().__init__(True)
         self.enable_debug_mode()
 
 
