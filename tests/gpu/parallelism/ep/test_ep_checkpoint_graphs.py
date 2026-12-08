@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_pinned
 from halo.models import checkpoint_graphs
+from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.ep_reference import random_token_batch
 from tests.common.harness import gpu_test_main
@@ -86,6 +87,11 @@ def _train(ctx, mode: str, *, shape_by_step=None, no_grad_before=None, control: 
         # Pinned, not mock.patch.dict: restoring the whole environment would drop DeepEP's process-global settings
         # (EP_DISABLE_GIN), which the first run sets once, and the next run's arena would ask for Gin.
         stack.enter_context(env_pinned("HALO_CHECKPOINT_GRAPH_TOKENS", str(limit)))
+        # Graphed blocks take the residual norm kernel from 1,024 tokens, eager ones from 8,192; an MoE block has graphs
+        # only in the graphed run, so every block takes the kernel from 1,024 here and the runs compute the same thing.
+        stack.enter_context(
+            mock.patch.object(nemotron_h, "_RESIDUAL_NORM_MIN_TOKENS", nemotron_h._RESIDUAL_NORM_GRAPH_MIN_TOKENS)
+        )
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.expert_path == "quack"))
         # The received rows of every quack expert FFN call: the padded receive is ep_size x the agreed capacity.
         quack_rows = []
