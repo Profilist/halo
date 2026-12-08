@@ -15,6 +15,7 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.env import env_flag
+from halo.kernels.pinned_staging import stage_to_device as _stage_to_device
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -66,7 +67,6 @@ _FAST_ADAM_NUM_WARPS = 4
 _SOS_FAST_BLOCK = 2048
 _SOS_FAST_NUM_WARPS = 8
 _SOS_FAST_BLOCKS_PER_PROGRAM = 32
-_PINNED_RING_SLOTS = 16
 # B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
 # which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
@@ -81,35 +81,6 @@ _ADAM_MAX_REGISTERS = 32
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
 _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGNED", "EASQ_ALIGNED")
-
-_pinned_rings: dict[tuple[torch.dtype, int, int], tuple[list[tuple[Tensor, torch.cuda.Event | None]], int]] = {}
-
-
-def _stage_to_device(rows: Sequence[Sequence[int | float]], dtype: torch.dtype, device: torch.device) -> Tensor:
-    """Copy a small 2D host table to ``device`` asynchronously through a reusable pinned-memory ring."""
-    if device.type != "cuda":
-        return torch.tensor(rows, dtype=dtype, device=device)
-    nrows, ncols = len(rows), len(rows[0])
-    cap = 1 << (max(ncols, 1) - 1).bit_length()
-    key = (dtype, nrows, cap)
-    entry = _pinned_rings.get(key)
-    if entry is None:
-        slots = [(torch.empty((nrows, cap), dtype=dtype, pin_memory=True), None) for _ in range(_PINNED_RING_SLOTS)]
-        cursor = 0
-    else:
-        slots, cursor = entry
-    buf, event = slots[cursor]
-    if event is not None and not event.query():
-        event.synchronize()
-    # A contiguous prefix, so the copy reads pinned memory: a strided slice goes through a pageable temporary.
-    view = buf.view(-1)[: nrows * ncols].view(nrows, ncols)
-    view.copy_(torch.tensor(rows, dtype=dtype))
-    out = view.to(device, non_blocking=True)
-    done = torch.cuda.Event()
-    done.record(torch.cuda.current_stream(device))
-    slots[cursor] = (buf, done)
-    _pinned_rings[key] = (slots, (cursor + 1) % _PINNED_RING_SLOTS)
-    return out
 
 
 @triton.constexpr_function

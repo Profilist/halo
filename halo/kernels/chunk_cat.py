@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.pinned_staging import stage_to_device
+
 _BLOCK = 4096
 # The table's binary search covers this many tensors (2^10), more than any FSDP2 group holds; a larger list takes
 # torch's kernel.
@@ -79,12 +81,13 @@ def chunk_cat_into(tensors: list[torch.Tensor], num_chunks: int, out: torch.Tens
         row += chunk
     if row != out.size(1):
         return False
-    table = torch.tensor([firsts, sources, numels, chunks, destinations], dtype=torch.int64, pin_memory=out.is_cuda)
+    # Through a reused pinned ring: a fresh pinned table per call (~33 a step) costs a pinned allocation each.
+    table = stage_to_device([firsts, sources, numels, chunks, destinations], torch.int64, out.device)
     aligned = all(v % _ALIGNMENT == 0 for v in (*sources, *numels, *chunks))
     _chunk_cat_kernel[(programs, num_chunks)](
         base,
         out,
-        table.to(out.device, non_blocking=True),
+        table,
         len(tensors),
         row,
         LOG2_TABLE=_LOG2_TABLE,
