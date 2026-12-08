@@ -232,7 +232,11 @@ def test_the_routing_sort_and_permute_kernels_are_warmed_where_the_compute_path_
     calls = _record_permute_backwards(monkeypatch)
     sorts = []
     real_warm = compute.warm_route_sort_kernels
-    monkeypatch.setattr(compute, "warm_route_sort_kernels", lambda *args: sorts.append(args[:2]) or real_warm(*args))
+    monkeypatch.setattr(
+        compute,
+        "warm_route_sort_kernels",
+        lambda *args, **kwargs: sorts.append(args[:2]) or real_warm(*args, **kwargs),
+    )
     layer = _RecordingLayer(ep_size=ep_size)
     layer._use_grouped_mm = grouped_mm
     flat = torch.randn(3, HIDDEN)

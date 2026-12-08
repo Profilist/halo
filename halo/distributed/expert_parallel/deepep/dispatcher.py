@@ -95,8 +95,8 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTransfer | None = None) -> torch.Tensor:
-    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. It opens the window in which the
-    layer's expert backward defers its weight GEMMs to the dispatch's backward. With ``pending`` the dispatch is left
+    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. Outside a CUDA graph capture it
+    opens the window in which the layer's expert backward defers its weight GEMMs to the dispatch's backward. With ``pending`` the dispatch is left
     transferring and ``pending`` waits for it, so what backward reaches before the expert output's gradient runs under
     it."""
     backend = ctx.dispatcher.backend
@@ -107,7 +107,13 @@ def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTrans
         # The wait runs by this backward's end even where nothing reads the gradient: the transfer's tensors (held on
         # its event, EP_AVOID_RECORD_STREAM) must not return to the allocator while it runs.
         torch.autograd.Variable._execution_engine.queue_callback(pending.finish)
-    if EP_WGRAD_OVERLAP and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS:
+    # Not in a captured backward (a sync-free block's CUDA graphs): it runs under torch.autograd.grad, where no weight
+    # gradient defers, so the window would only queue a callback into the capture.
+    if (
+        EP_WGRAD_OVERLAP
+        and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS
+        and not torch.cuda.is_current_stream_capturing()
+    ):
         open_weight_grad_window()
     if grad_x.dtype != ctx.input_dtype:
         if pending is not None:

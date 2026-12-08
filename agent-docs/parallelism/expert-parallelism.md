@@ -554,17 +554,23 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
 #### MoE blocks as CUDA graphs
 
 The first pass of a reentrant checkpoint whose agreed capacity (the largest token count of the dispatch group,
-`ep_dispatch_capacity`) is at most `HALO_EP_SYNC_FREE_TOKENS` (2,048) dispatches with `do_cpu_sync=False`, on a family
+`ep_dispatch_capacity`) is at most `HALO_EP_SYNC_FREE_TOKENS` (4,096 or 2,048 by the device, below) dispatches with `do_cpu_sync=False`, on a family
 that declares its block graph-safe (`_CHECKPOINT_GRAPHS`, Nemotron-H) and a dispatch group within one NVLink domain
 (`HALO_EP_SYNC_FREE_DISPATCH`), on an SM100/SM103 GPU: elsewhere the quack expert FFN is off, and torch's grouped path
 saves four activations at every slot of the worst case (1.7 GiB a Lightning layer at 2,048 tokens), which the
 recompute-free graphs below would hold for the step on an 80 GB GPU with no recompute plan to see them. The reentrant scope keeps the worst-case receive's saved tensors to one layer at a time. The host then waits for no receive count: DeepEP sizes
 the receive for the most every rank can send at that capacity, the rows past the received count
 (`psum_num_recv_tokens_per_scaleup_rank[-1]`) hold garbage, and the counting sort reads that count on the device,
-treats the rows past it as padding and sizes its outputs for every slot, zeros past `offs[-1]`. The grouped GEMMs stop
-at `offs[-1]`, the unpermute and the gradients read only the valid slots, and the combine only the received rows, so the
-loss and gradients equal the host-counted dispatch's. The elementwise expert kernels run over the whole bound,
-`ep_size` times a rank's slots, which is why the budget is short.
+treats the rows past it as padding and sizes its outputs for every slot, zeros past `offs[-1]` on torch's grouped path
+and left unwritten on the quack expert FFN, whose readers (the row gathers, the varlen GEMMs, the gather-reduce through
+`inv_map`, the weights' gradient through the slot positions) stop at `offs[-1]`; its gather-reduce leaves the rows past
+the received count unwritten too. The grouped GEMMs stop at `offs[-1]`, the unpermute and the gradients read only the
+valid slots, and the combine only the received rows, so the loss and gradients equal the host-counted dispatch's. On
+torch's grouped path the elementwise expert kernels run over the whole bound, `ep_size` times a rank's slots, so the
+budget stays at 2,048 there and on any device below 128 GiB; on the quack expert FFN (SM100/SM103) it is the largest of 4,096 and 2,048 whose worst-case
+buffers (`sync_free_worst_case_bytes`: every EP layer's receive and slots held for the step, plus one layer's backward
+temporaries) fit 30% of the device, about 24 GB for Lightning at ep8 and 4,096 tokens. The combine's backward opens the expert weight gradients' window only outside a capture: a captured backward runs under `torch.autograd.grad`, where none defers. `HALO_EP_BOUNDED_SYNC_FREE`
+(off) sizes the slots for three times the balanced load instead, and a routing that overruns it raises on the device.
 
 The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HALO_EP_CHECKPOINT_GRAPHS`):
 

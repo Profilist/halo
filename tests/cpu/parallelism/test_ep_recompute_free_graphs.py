@@ -27,8 +27,9 @@ def _sync_free_layer():
 
 def test_a_graph_forward_dispatches_sync_free_at_the_short_capacity(monkeypatch):
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_DISPATCH", True)
+    budget = 2048
+    monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", budget)
     layer = _sync_free_layer()
-    budget = ep_layer.EP_SYNC_FREE_TOKENS
     assert not EPMoELayerBase._agree_sync_free(layer, budget, 6), "no scope and no graph forward kept counts on device"
     with EPMoELayerBase._graph_forward(layer):
         assert EPMoELayerBase._agree_sync_free(layer, budget, 6)
