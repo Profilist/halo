@@ -64,6 +64,7 @@ def _gathers_worker(rank: int) -> None:
     groups = fsdp._next_forward_groups(model)
     assert groups and fsdp._next_forward_groups(twin), "premise: the root prefetches its groups"
     assert install_next_forward_gathers(model, optimizer, lambda: active[0]) == len(groups)
+    assert install_next_forward_gathers(model, optimizer, lambda: active[0]) == 0, "a second install hooked again"
     gathered = {id(param.sharded_param) for group in groups for param in group.fsdp_params}
     left_out = {id(p) for p in model.model.layers[-1].mlp.parameters()}
     assert gathered.isdisjoint(left_out) and gathered | left_out == {id(p) for p in model.parameters()}
@@ -94,6 +95,9 @@ def _gathers_worker(rank: int) -> None:
             twin_optimizer.zero_grad()
     finally:
         adamw_bf16._eager_adam_bf16_step = eager_step
+    # A state-dict call drops the gathers in flight, and the next forward gathers afresh.
+    fsdp.reshard_fsdp2_modules(model)
+    assert not any(_in_flight(groups)), "a gather outlived the reshard a state-dict call takes first"
     batch = _batch(STEPS)
     assert torch.equal(model(**batch).loss, twin(**batch).loss)
     fsdp.reshard_fsdp2_modules(model)

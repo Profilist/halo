@@ -3,14 +3,19 @@
 all-gathers started inside each optimizer step beside the expert update, trains bit for bit like the gathers at the
 forward's start under ``full_determinism``: every step's loss, the first and last steps' gradients past every reduce,
 and the trained weights. Before each step the compute stream stalls, so the update of the gathered parameters runs
-late: a gather that did not wait for it would read the shards it replaces. A repeat without the knob is the control
-that the run repeats bit for bit, and the overlapping run must have left every group's gather in flight after a step.
+late: a gather that did not wait for it would read the shards it replaces, as the arm whose gather streams skip that
+wait shows. The run takes eight hardware queues, so no stream's work waits behind another's in a shared queue and the
+ordering under test is the streams' own. A repeat without the knob is the control that the run repeats bit for bit,
+and the overlapping run must leave every group's gather in flight after each step but the last.
 
 Usage:
     torchrun --nproc_per_node=2 tests/gpu/parallelism/ep/test_ep_fsdp_opt_overlap.py
 """
 
 import os
+
+# The driver reads it at the first CUDA call, which comes after this.
+os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
 
 import torch
 from transformers import TrainerCallback
@@ -67,7 +72,18 @@ class _Record(TrainerCallback):
         self.in_flight.append(sum(group._all_gather_result is not None for group in groups))
 
 
-def _arm(ctx, base: str, tokenizer, *, overlap: bool, tag: str):
+class _SkipLeadWait(TrainerCallback):
+    """The negative control: the lead still steps first, but the gather streams no longer wait for it."""
+
+    def __init__(self, trainer):
+        self.trainer = trainer
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        optimizer = getattr(self.trainer.optimizer, "optimizer", self.trainer.optimizer)
+        optimizer.register_lead_hook(optimizer._lead[0], lambda: None)
+
+
+def _arm(ctx, base: str, tokenizer, *, overlap: bool, tag: str, skip_lead_wait: bool = False):
     fsdp.OPT_OVERLAP = overlap
     parallelism = ParallelismConfig(ep_size=ctx.world_size, ep_rows_per_device=1, ep_declared_max_length=LENGTH)
     model, _ = load_distributed_model(
@@ -109,6 +125,8 @@ def _arm(ctx, base: str, tokenizer, *, overlap: bool, tag: str):
     )
     record = _Record(trainer.model)
     trainer.add_callback(record)
+    if skip_lead_wait:
+        trainer.add_callback(_SkipLeadWait(trainer))
     trainer.train()
     groups = len(fsdp._next_forward_groups(trainer.model))
     fsdp.reshard_fsdp2_modules(trainer.model)
@@ -150,20 +168,23 @@ def run(ctx):
     barrier()
     plain = _arm(ctx, base, tokenizer, overlap=False, tag="plain")
     overlapping = _arm(ctx, base, tokenizer, overlap=True, tag="overlap")
+    racing = _arm(ctx, base, tokenizer, overlap=True, tag="race", skip_lead_wait=True)
     repeat = _arm(ctx, base, tokenizer, overlap=False, tag="repeat")
 
     control = _differing(plain, repeat)
     differing = _differing(plain, overlapping)
+    raced = _differing(plain, racing)
     log(
         f"opt overlap: {overlapping['groups']} groups under {overlapping['optimizer']}, in flight after each step "
         f"{overlapping['in_flight']} (plain {plain['in_flight']}); losses plain {plain['losses']} overlapping "
         f"{overlapping['losses']} repeat {repeat['losses']}; control differs in {len(control)}, overlapping in "
-        f"{len(differing)} {differing[:4]}"
+        f"{len(differing)} {differing[:4]}; the race differs in {len(raced)}"
     )
     checks = {
         "the_run_steps_adamw_bf16": overlapping["optimizer"] == "AdamWBF16",
-        "every_step_leaves_every_gather_in_flight": overlapping["groups"] > 0
-        and overlapping["in_flight"] == [overlapping["groups"]] * STEPS,
+        "every_step_but_the_last_leaves_every_gather_in_flight": overlapping["groups"] > 0
+        and overlapping["in_flight"] == [overlapping["groups"]] * (STEPS - 1) + [0],
+        "the_race_shows_in_the_bits": bool(raced),
         "the_plain_run_leaves_none": not any(plain["in_flight"]),
         "the_plain_run_repeats_bit_for_bit": not control and plain["losses"] == repeat["losses"],
         "every_loss_is_bit_identical": bool(plain["losses"]) and plain["losses"] == overlapping["losses"],
