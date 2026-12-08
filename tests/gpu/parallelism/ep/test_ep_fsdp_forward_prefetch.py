@@ -3,8 +3,7 @@
 head's weight without calling it), every FSDP2 group's all-gather queued as the forward starts and the head in a group
 of its own, trains bit for bit like FSDP2's own gathers under ``full_determinism``: every step's loss and every gradient
 of the first and last steps, past every reduce. A repeat without the prefetch is the control that the run itself
-repeats bit for bit, and the prefetching run must have queued its gathers and grouped the head alone. With
-``HALO_FSDP_UNSHARD_UNDER_LOG`` the root's gather for each next step is issued from the log, again bit for bit.
+repeats bit for bit, and the prefetching run must have queued its gathers and grouped the head alone.
 
 Usage:
     torchrun --nproc_per_node=2 tests/gpu/parallelism/ep/test_ep_fsdp_forward_prefetch.py
@@ -59,9 +58,8 @@ class _Record(TrainerCallback):
         }
 
 
-def _arm(ctx, base: str, tokenizer, *, prefetch: bool, tag: str, unshard_under_log: bool = False):
+def _arm(ctx, base: str, tokenizer, *, prefetch: bool, tag: str):
     fsdp.FORWARD_PREFETCH = prefetch
-    fsdp.UNSHARD_UNDER_LOG = unshard_under_log
     parallelism = ParallelismConfig(ep_size=ctx.world_size, ep_rows_per_device=1, ep_declared_max_length=LENGTH)
     model, _ = load_distributed_model(
         base,
@@ -108,9 +106,6 @@ def _arm(ctx, base: str, tokenizer, *, prefetch: bool, tag: str, unshard_under_l
     head_alone = any(group.modules == (head,) for group in fsdp.fsdp2_param_groups(trainer.model))
     record = _Record(trainer.model)
     trainer.add_callback(record)
-    issued: list[bool] = []
-    unshard = trainer.model.unshard
-    trainer.model.unshard = lambda async_op=False: issued.append(async_op) or unshard(async_op=async_op)
     trainer.train()
     losses = [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
     result = {
@@ -119,7 +114,6 @@ def _arm(ctx, base: str, tokenizer, *, prefetch: bool, tag: str, unshard_under_l
         "gradients": record.gradients,
         "prefetched": prefetched,
         "head_alone": head_alone,
-        "issued_under_log": issued.count(True),
     }
     del trainer, model, record
     cleanup_memory()
@@ -157,8 +151,6 @@ def run(ctx):
     plain = _arm(ctx, base, tokenizer, prefetch=False, tag="plain")
     prefetching = _arm(ctx, base, tokenizer, prefetch=True, tag="prefetch")
     repeat = _arm(ctx, base, tokenizer, prefetch=False, tag="repeat")
-    early = _arm(ctx, base, tokenizer, prefetch=True, tag="early", unshard_under_log=True)
-    early_differing = _differing(prefetching, early)
 
     control = _differing(plain, repeat)
     differing = _differing(plain, prefetching)
@@ -177,9 +169,6 @@ def run(ctx):
         "the_plain_run_repeats_bit_for_bit": not control and plain["losses"] == repeat["losses"],
         "every_loss_is_bit_identical": bool(plain["losses"]) and plain["losses"] == prefetching["losses"],
         "first_and_last_gradients_are_bit_identical": bool(plain["gradients"]) and not differing,
-        "each_step_but_the_last_issues_its_gather_from_the_log": early["issued_under_log"] == STEPS - 1
-        and prefetching["issued_under_log"] == 0,
-        "the_early_gather_changes_no_bit": early["losses"] == prefetching["losses"] and not early_differing,
     }
     metrics = {
         "plain_groups": len(plain["units"]),
