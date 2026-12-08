@@ -161,6 +161,9 @@ def test_unit_sizing_rule():
     assert fsdp.layers_per_shard_group(False) == fsdp.LAYERS_PER_UNIT
     # Nemotron 3.5 Lightning under EP: 52 layers, the largest (Mamba) 77 MB of bf16 parameters.
     assert fsdp.layers_per_shard_group(False, fsdp.SHORT_FORWARD_TOKENS, 77 * 10**6, 52) == 13
+    # Its 8192x1 forward takes them too, the next length does not.
+    assert fsdp.layers_per_shard_group(False, 8192, 77 * 10**6, 52) == 13
+    assert fsdp.layers_per_shard_group(False, 8193, 77 * 10**6, 52) == fsdp.LAYERS_PER_UNIT
     # A layer over the budget keeps the ZeRO-2 default rather than a unit of one.
     assert fsdp.layers_per_shard_group(False, 1, 2 * fsdp.SHORT_FORWARD_UNIT_BYTES, 52) == fsdp.LAYERS_PER_UNIT
 
