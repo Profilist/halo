@@ -27,8 +27,9 @@ def _sync_free_layer():
 
 def test_a_graph_forward_dispatches_sync_free_at_the_short_capacity(monkeypatch):
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_DISPATCH", True)
+    budget = 2048
+    monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", budget)
     layer = _sync_free_layer()
-    budget = ep_layer.EP_SYNC_FREE_TOKENS
     assert not EPMoELayerBase._agree_sync_free(layer, budget, 6), "no scope and no graph forward kept counts on device"
     with EPMoELayerBase._graph_forward(layer):
         assert EPMoELayerBase._agree_sync_free(layer, budget, 6)
@@ -89,6 +90,22 @@ def test_a_collective_capture_recomputes_as_the_knobs_say(monkeypatch, recompute
     for _ in range(checkpoint_graphs.CAPTURE_CALL):
         graphs.run_collective(call, hooks, eager)
     assert seen == [not (recompute_free and forward)]
+
+
+@pytest.mark.parametrize(
+    "graph_tokens, hooks_tokens, expected", [(4096, 8192, 8192), (4096, 2048, 4096), (0, 8192, 0)]
+)
+def test_a_collective_layer_replays_its_checkpoint_up_to_its_own_budget(
+    monkeypatch, graph_tokens, hooks_tokens, expected
+):
+    """An EP layer's checkpointed calls replay up to its sync-free budget past ``HALO_CHECKPOINT_GRAPH_TOKENS``, never
+    where that knob turns graphs off; a layer without collectives keeps the knob's limit."""
+    monkeypatch.setenv("HALO_CHECKPOINT_GRAPH_TOKENS", str(graph_tokens))
+    graphs = checkpoint_graphs._LayerGraphs(nn.Linear(2, 2))
+    graphs.hooks_read, graphs.hooks = True, SimpleNamespace(tokens=hooks_tokens)
+    assert graphs.checkpoint_tokens() == expected
+    graphs.hooks = None
+    assert graphs.checkpoint_tokens() == graph_tokens
 
 
 if __name__ == "__main__":

@@ -105,7 +105,10 @@ def test_the_warm_up_compiles_every_scale_a_backward_takes() -> None:
     patch_liger_flce()
     loss = liger_fused_linear_cross_entropy(hidden, weight.detach().requires_grad_(True), target, reduction="sum")
     (loss * (1 / 977)).backward()
-    assert warm >= 2 and len(kernel.device_caches[device][0]) == warm, "a backward compiled a scale the warm-up missed"
+    after = len(kernel.device_caches[device][0])
+    # A whole run and a remainder share one binary: Triton marks both counts divisible by 16.
+    assert warm >= 1, "the warm-up compiled no flat scale"
+    assert after == warm, f"a backward compiled {after - warm} scale(s) beyond the warm-up's {warm}"
 
 
 def _scale_ms(grad: torch.Tensor, grad_output: torch.Tensor, *, flat: bool) -> float:

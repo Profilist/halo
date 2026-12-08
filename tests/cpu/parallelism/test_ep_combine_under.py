@@ -25,13 +25,13 @@ class _OverlappingBackend(LoopbackBackend):
         super().__init__(dispatcher, [])
         self.order = log
 
-    def combine_forward_under(self, x, topk_weights, handle, under):
+    def combine_forward_under(self, x, handle, under):
         self.order.append("launch")
         under()
         self.order.append("forward_wait")
         return x.clone()
 
-    def combine_backward_overlapped(self, grad_combined_x, handle):
+    def combine_backward_overlapped(self, grad_combined_x, handle, *, mxfp8=False):
         self.order.append("start")
         return grad_combined_x.clone(), lambda: self.order.append("wait")
 

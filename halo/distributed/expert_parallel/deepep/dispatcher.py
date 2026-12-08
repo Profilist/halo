@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
+    EP_MXFP8_BACKWARD_DISPATCH,
     EP_MXFP8_DISPATCH,
     EP_MXFP8_DISPATCH_MIN_TOKENS,
     EP_OVERLAP_MIN_TOKENS,
@@ -36,6 +37,9 @@ from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+# Holds one entry once this process sent a backward dispatch's gradient as MXFP8 rows and logged it.
+_mxfp8_gradient_logged: set[str] = set()
 
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
@@ -95,19 +99,27 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTransfer | None = None) -> torch.Tensor:
-    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. It opens the window in which the
-    layer's expert backward defers its weight GEMMs to the dispatch's backward. With ``pending`` the dispatch is left
+    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. Outside a CUDA graph capture it
+    opens the window in which the layer's expert backward defers its weight GEMMs to the dispatch's backward. With ``pending`` the dispatch is left
     transferring and ``pending`` waits for it, so what backward reaches before the expert output's gradient runs under
     it."""
     backend = ctx.dispatcher.backend
     if pending is None:
-        grad_x = backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+        grad_x = backend.combine_backward(grad_combined_x.contiguous(), ctx.handle, mxfp8=ctx.mxfp8_gradient)
     else:
-        grad_x, pending.wait = backend.combine_backward_overlapped(grad_combined_x.contiguous(), ctx.handle)
+        grad_x, pending.wait = backend.combine_backward_overlapped(
+            grad_combined_x.contiguous(), ctx.handle, mxfp8=ctx.mxfp8_gradient
+        )
         # The wait runs by this backward's end even where nothing reads the gradient: the transfer's tensors (held on
         # its event, EP_AVOID_RECORD_STREAM) must not return to the allocator while it runs.
         torch.autograd.Variable._execution_engine.queue_callback(pending.finish)
-    if EP_WGRAD_OVERLAP and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS:
+    # Not in a captured backward (a sync-free block's CUDA graphs): it runs under torch.autograd.grad, where no weight
+    # gradient defers, so the window would only queue a callback into the capture.
+    if (
+        EP_WGRAD_OVERLAP
+        and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS
+        and not torch.cuda.is_current_stream_capturing()
+    ):
         open_weight_grad_window()
     if grad_x.dtype != ctx.input_dtype:
         if pending is not None:
@@ -151,14 +163,21 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, sync_free, mxfp8
+        ctx,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        dispatcher,
+        sync_free,
+        mxfp8,
+        keep_mxfp8=False,
     ):
         x = x.contiguous()
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
-            x, topk_idx, topk_weights, sync_free=sync_free, mxfp8=mxfp8
+            x, topk_idx, topk_weights, sync_free=sync_free, mxfp8=mxfp8, keep_mxfp8=keep_mxfp8
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -168,25 +187,25 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle, grad_recv_counts):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None, None
+        return grad_x, None, grad_topk_weights, None, None, None, None
 
 
 class DeepEPCombineFunction(torch.autograd.Function):
-    """DeepEP combine; its backward is a dispatch reusing the layout ``handle`` carries."""
+    """DeepEP combine; its backward is a dispatch reusing the layout ``handle`` carries, of MXFP8 rows under
+    ``mxfp8_gradient``."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = dispatcher.backend.wire_rows(x)
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+    def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher, mxfp8_gradient):
+        combined_x = dispatcher.backend.combine_forward(dispatcher.backend.wire_rows(x), handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
+        ctx.mxfp8_gradient = mxfp8_gradient
         return combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None
+        return _combine_backward(ctx, grad_combined_x), None, None, None, None
 
 
 class ReplayDispatchFunction(torch.autograd.Function):
@@ -216,18 +235,20 @@ class ReplayDispatchFunction(torch.autograd.Function):
 
 
 class ReplayCombineFunction(torch.autograd.Function):
-    """A combine replayed from its cached result during the GC recompute; its backward is the dispatch."""
+    """A combine replayed from its cached result during the GC recompute; its backward is the dispatch, in the format
+    its first pass chose."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x):
+    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x, mxfp8_gradient):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
+        ctx.mxfp8_gradient = mxfp8_gradient
         return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None
+        return _combine_backward(ctx, grad_combined_x), None, None, None, None, None
 
 
 class OverlappedCombineFunction(torch.autograd.Function):
@@ -236,21 +257,27 @@ class OverlappedCombineFunction(torch.autograd.Function):
     first and the compute's own backward, which sits between it and ``pending``'s wait, runs under the dispatch."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, combined_x, pending):
+    def forward(ctx, x, topk_weights, handle, dispatcher, combined_x, pending, mxfp8_gradient):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         ctx.pending = pending
+        ctx.mxfp8_gradient = mxfp8_gradient
         return combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x, ctx.pending), None, None, None, None, None
+        return _combine_backward(ctx, grad_combined_x, ctx.pending), None, None, None, None, None, None
 
 
 class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
+
+    # The handle of this layer's last dispatch whose combine's backward sends MXFP8 rows, until that combine runs.
+    _mxfp8_gradient_handle: object | None = None
+    # A dispatch's packed MXFP8 receive, which the backend hands over beside its NaN carrier, read once by dispatch.
+    _last_mxfp8_recv: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
         self.ep_config = ep_config
@@ -297,13 +324,16 @@ class DeepEPDispatcher:
         owner: nn.Module,
         sync_free: bool = False,
         mxfp8: bool = False,
+        keep_mxfp8: bool = False,
     ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
         DeepEP dispatch invalidates the original backward's handle and corrupts every gradient. ``sync_free``: see
         :meth:`DeepEPBackend.dispatch_forward`. ``mxfp8``, a layer whose experts take MXFP8 operands, sends the rows as
-        MXFP8 where :meth:`dispatches_mxfp8` says so."""
+        MXFP8 where :meth:`dispatches_mxfp8` says so; ``keep_mxfp8`` (``HALO_EP_MXFP8_RECV_CACHE``) then keeps a non-empty
+        receive packed, ``recv_x`` its NaN carrier holding the packed rows as ``_halo_mxfp8_recv``, in the recompute's
+        replay too."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -326,17 +356,25 @@ class DeepEPDispatcher:
                 slot["recv_topk_weights"],
                 slot["handle"],
             )
+            if (mxfp8_recv := slot.get("mxfp8_recv")) is not None:
+                replayed[0]._halo_mxfp8_recv = mxfp8_recv
             return (*replayed, slot["recv_counts"])
         agreed = self.agree_dispatch(x.shape[0], topk_idx.shape[1])
         mxfp8 = mxfp8 and self.dispatches_mxfp8(agreed, sync_free=sync_free)
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
-            x, topk_idx, topk_weights, self, sync_free, mxfp8
+            x, topk_idx, topk_weights, self, sync_free, mxfp8, keep_mxfp8
         )
+        self._mxfp8_gradient_handle = handle if mxfp8 and EP_MXFP8_BACKWARD_DISPATCH else None
+        mxfp8_recv = self._last_mxfp8_recv
+        self._last_mxfp8_recv = None
+        if mxfp8_recv is not None:
+            recv_x._halo_mxfp8_recv = mxfp8_recv
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
             slot.update(
                 recv_x=recv_x.detach(),
+                mxfp8_recv=mxfp8_recv,
                 recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
                 handle=handle,
@@ -357,6 +395,21 @@ class DeepEPDispatcher:
             and self.hidden_dim % PACKED_SCALE_COLUMNS == 0
             and agreed.capacity >= EP_MXFP8_DISPATCH_MIN_TOKENS
         )
+
+    def _sends_mxfp8_gradient(self, handle: object, slot: dict | None) -> bool:
+        """Whether the backward of the combine over ``handle`` dispatches the gradient as MXFP8 rows
+        (``HALO_EP_MXFP8_BACKWARD_DISPATCH``): only after a forward dispatch over that handle sent MXFP8 rows, so the
+        group answers alike under :meth:`dispatches_mxfp8`'s gates. Asked once by the combine's first pass, which hands
+        the answer to its recompute's replay in ``slot``."""
+        sends = handle is not None and handle is self._mxfp8_gradient_handle
+        self._mxfp8_gradient_handle = None
+        if slot is not None:
+            slot["mxfp8_gradient"] = sends
+        if sends and not _mxfp8_gradient_logged:
+            _mxfp8_gradient_logged.add("sent")
+            if is_global_main_process():
+                logger.info("A backward dispatch sends its gradient as MXFP8 rows (HALO_EP_MXFP8_BACKWARD_DISPATCH).")
+        return sends
 
     def agree_dispatch(
         self, num_tokens: int, num_topk: int, *, call_digest: Callable[[], int] | None = None
@@ -403,14 +456,14 @@ class DeepEPDispatcher:
             return x
         scope = active_recompute_scope()
         if scope is None:
-            return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+            return DeepEPCombineFunction.apply(x, topk_weights, handle, self, self._sends_mxfp8_gradient(handle, None))
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
             cached = (
                 _unused_combined_placeholder(slot["combined_spec"]) if "combined_spec" in slot else slot["combined"]
             )
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
-        combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached, slot["mxfp8_gradient"])
+        combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self, self._sends_mxfp8_gradient(handle, slot))
         if EP_DROP_DEAD_COMBINED and output_unused_in_recompute and scope.is_reentrant:
             slot["combined_spec"] = (combined.shape, combined.dtype, combined.device)
         else:
@@ -443,15 +496,16 @@ class DeepEPDispatcher:
             cached = (
                 _unused_combined_placeholder(slot["combined_spec"]) if "combined_spec" in slot else slot["combined"]
             )
-            return OverlappedCombineFunction.apply(x, topk_weights, handle, self, cached, pending), result
+            mxfp8_gradient = slot["mxfp8_gradient"]
+            return OverlappedCombineFunction.apply(
+                x, topk_weights, handle, self, cached, pending, mxfp8_gradient
+            ), result
+        mxfp8_gradient = self._sends_mxfp8_gradient(handle, slot)
         results: list[torch.Tensor] = []
         combined_x = self.backend.combine_forward_under(
-            self.backend.wire_rows(x.detach()),
-            topk_weights.detach().to(dtype=torch.float32).contiguous(),
-            handle,
-            lambda: results.append(under()),
+            self.backend.wire_rows(x.detach()), handle, lambda: results.append(under())
         )
-        combined = OverlappedCombineFunction.apply(x, topk_weights, handle, self, combined_x, pending)
+        combined = OverlappedCombineFunction.apply(x, topk_weights, handle, self, combined_x, pending, mxfp8_gradient)
         if slot is not None:
             if EP_DROP_DEAD_COMBINED and output_unused_in_recompute and scope.is_reentrant:
                 slot["combined_spec"] = (combined.shape, combined.dtype, combined.device)
@@ -474,6 +528,7 @@ class DeepEPDispatcher:
             return
         self._live = False  # first, against re-entry
         self._agreed = None
+        self._mxfp8_gradient_handle = None
         _live_dispatchers.pop(id(self), None)
         self.backend.destroy(free_buffer=free_buffer)
 

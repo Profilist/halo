@@ -740,6 +740,7 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        self._install_next_forward_gathers()
         # Last, so its step-end reads launch behind every other hook's work.
         self._install_step_tail_reads()
         return self.optimizer

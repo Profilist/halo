@@ -36,10 +36,11 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_MXFP8_RECV_CACHE,
     EP_UNPADDED_DISPATCH,
 )
 from halo.hardware import current_device
-from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, quantize_rows
+from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier, quantize_rows
 from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -307,25 +308,31 @@ class DeepEPBackend(ABC):
         after it."""
 
     @abstractmethod
-    def combine_forward(self, x, topk_weights, handle):
-        """Combine → ``combined_x``."""
+    def combine_forward(self, x, handle):
+        """Combine → ``combined_x``. The top-k weights stay home: a combine would only sum and return them alongside,
+        and nothing reads that, while sending them costs a remote store per received row."""
 
     @abstractmethod
-    def combine_backward(self, grad_combined_x, handle):
-        """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8: bool = False):
+        """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``. With ``mxfp8``
+        (every rank of the group alike, after a forward dispatch that sent MXFP8 rows) the gradient's rows travel as
+        MXFP8 and ``grad_x`` holds their bf16 values, laid out as a bf16 receive is."""
 
-    def combine_forward_under(self, x, topk_weights, handle, under: Callable[[], None]):
+    def combine_forward_under(self, x, handle, under: Callable[[], None]):
         """:meth:`combine_forward` with ``under``, compute that reads neither, launched on the current stream while the
         combine transfers where the backend runs it asynchronously, else after it."""
-        combined_x = self.combine_forward(x, topk_weights, handle)
+        combined_x = self.combine_forward(x, handle)
         under()
         return combined_x
 
-    def combine_backward_overlapped(self, grad_combined_x, handle) -> tuple[torch.Tensor, Callable[[], None] | None]:
+    def combine_backward_overlapped(
+        self, grad_combined_x, handle, *, mxfp8: bool = False
+    ) -> tuple[torch.Tensor, Callable[[], None] | None]:
         """:meth:`combine_backward` left transferring where the backend runs it asynchronously → ``(grad_x, wait)``:
         nothing on the current stream may read ``grad_x`` before ``wait()``, which makes the current stream wait for
-        the transfer. ``wait`` is None where the transfer has already finished on the current stream."""
-        return self.combine_backward(grad_combined_x, handle), None
+        the transfer (and, under ``mxfp8``, widen its rows into ``grad_x``). ``wait`` is None where the transfer has
+        already finished on the current stream."""
+        return self.combine_backward(grad_combined_x, handle, mxfp8=mxfp8), None
 
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
@@ -468,7 +475,7 @@ class _ElasticBackend(DeepEPBackend):
             f"{det_info}"
         )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False, keep_mxfp8=False):
         if mxfp8 and sync_free:
             raise ValueError("The MXFP8 dispatch runs where the receive counts reach the host, not sync-free.")
         # MXFP8 rows ride unpadded: H e4m3 bytes plus H / 32 scales packed four to an int32 are 16-byte aligned.
@@ -486,6 +493,12 @@ class _ElasticBackend(DeepEPBackend):
         )
         recv_counts = None if sync_free else tuple(handle.num_recv_tokens_per_expert_list)
         if mxfp8:
+            if keep_mxfp8 and EP_MXFP8_RECV_CACHE and recv_x[0].shape[0] > 0:
+                # Kept packed for the quack expert FFN, which gathers them as MXFP8: the receive is a NaN carrier, the
+                # rows reach the dispatcher (DeepEPDispatcher.dispatch) on the side.
+                self._d._last_mxfp8_recv = recv_x
+                carrier = nan_carrier(recv_x[0].shape, x.dtype, x.device)
+                return carrier, recv_topk_idx, recv_topk_weights, handle, recv_counts
             # Widened at the wire width, as a bf16 receive lies, so the rows' consumers see one layout.
             recv_x = dequantize_rows(*recv_x, width=self._padded_hidden)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
@@ -528,22 +541,20 @@ class _ElasticBackend(DeepEPBackend):
                 event.current_stream_wait()
         return self._slice(grad_x), grad_w
 
-    def combine_forward(self, x, topk_weights, handle):
+    def combine_forward(self, x, handle):
         combined_x, _, _ = self.buffer.combine(
             self._pad(x),
             handle=handle,
-            topk_weights=topk_weights,
             num_sms=self._combine_num_sms,
             num_qps=DEEPEP_NUM_QPS,
         )
         return self._slice(combined_x)
 
-    def combine_forward_under(self, x, topk_weights, handle, under):
+    def combine_forward_under(self, x, handle, under):
         # The combine kernels go first on DeepEP's high-priority stream, so `under` fills the SMs they leave.
         combined_x, _, event = self.buffer.combine(
             self._pad(x),
             handle=handle,
-            topk_weights=topk_weights,
             num_sms=self._combine_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             async_with_compute_stream=True,
@@ -555,22 +566,40 @@ class _ElasticBackend(DeepEPBackend):
             event.current_stream_wait()
         return self._slice(combined_x)
 
-    def combine_backward(self, grad_combined_x, handle):
-        return self._combine_backward(grad_combined_x, handle, overlapped=False)[0]
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
+        return self._combine_backward(grad_combined_x, handle, overlapped=False, mxfp8=mxfp8)[0]
 
-    def combine_backward_overlapped(self, grad_combined_x, handle):
-        return self._combine_backward(grad_combined_x, handle, overlapped=True)
+    def combine_backward_overlapped(self, grad_combined_x, handle, *, mxfp8=False):
+        return self._combine_backward(grad_combined_x, handle, overlapped=True, mxfp8=mxfp8)
 
-    def _combine_backward(self, grad_combined_x, handle, *, overlapped: bool):
+    def _combine_backward(self, grad_combined_x, handle, *, overlapped: bool, mxfp8: bool):
+        if mxfp8:
+            payload = quantize_rows(grad_combined_x.contiguous(), packed=True)
+        else:
+            payload = grad_combined_x if EP_UNPADDED_DISPATCH else self._pad(grad_combined_x)
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, event = self.buffer.dispatch(
-            grad_combined_x if EP_UNPADDED_DISPATCH else self._pad(grad_combined_x),
+            payload,
             handle=handle,
             num_sms=self._combine_grad_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             async_with_compute_stream=overlapped,
         )
-        return self._slice(grad_x), event.current_stream_wait if overlapped else None
+        if not mxfp8:
+            return self._slice(grad_x), event.current_stream_wait if overlapped else None
+        # The bf16 rows land in a buffer allocated now, at the wire width as a bf16 receive lies, and are written once
+        # the transfer is in: an overlapped caller's wait widens them, after the stream waits for the transfer.
+        q, packs = grad_x
+        widened = torch.empty((q.shape[0], self._padded_hidden), dtype=torch.bfloat16, device=q.device)
+        if not overlapped:
+            return self._slice(dequantize_rows(q, packs, out=widened)), None
+
+        def wait(sent=payload) -> None:
+            # ``sent``, the quantized rows the transfer reads, stays referenced until the stream waits for it.
+            event.current_stream_wait()
+            dequantize_rows(q, packs, out=widened)
+
+        return self._slice(widened), wait
 
     @property
     def wire_width(self) -> int:
@@ -689,11 +718,13 @@ class _LegacyBackend(DeepEPBackend):
             under()
         return grad_x, grad_w
 
-    def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+    def combine_forward(self, x, handle):
+        combined_x, _, _ = self.buffer.combine(x, handle=handle)
         return combined_x
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
+        if mxfp8:
+            raise NotImplementedError("The legacy V1 buffer has no MXFP8 dispatch")
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
 

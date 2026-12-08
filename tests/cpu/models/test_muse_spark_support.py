@@ -560,7 +560,7 @@ class _RankZeroOfTwo(DeepEPBackend):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         pass
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False, keep_mxfp8=False):
         self._sent = (x.shape[0], topk_weights.shape[1])
         if not self._receives:
             return x[:0].clone(), topk_idx[:0].clone(), topk_weights[:0].clone(), "handle", (0,) * self._local
@@ -577,10 +577,10 @@ class _RankZeroOfTwo(DeepEPBackend):
         rows, top_k = self._sent
         return grad_recv_x.new_zeros(rows, grad_recv_x.shape[-1]), grad_recv_x.new_zeros(rows, top_k)
 
-    def combine_forward(self, x, topk_weights, handle):
+    def combine_forward(self, x, handle):
         return x.clone() if self._receives else x.new_zeros(self._sent[0], x.shape[-1])
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
         self._log.append("combine_backward")
         return grad_combined_x.clone() if self._receives else grad_combined_x[:0].clone()
 
