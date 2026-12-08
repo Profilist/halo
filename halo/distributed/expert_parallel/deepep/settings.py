@@ -71,3 +71,7 @@ EP_GATHER_AT_WIRE_WIDTH = env_flag("HALO_EP_GATHER_AT_WIRE_WIDTH", True)
 # HALO_EP_MXFP8_DISPATCH_MIN_TOKENS tokens per rank; the receiving rank widens them back to bf16 rows. Elastic backend.
 EP_MXFP8_DISPATCH = env_flag("HALO_EP_MXFP8_DISPATCH", True)
 EP_MXFP8_DISPATCH_MIN_TOKENS = env_non_negative_int("HALO_EP_MXFP8_DISPATCH_MIN_TOKENS", 16384)
+# A receive of the MXFP8 dispatch bound for the quack expert FFN stays packed (e4m3 rows and packed scales, cached so for
+# the recompute) behind a NaN carrier, gathered as the up projection's MXFP8 operand and widened only for the up weight's
+# gradient, instead of widened to bf16 rows on arrival: the same bits in about half the cached bytes.
+EP_MXFP8_RECV_CACHE = env_flag("HALO_EP_MXFP8_RECV_CACHE", True)

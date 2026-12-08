@@ -38,7 +38,7 @@ class _PassThroughTransport:
     """Every token reaches this rank's experts, and the combine keeps the tensor it returned and a copy of its
     values."""
 
-    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False):
+    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False, keep_mxfp8=False):
         return flat, experts, weights, None, None
 
     def combine(self, output, _recv_topk_weights, _handle, *, owner, output_unused_in_recompute=False):

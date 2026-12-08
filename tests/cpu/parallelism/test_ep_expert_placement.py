@@ -390,7 +390,7 @@ class _DispatchRecorder:
     def __init__(self):
         self.experts: list[torch.Tensor] = []
 
-    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False):
+    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False, keep_mxfp8=False):
         self.experts.append(experts.clone())
         return flat, experts, weights, None, None
 
