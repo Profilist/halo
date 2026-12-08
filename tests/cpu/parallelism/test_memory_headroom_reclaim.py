@@ -26,7 +26,7 @@ class _FakeBackend:
         under()
         return x * 2.0
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
         return grad_combined_x * 2.0
 
 

@@ -238,12 +238,19 @@ def quantize_rows(
     return q, scales
 
 
-def dequantize_rows(q: torch.Tensor, packs: torch.Tensor, width: int | None = None) -> torch.Tensor:
+def dequantize_rows(
+    q: torch.Tensor, packs: torch.Tensor, width: int | None = None, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
     """bf16 rows of ``q [R, K]`` e4m3 under ``packs [R, ceil(K / 128)]``, :func:`quantize_rows` ``packed`` scales, laid
-    ``width`` columns wide (``K`` by default) with the columns past ``K`` zero; the caller views ``[:, :K]``."""
+    ``width`` columns wide (``K`` by default) with the columns past ``K`` zero; the caller views ``[:, :K]``. ``out``, a
+    contiguous bf16 ``[R, width]`` tensor allocated ahead (``width`` then read off it), receives them in place."""
     total, k = q.shape
-    width = k if width is None else width
-    out = torch.empty((total, width), dtype=torch.bfloat16, device=q.device)
+    if out is None:
+        width = k if width is None else width
+        out = torch.empty((total, width), dtype=torch.bfloat16, device=q.device)
+    elif out.dtype != torch.bfloat16 or out.dim() != 2 or out.shape[0] != total or not out.is_contiguous():
+        raise ValueError(f"dequantize_rows writes contiguous bf16 [{total}, width] rows, got {out.dtype} {out.shape}.")
+    width = out.shape[1]
     if total:
         grid = (triton.cdiv(total, _ROWS_PER_PROGRAM), triton.cdiv(width, 128))
         _mxfp8_dequant_kernel[grid](

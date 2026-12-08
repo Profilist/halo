@@ -31,7 +31,7 @@ class _OverlappingBackend(LoopbackBackend):
         self.order.append("forward_wait")
         return x.clone()
 
-    def combine_backward_overlapped(self, grad_combined_x, handle):
+    def combine_backward_overlapped(self, grad_combined_x, handle, *, mxfp8=False):
         self.order.append("start")
         return grad_combined_x.clone(), lambda: self.order.append("wait")
 
