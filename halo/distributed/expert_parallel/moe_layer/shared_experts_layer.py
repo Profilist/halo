@@ -21,14 +21,21 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
 
     SUPPORTS_BIAS_BALANCING = True
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, residual: torch.Tensor | None = None, **kwargs) -> torch.Tensor:
+        """The routed plus shared output; with its block's ``residual`` (:meth:`supports_block_residual`) the block's
+        output."""
+        if residual is not None and not self.supports_block_residual():
+            raise ValueError(
+                f"{type(self).__name__} was handed its block's residual, but its block does not add its output to the "
+                f"residual as the block's output (_OUTPUT_IS_RESIDUAL_TERM), so the residual sum cannot be its own."
+            )
         orig_shape = hidden_states.shape
         flat = hidden_states.view(-1, orig_shape[-1])
         topk_indices, topk_weights, dispatched = self._route_for_dispatch(flat, **kwargs)
         shared = getattr(self, self._shared_expert_attr, None) is not None
         shared_fn = partial(self._shared_expert_output, hidden_states) if shared else None
         return self._dispatch_compute_combine_shared(
-            dispatched, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn
+            dispatched, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn, residual
         )
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
