@@ -11,8 +11,6 @@ import torch.nn as nn
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 
-pytestmark = pytest.mark.cpu
-
 
 def test_step_only_skip_rollback_restores_first_and_subsequent_steps():
     p = nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
@@ -98,3 +96,7 @@ def test_coalesced_fsdp_ep_grad_norm_uses_single_all_reduce_when_groups_match():
     assert len(calls_same) == 1, f"expected 1 coalesced all_reduce, got {len(calls_same)}"
     assert len(calls_diff) == 2, f"expected 2 all_reduces for distinct groups, got {len(calls_diff)}"
     assert torch.allclose(norm_same, norm_diff)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

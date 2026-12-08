@@ -17,8 +17,6 @@ from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.parallelism import stubbed_process_groups
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-pytestmark = pytest.mark.cpu
-
 
 @contextlib.contextmanager
 def _hooked_model():
@@ -110,3 +108,7 @@ def test_the_gate(monkeypatch, changes, knobs, supported):
     for name, value in knobs.items():
         monkeypatch.setattr(ep_layer, name, value)
     assert _gated(**changes) is supported
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

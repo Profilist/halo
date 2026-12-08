@@ -609,3 +609,7 @@ def test_step_one_excess_over_step_two_is_logged_once(clock, caplog):
             _measured_step(clock, cb, step_time=seconds, step=step)
     lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Step 1 ran")]
     assert lines == ["Step 1 ran 30.0 s, step 2 2.0 s: first-call compiles took ~28.0 s"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

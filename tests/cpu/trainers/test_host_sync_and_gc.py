@@ -16,8 +16,6 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.segment_markers import single_row_varlen_kwargs
 from tests.common.repo import probe_findings
 
-pytestmark = pytest.mark.cpu
-
 
 def test_training_gc_callback_disables_after_warmup_and_restores():
     was = gc.isenabled()
@@ -127,3 +125,7 @@ def test_a_skipped_check_leaves_its_steps_peak_to_the_next_check():
     cb._check(16)
     cb.on_step_begin(None, None, None)
     assert len(resets) == 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -16,8 +16,6 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.models import checkpoint_graphs
 from halo.models.gradient_checkpointing import RecomputeScope
 
-pytestmark = pytest.mark.cpu
-
 
 def _sync_free_layer():
     return SimpleNamespace(
@@ -69,3 +67,7 @@ def test_a_collective_capture_recomputes_as_the_knobs_say(monkeypatch, recompute
     for _ in range(checkpoint_graphs.CAPTURE_CALL):
         graphs.run_collective(call, hooks, eager)
     assert seen == [not (recompute_free and forward)]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -140,3 +140,7 @@ def test_no_hook_where_the_sum_cannot_be_used(kwargs, enabled):
     assert not clip.model._forward_hooks
     _backward(clip, [])
     assert clip.__dict__.get("_early_expert_norm") is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -6,6 +6,8 @@ import ast
 import subprocess
 import sys
 
+import pytest
+
 from tests.common.repo import REPO_ROOT
 
 _LAZY = ("clearml",)
@@ -37,3 +39,7 @@ def test_the_examples_callback_and_the_lazy_loader_import_neither_backend():
     )
     result = subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
     assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

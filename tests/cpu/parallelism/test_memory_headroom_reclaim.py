@@ -14,8 +14,6 @@ from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoEL
 from halo.entrypoints import script as script_mod
 from halo.models.gradient_checkpointing import RecomputeScope, output_sum
 
-pytestmark = pytest.mark.cpu
-
 
 class _FakeBackend:
     def wire_rows(self, x):
@@ -100,3 +98,7 @@ def test_a_latent_keeps_the_combines_cache():
     assert not layer._combined_value_read_in_recompute()
     layer.fc2_latent_proj = nn.Linear(4, 8, bias=False)
     assert layer._combined_value_read_in_recompute()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
