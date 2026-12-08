@@ -15,7 +15,6 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
-from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fp32_matmul import warm_replayed_linear_fp32_columns
@@ -679,10 +678,11 @@ def _patch_mlp() -> None:
 
 def _takes_fused_qkv(qkv: tuple[nn.Module, ...], hidden_states: torch.Tensor) -> bool:
     """Whether attention's Q, K and V take one bf16 product under ``HALO_ATTENTION_FUSED_QKV``: plain projections of
-    whole weights (a TP shard's DTensor keeps three). It reads only the layer and the input, so a recompute multiplies as
-    its first pass did."""
+    plain weights (a tensor subclass such as a TP shard's DTensor keeps three). It reads only the layer and the input,
+    so a recompute multiplies as its first pass did."""
     return ATTENTION_FUSED_QKV and all(
-        is_plain_projection(linear, hidden_states) and not isinstance(linear.weight, DTensor) for linear in qkv
+        is_plain_projection(linear, hidden_states) and type(linear.weight) in (nn.Parameter, torch.Tensor)
+        for linear in qkv
     )
 
 
