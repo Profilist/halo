@@ -63,6 +63,10 @@ SHORT_FORWARD_UNIT_BYTES = 1 << 30
 SHORT_FORWARD_MIN_UNITS = 4
 # Short forwards take those wider units (on); 0 keeps LAYERS_PER_UNIT at every length.
 SHORT_FORWARD_UNITS = env_flag("HALO_FSDP_SHORT_FORWARD_UNITS", True)
+# The forward waits for the first unit's gather and the step ends on its reduce-scatter, so its width is exposed twice.
+# On, a short forward's units widen from one layer, doubling up to the width: each later unit's gather runs beside the
+# forward of the narrower units before it and its reduce-scatter beside their backward. 0 keeps every unit at the width.
+SHORT_FORWARD_UNIT_RAMP = env_flag("HALO_FSDP_SHORT_FORWARD_UNIT_RAMP", True)
 # A unit reduce-scatters once its first layer's backward ends, and the backward runs next into the layer before it. An
 # EP MoE block's backward opens on its combine's backward, a DeepEP dispatch with nothing to hide it once the block
 # recomputes nothing (kept or unchecked by the plan), and a reduce-scatter beside it slows both. On, a ZeRO-2 unit of a
@@ -264,16 +268,19 @@ def _layer_units(
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
     moe: Sequence[bool] | None = None,
+    ramp: bool = False,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip. An
-    MoE block (``moe``, under :data:`MOE_UNITS`) that would fill its unit after a layer that is not one opens the next
-    instead, so a unit ends on the layer before it; consecutive MoE blocks (an all-MoE model) group as before."""
+    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit, and with ``ramp`` up to ``2**k`` in
+    the ``k``-th unit below that. A layer whose trainable dtype (outside ``splits`` and ``left_out``) differs from its
+    unit's opens the next, since FSDP2 asserts one per group, and so does a layer called a different number of times per
+    forward (``calls``, a looped model's loop bound): the unit's hooks gather at its first layer and reduce after its
+    last, which a layer called alone between them would skip. An MoE block (``moe``, under :data:`MOE_UNITS`) that
+    would fill its unit after a layer that is not one opens the next instead, so a unit ends on the layer before it;
+    consecutive MoE blocks (an all-MoE model) group as before."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
     for index, layer in enumerate(layers):
+        width = min(layers_per_unit, 1 << (len(units) - 1)) if ramp and units else layers_per_unit
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
         dtypes = {
             p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
@@ -285,15 +292,9 @@ def _layer_units(
             and index > 0
             and not moe[index - 1]
             and bool(units)
-            and len(units[-1]) + 1 == layers_per_unit
+            and len(units[-1]) + 1 == width
         )
-        if (
-            units
-            and len(units[-1]) < layers_per_unit
-            and len(unit_dtypes | dtypes) <= 1
-            and same_calls
-            and not fills_on_moe
-        ):
+        if units and len(units[-1]) < width and len(unit_dtypes | dtypes) <= 1 and same_calls and not fills_on_moe:
             units[-1].append(index)
             unit_dtypes |= dtypes
         else:
@@ -512,15 +513,18 @@ def apply_fsdp2_per_layer(
             per_unit = layers_per_shard_group(reshard_after_forward, forward_tokens, layer_bytes, width)
         else:
             per_unit = layers_per_unit
+        # Only a width the short-forward rule widened ramps; a given width is taken as it is.
+        ramp = SHORT_FORWARD_UNIT_RAMP and layers_per_unit is None and per_unit > LAYERS_PER_UNIT
         if is_global_main_process():
-            logger.info(f"    - Decoder layers per shard group: {per_unit}")
+            widening = ", the first groups widening from one layer" if ramp else ""
+            logger.info(f"    - Decoder layers per shard group: {per_unit}{widening}")
         layer_calls = module_calls(model)
         moe_ids = {id(module) for module in moe_layers} if MOE_UNITS else set()
         moe = [any(id(module) in moe_ids for module in layer.modules()) for layer in trunk] if moe_ids else None
         if moe is not None and (all(moe) or not any(moe)):
             moe = None  # no MoE block follows another kind of layer, so nothing moves
         units = _layer_units(
-            trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk], moe=moe
+            trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk], moe=moe, ramp=ramp
         )
         if moe is not None and is_global_main_process():
             logger.info(f"    - No shard group ends on an MoE block ({sum(moe)} of them): {len(units)} decoder groups")
