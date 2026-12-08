@@ -64,9 +64,12 @@ def _step(model, input_ids, labels, *, pending_count: bool, stall: bool):
 
     hook = model.model.layers[0].register_forward_pre_hook(queue_stall) if stall else None
     backbone_gradient = []
-    capture = model.model.norm.register_forward_hook(
-        lambda module, args, output: output.register_hook(lambda grad: backbone_gradient.append(grad.clone()))
-    )
+
+    def capture_gradient(module, args, output) -> None:
+        # Returns None, so the norm's output stays the forward's.
+        output.register_hook(lambda grad: backbone_gradient.append(grad.clone()))
+
+    capture = model.model.norm.register_forward_hook(capture_gradient)
     host_count = cross_entropy._HostLabelCount
     if not pending_count:
         cross_entropy._HostLabelCount = lambda *args: None
