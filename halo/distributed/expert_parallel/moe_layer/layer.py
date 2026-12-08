@@ -4,6 +4,7 @@ forward and the expert-parameter views; the rest are mixins."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
@@ -56,6 +57,14 @@ EP_FSDP_REPLICATED = env_flag("HALO_EP_FSDP_REPLICATED", True)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 # Layer classes whose blocks were kept off their graphs by calls differing across ranks, logged once each.
 _graph_divergence_logged: set[str] = set()
+
+
+@functools.cache
+def _supports_worst_case_receive() -> bool:
+    """Whether this GPU holds a sync-free receive's worst case: SM100/SM103, where the quack expert FFN runs it. Torch's
+    grouped path saves four activations at every slot of it, ``ep_size`` times a rank's (1.7 GiB a Lightning layer at
+    2,048 tokens), which the recompute-free graphs hold for the step with no recompute plan to see them."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
 
 
 def _perf_span(name: str) -> contextlib.AbstractContextManager:
@@ -588,7 +597,8 @@ class EPMoELayerBase(
 
     def _dispatch_stays_on_device(self) -> bool:
         """A family whose block replays as CUDA graphs, at a dispatch group within one NVLink domain, on the grouped
-        bf16 path DeepEP V2 feeds with device-side counts, its experts out of FSDP2."""
+        bf16 path DeepEP V2 feeds with device-side counts, its experts out of FSDP2, on a GPU that holds the worst-case
+        receive."""
         return (
             self._CHECKPOINT_GRAPHS
             and self.ep_size > 1
@@ -598,6 +608,7 @@ class EPMoELayerBase(
             and self.expert_tp_size == 1
             and not self.ep_config.experts_fsdp_managed
             and (self._lowp is None or not self._lowp.enabled)
+            and _supports_worst_case_receive()
         )
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:

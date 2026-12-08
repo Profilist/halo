@@ -623,6 +623,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_chunk_cat.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_liger_flce_short_rows.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_liger_flce_labelled_rows.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_liger_flce_label_count.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_flce_mxfp8.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_hyper_connection_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "deepseek_v4", "glm5"), timeout=900
@@ -2568,6 +2569,7 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/other/test_step_guard_device_verdict.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu"), timeout=300
     ),
+    "trainers/other/test_kept_train_mode.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "trainers/preference/test_dpo.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600),
     "trainers/preference/test_dpo_vlm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "vlm"), timeout=900),
     "trainers/preference/test_smpo_vlm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "vlm"), timeout=900),
