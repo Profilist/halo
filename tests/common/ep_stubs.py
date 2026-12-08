@@ -50,7 +50,7 @@ class LoopbackBackend(DeepEPBackend):
         self._log.append(("combine_forward", self._d, handle))
         return x.clone()
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
         self._log.append(("combine_backward", self._d, handle))
         return grad_combined_x.clone()
 

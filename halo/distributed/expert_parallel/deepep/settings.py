@@ -76,3 +76,7 @@ EP_MXFP8_DISPATCH_MIN_TOKENS = env_non_negative_int("HALO_EP_MXFP8_DISPATCH_MIN_
 # the recompute) behind a NaN carrier, gathered as the up projection's MXFP8 operand and widened only for the up weight's
 # gradient, instead of widened to bf16 rows on arrival: the same bits in about half the cached bytes.
 EP_MXFP8_RECV_CACHE = env_flag("HALO_EP_MXFP8_RECV_CACHE", True)
+# The gradient a combine's backward dispatches to the expert ranks (the expert output's gradient) travels as MXFP8 rows
+# too, where that layer's forward dispatch sent MXFP8 rows, and is widened back to bf16 rows on arrival: half of the
+# backward dispatch's bytes, for an e4m3-rounded gradient in the activation gradient and down weight gradient GEMMs.
+EP_MXFP8_BACKWARD_DISPATCH = env_flag("HALO_EP_MXFP8_BACKWARD_DISPATCH", False)
