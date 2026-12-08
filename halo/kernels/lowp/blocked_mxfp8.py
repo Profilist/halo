@@ -17,6 +17,8 @@ from halo.kernels.lowp.quantization import E4M3_MAX
 MX_BLOCK = 32
 _ATOM_ROWS = 128
 _ATOM_COLS = 4
+# Columns whose scales one packed int32 of ``quantize_rows(packed=True)`` holds.
+PACKED_SCALE_COLUMNS = MX_BLOCK * _ATOM_COLS
 # Rows per program of the row pass (by one 128-wide atom column), columns per program of the strided-axis pass, and
 # warps per program of both.
 _ROWS_PER_PROGRAM = 64
