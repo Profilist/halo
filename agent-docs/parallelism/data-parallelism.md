@@ -103,9 +103,6 @@ Nemotron 3.5 Lightning under EP, whose Mamba layer brings 77 MB, so 4 units inst
 Under EP, a model mixing MoE blocks with other layers never ends a unit on an MoE block (`HALO_FSDP_MOE_UNITS`, on):
 a unit reduce-scatters after its first layer's backward, and an MoE block's backward opens on an exposed DeepEP
 dispatch, so the reduce-scatter runs beside the Mamba or attention block before the unit instead.
-The trainer issues an FSDP2 root's all-gather for the next step from its log (`unshard_ahead`,
-`HALO_FSDP_UNSHARD_UNDER_LOG`, on), which runs after the step's sync while the GPU idles; the root's pre-forward
-waits on it. It skips a step a save or an evaluation follows, and the step where training stops.
 `HALO_FSDP_BF16_WIRE_REDUCE=1` (off) sends each fp32 reduce-scatter of a group that computes in bf16 and shards over
 more than one rank as an all-to-all of the bf16 gradients, summed in fp32 by the rank that owns each shard
 (`Bf16WireReduceScatter`, as Megatron-Core's `reduce_scatter_with_fp32_accumulation`): half the copy-in and wire

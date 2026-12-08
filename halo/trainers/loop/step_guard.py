@@ -12,7 +12,7 @@ import torch
 from accelerate.optimizer import AcceleratedOptimizer
 
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
-from halo.distributed.fsdp import reshard_fsdp2_modules, unshard_ahead
+from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.log import KEY_PREVIEW_COUNT
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.runtime.consensus import reject_across_ranks
@@ -204,12 +204,8 @@ class NonFiniteStepGuardMixin:
 
     def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
         """Settle the unread verdict first, so a log reports it and a checkpoint's optimizer state counts applied steps
-        only. A window's loss is over its applied steps, NaN at none. Before both, the next step's root all-gather
-        starts, to run under the log, the next fetch and the step's prelude, where the GPU idles; not where a save or an
-        evaluation reads the parameters next, nor where training stops."""
+        only. A window's loss is over its applied steps, NaN at none."""
         control = self.control
-        if not (control.should_save or control.should_evaluate or control.should_training_stop):
-            unshard_ahead(self.model)
         if control.should_log or control.should_evaluate or control.should_save:
             self._settle_device_verdict()
         window = self.state.global_step - self._globalstep_last_logged
