@@ -2568,6 +2568,7 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/other/test_step_guard_device_verdict.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu"), timeout=300
     ),
+    "trainers/other/test_kept_train_mode.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "trainers/preference/test_dpo.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600),
     "trainers/preference/test_dpo_vlm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "vlm"), timeout=900),
     "trainers/preference/test_smpo_vlm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "vlm"), timeout=900),
