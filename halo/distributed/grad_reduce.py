@@ -44,8 +44,9 @@ _reducing_buckets: list[_HookBucket] = []
 # Elements of each gradient the hooks took per key since the last finish, in order, and in the window before it, which
 # sizes and starts the next window's buckets: a window's hooked gradients are the same from step to step.
 _window_takes: dict[tuple, list[int]] = defaultdict(list)
-# The gradients a fused take zeroed and nothing has written since, by id: their add-back is a copy.
-_zeroed: set[int] = set()
+# The gradients a fused take zeroed, by id, with their version counter just after it. One whose version has moved since
+# (autograd accumulated a later microbatch into it, as a deferred bucket allows) takes the add-back; the rest a copy.
+_zeroed: dict[int, int] = {}
 _last_window_takes: dict[tuple, list[int]] = {}
 # Open deferred_grad_reductions() contexts: inside one, a backward's end leaves its hook reduces in flight.
 _deferring = 0
@@ -69,6 +70,11 @@ class _PendingChunk(NamedTuple):
     buf: torch.Tensor
     work: dist.Work
     scatter: bool
+
+
+def _untouched(grad: torch.Tensor) -> bool:
+    """Whether a fused take zeroed ``grad`` and nothing has written it since, so its add-back can be a copy."""
+    return _zeroed.get(id(grad)) == grad._version
 
 
 class _HookBucket:
@@ -95,9 +101,13 @@ class _HookBucket:
 
     def take(self, grad: torch.Tensor) -> None:
         slot = self.flat[self.used : self.used + grad.numel()]
-        if GRAD_HOOK_FUSED and slot.is_cuda and grad.dtype == torch.bfloat16 and grad.is_contiguous():
+        # The kernels take a bf16 gradient into an fp32 slot only (fp32_grad_reduce off keeps a bf16 bucket).
+        fusable = (
+            slot.is_cuda and slot.dtype == torch.float32 and grad.dtype == torch.bfloat16 and grad.is_contiguous()
+        )
+        if GRAD_HOOK_FUSED and fusable:
             take_into(grad, slot)
-            _zeroed.add(id(grad))
+            _zeroed[id(grad)] = grad._version
         else:
             slot.view(grad.shape).copy_(grad)
             grad.zero_()
@@ -125,18 +135,19 @@ class _HookBucket:
             reduced = self.flat[: self.used]
             # Every gradient zeroed by its fused take, each once: one pass per gradient divides and writes it back.
             ids = [id(grad) for grad, _ in self.grads]
-            fused = GRAD_HOOK_FUSED and reduced.is_cuda and len(set(ids)) == len(ids) and set(ids) <= _zeroed
+            fused = GRAD_HOOK_FUSED and reduced.is_cuda and reduced.dtype == torch.float32
+            fused = fused and len(set(ids)) == len(ids) and all(_untouched(grad) for grad, _ in self.grads)
             if divisor is not None and not fused:
                 reduced.div_(divisor)
             for grad, offset in self.grads:
                 part = reduced[offset : offset + grad.numel()].view(grad.shape)
                 if fused:
                     write_back(part, grad, divisor)
-                elif id(grad) in _zeroed:
+                elif _untouched(grad):
                     grad.copy_(part)
                 else:
                     grad.add_(part)
-                _zeroed.discard(id(grad))
+                _zeroed.pop(id(grad), None)
 
     def _on_home(self):
         return torch.cuda.stream(self.home) if self.home is not None else contextlib.nullcontext()
