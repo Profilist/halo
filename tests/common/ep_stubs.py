@@ -46,7 +46,7 @@ class LoopbackBackend(DeepEPBackend):
         grad_topk_weights = None if grad_recv_topk_weights is None else grad_recv_topk_weights.clone()
         return grad_recv_x.clone(), grad_topk_weights
 
-    def combine_forward(self, x, topk_weights, handle):
+    def combine_forward(self, x, handle):
         self._log.append(("combine_forward", self._d, handle))
         return x.clone()
 

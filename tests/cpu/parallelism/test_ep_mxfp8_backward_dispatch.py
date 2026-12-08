@@ -28,10 +28,10 @@ class _Backend:
     def wire_rows(self, t):
         return t.contiguous()
 
-    def combine_forward(self, x, topk_weights, handle):
+    def combine_forward(self, x, handle):
         return x.clone()
 
-    def combine_forward_under(self, x, topk_weights, handle, under):
+    def combine_forward_under(self, x, handle, under):
         under()
         return x.clone()
 
@@ -189,10 +189,12 @@ def _backend(log: list, monkeypatch) -> backends._ElasticBackend:
     return backend
 
 
-def test_a_bf16_gradient_dispatch_carries_padded_bf16_rows(monkeypatch):
+@pytest.mark.parametrize(("unpadded", "width"), [(True, HIDDEN), (False, WIRE)])
+def test_a_bf16_gradient_dispatch_carries_bf16_rows_at_the_dispatch_width(monkeypatch, unpadded, width):
+    monkeypatch.setattr(backends, "EP_UNPADDED_DISPATCH", unpadded)
     log = []
     grad = _backend(log, monkeypatch).combine_backward(torch.ones(2, HIDDEN, dtype=torch.bfloat16), "handle")
-    assert log == [("dispatch", (torch.bfloat16, WIRE), False)]
+    assert log == [("dispatch", (torch.bfloat16, width), False)]
     assert grad.shape == (2, HIDDEN)
 
 

@@ -511,6 +511,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_moe_expert_ffn.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
     ),
+    "kernels/test_moe_expert_ffn_repeat.py": TestSpec(
+        nproc=1, markers=("gpu", "full", "1gpu", "moe", "nemotron"), timeout=900
+    ),
     "kernels/test_mamba_mxfp8_projections.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
@@ -522,6 +525,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_nemotron_attention_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
+    "kernels/test_nemotron_fused_qkv.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
     # 1800s: FA4 JIT-compiles the head_dim-256 forward and backward per shape and layout, dense and varlen.
     "kernels/test_fa4_hd256_strided_inputs.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "qwen3", "glm4"), timeout=1800
@@ -623,6 +627,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_chunk_cat.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_liger_flce_short_rows.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_liger_flce_labelled_rows.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_liger_flce_label_count.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_flce_mxfp8.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_hyper_connection_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "deepseek_v4", "glm5"), timeout=900
@@ -1054,7 +1059,7 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2,
         markers=("gpu", "core", "2gpu", "ep", "moe", *_family_markers(("nemotron_h", "qwen3_moe"))),
         timeout=900,
-        args_matrix=("--family nemotron_h", "--family qwen3_moe"),
+        args_matrix=("--family nemotron_h", "--family qwen3_moe", "--family nemotron_h --expandable-segments"),
     ),
     "parallelism/ep/test_ep_replay_cache.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss"), timeout=1200
@@ -1102,6 +1107,12 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
     "parallelism/ep/test_ep_fsdp_forward_prefetch.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
+    "parallelism/ep/test_ep_fsdp_opt_overlap.py": TestSpec(
+        nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
+    ),
+    "parallelism/ep/test_ep_fsdp_unit_ramp.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
     "parallelism/ep/test_ep_fsdp_moe_units.py": TestSpec(
@@ -3247,6 +3258,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "optimizers/bench_muon_qwen3_5.py",
     "profiling/bench_ep_arena_headroom.py",
     "profiling/bench_ep_buffer_backends.py",
+    "profiling/bench_ep_combine_weights.py",
     "profiling/benchmark_attention_implementations.py",
     "profiling/benchmark_attention_scaling.py",
     "profiling/benchmark_collators.py",

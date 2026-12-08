@@ -183,9 +183,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher, mxfp8_gradient):
-        x = dispatcher.backend.wire_rows(x)
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        combined_x = dispatcher.backend.combine_forward(dispatcher.backend.wire_rows(x), handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
@@ -480,10 +478,7 @@ class DeepEPDispatcher:
         mxfp8_gradient = self._sends_mxfp8_gradient(handle, slot)
         results: list[torch.Tensor] = []
         combined_x = self.backend.combine_forward_under(
-            self.backend.wire_rows(x.detach()),
-            topk_weights.detach().to(dtype=torch.float32).contiguous(),
-            handle,
-            lambda: results.append(under()),
+            self.backend.wire_rows(x.detach()), handle, lambda: results.append(under())
         )
         combined = OverlappedCombineFunction.apply(x, topk_weights, handle, self, combined_x, pending, mxfp8_gradient)
         if slot is not None:

@@ -25,7 +25,7 @@ class _OverlappingBackend(LoopbackBackend):
         super().__init__(dispatcher, [])
         self.order = log
 
-    def combine_forward_under(self, x, topk_weights, handle, under):
+    def combine_forward_under(self, x, handle, under):
         self.order.append("launch")
         under()
         self.order.append("forward_wait")

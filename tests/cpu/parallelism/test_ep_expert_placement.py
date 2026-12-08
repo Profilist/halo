@@ -160,14 +160,15 @@ def test_a_move_gathers_a_large_bank_in_parts_within_the_budget_and_a_small_one_
 
 
 def test_the_release_hands_cached_blocks_back_only_in_a_process_using_cuda(monkeypatch):
-    emptied = []
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+    calls = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: calls.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty_cache"))
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     placement._release_moved_blocks()
-    assert emptied == []
+    assert calls == []
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     placement._release_moved_blocks()
-    assert emptied == [True]
+    assert calls == ["synchronize", "empty_cache"], "the cache release must drain the device before it unmaps"
 
 
 def test_every_local_slot_takes_its_expert_from_where_the_current_placement_holds_it():

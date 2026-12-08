@@ -23,8 +23,9 @@ DEEPEP_COMBINE_GRAD_NUM_SMS = env_non_negative_int("HALO_DEEPEP_COMBINE_GRAD_NUM
 DEEPEP_DISPATCH_NUM_SMS = env_non_negative_int("HALO_DEEPEP_DISPATCH_NUM_SMS", 64)
 # The forward dispatch and the output gradient's dispatch send rows at the hidden width rather than zero-padded to the
 # 256-column multiple only the combine kernels assert (the dispatch kernel takes its row bytes from the tensor): no pad
-# pass and fewer bytes on the wire. Off until a GPU run shows DeepEP's host side takes the narrower rows.
-EP_UNPADDED_DISPATCH = env_flag("HALO_EP_UNPADDED_DISPATCH", False)
+# pass and fewer bytes on the wire. DeepEP takes the narrower rows: the 2-GPU dispatch-width test holds losses and
+# gradients bit for bit against padded rows (on). 0 pads them to the wire.
+EP_UNPADDED_DISPATCH = env_flag("HALO_EP_UNPADDED_DISPATCH", True)
 # RDMA queue-pair count (0 = auto); more QPs help the latency-bound all-to-all on EFA Gin. The
 # elastic backend only: V1 takes no per-call QP count, so the legacy backend warns instead.
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
