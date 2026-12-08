@@ -99,8 +99,8 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTransfer | None = None) -> torch.Tensor:
-    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. It opens the window in which the
-    layer's expert backward defers its weight GEMMs to the dispatch's backward. With ``pending`` the dispatch is left
+    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``. Outside a CUDA graph capture it
+    opens the window in which the layer's expert backward defers its weight GEMMs to the dispatch's backward. With ``pending`` the dispatch is left
     transferring and ``pending`` waits for it, so what backward reaches before the expert output's gradient runs under
     it."""
     backend = ctx.dispatcher.backend
@@ -113,7 +113,13 @@ def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTrans
         # The wait runs by this backward's end even where nothing reads the gradient: the transfer's tensors (held on
         # its event, EP_AVOID_RECORD_STREAM) must not return to the allocator while it runs.
         torch.autograd.Variable._execution_engine.queue_callback(pending.finish)
-    if EP_WGRAD_OVERLAP and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS:
+    # Not in a captured backward (a sync-free block's CUDA graphs): it runs under torch.autograd.grad, where no weight
+    # gradient defers, so the window would only queue a callback into the capture.
+    if (
+        EP_WGRAD_OVERLAP
+        and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS
+        and not torch.cuda.is_current_stream_capturing()
+    ):
         open_weight_grad_window()
     if grad_x.dtype != ctx.input_dtype:
         if pending is not None:
@@ -157,14 +163,21 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher, sync_free, mxfp8
+        ctx,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        dispatcher,
+        sync_free,
+        mxfp8,
+        keep_mxfp8=False,
     ):
         x = x.contiguous()
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
-            x, topk_idx, topk_weights, sync_free=sync_free, mxfp8=mxfp8
+            x, topk_idx, topk_weights, sync_free=sync_free, mxfp8=mxfp8, keep_mxfp8=keep_mxfp8
         )
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -174,7 +187,7 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle, grad_recv_counts):
         grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None, None
+        return grad_x, None, grad_topk_weights, None, None, None, None
 
 
 class DeepEPCombineFunction(torch.autograd.Function):
@@ -263,6 +276,8 @@ class DeepEPDispatcher:
 
     # The handle of this layer's last dispatch whose combine's backward sends MXFP8 rows, until that combine runs.
     _mxfp8_gradient_handle: object | None = None
+    # A dispatch's packed MXFP8 receive, which the backend hands over beside its NaN carrier, read once by dispatch.
+    _last_mxfp8_recv: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
         self.ep_config = ep_config
@@ -309,13 +324,16 @@ class DeepEPDispatcher:
         owner: nn.Module,
         sync_free: bool = False,
         mxfp8: bool = False,
+        keep_mxfp8: bool = False,
     ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
         DeepEP dispatch invalidates the original backward's handle and corrupts every gradient. ``sync_free``: see
         :meth:`DeepEPBackend.dispatch_forward`. ``mxfp8``, a layer whose experts take MXFP8 operands, sends the rows as
-        MXFP8 where :meth:`dispatches_mxfp8` says so."""
+        MXFP8 where :meth:`dispatches_mxfp8` says so; ``keep_mxfp8`` (``HALO_EP_MXFP8_RECV_CACHE``) then keeps a non-empty
+        receive packed, ``recv_x`` its NaN carrier holding the packed rows as ``_halo_mxfp8_recv``, in the recompute's
+        replay too."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -338,18 +356,25 @@ class DeepEPDispatcher:
                 slot["recv_topk_weights"],
                 slot["handle"],
             )
+            if (mxfp8_recv := slot.get("mxfp8_recv")) is not None:
+                replayed[0]._halo_mxfp8_recv = mxfp8_recv
             return (*replayed, slot["recv_counts"])
         agreed = self.agree_dispatch(x.shape[0], topk_idx.shape[1])
         mxfp8 = mxfp8 and self.dispatches_mxfp8(agreed, sync_free=sync_free)
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
-            x, topk_idx, topk_weights, self, sync_free, mxfp8
+            x, topk_idx, topk_weights, self, sync_free, mxfp8, keep_mxfp8
         )
         self._mxfp8_gradient_handle = handle if mxfp8 and EP_MXFP8_BACKWARD_DISPATCH else None
+        mxfp8_recv = self._last_mxfp8_recv
+        self._last_mxfp8_recv = None
+        if mxfp8_recv is not None:
+            recv_x._halo_mxfp8_recv = mxfp8_recv
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
             slot.update(
                 recv_x=recv_x.detach(),
+                mxfp8_recv=mxfp8_recv,
                 recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
                 handle=handle,

@@ -60,7 +60,7 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Tokens a block's forward must exceed for its norm to take the residual kernel: at fewer the host cost of its launches
+# Tokens a block's forward must reach for its norm to take the residual kernel: at fewer the host cost of its launches
 # and autograd function outweighs the GPU time it saves, and the step is bound by the host.
 _RESIDUAL_NORM_MIN_TOKENS = 8192
 
@@ -560,7 +560,7 @@ def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: 
     cast is a no-op."""
     return (
         "past_key_values" not in kwargs
-        and hidden_states.numel() > _RESIDUAL_NORM_MIN_TOKENS * hidden_states.shape[-1]
+        and hidden_states.numel() >= _RESIDUAL_NORM_MIN_TOKENS * hidden_states.shape[-1]
         and uses_block_norm_kernel()
         and isinstance(block.norm, nemotron_modeling.NemotronHRMSNorm)
         and _hook_free(block.norm)

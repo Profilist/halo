@@ -2,8 +2,9 @@
 """Halo's fused-loss forward over the labelled rows alone gives Liger's loss, token accuracy and predicted tokens, an
 input gradient zero on the unlabelled rows and Liger's bits on the rest, and a head gradient as close to fp64 as
 Liger's, in sum and mean, with an fp32 accumulator, a softcap, a frozen head or no input gradient; with every row
-labelled it is Liger's bit for bit. It reads the device once, and its cross-entropy kernel compiles one
-binary for every label count, where Liger's compiles one per divisibility class."""
+labelled it is Liger's bit for bit, its head gradient written whole over an uninitialized buffer. It reads the device
+once, and its cross-entropy kernel compiles one binary for every label count, where Liger's compiles one per
+divisibility class."""
 
 import warnings
 
@@ -140,6 +141,19 @@ def test_no_row_labelled_gives_zero() -> None:
     assert torch.count_nonzero(grad_input) == 0 and torch.count_nonzero(grad_weight) == 0
 
 
+def test_the_head_gradient_overwrites_its_uninitialized_buffer() -> None:
+    """The head gradient's buffer starts uninitialized and the first chunk's GEMM (beta 0) writes it whole: with NaN
+    left where it is allocated, in the bf16 and the fp32 accumulator alike, it is the gradient of a clean allocation."""
+    hidden, weight, target = _case()
+    for accum_dtype in (None, torch.float32):
+        clean = _run(hidden, weight, target, halo_forward=True, accum_dtype=accum_dtype)[0][4]
+        for dtype in (torch.bfloat16, torch.float32):
+            poison = torch.full((VOCAB, HIDDEN), float("nan"), dtype=dtype, device="cuda")
+            del poison
+        poisoned = _run(hidden, weight, target, halo_forward=True, accum_dtype=accum_dtype)[0][4]
+        assert bool(poisoned.isfinite().all()) and torch.equal(poisoned, clean), accum_dtype
+
+
 def test_reads_the_device_once() -> None:
     hidden, weight, target = _case()
     patch_liger_flce()
@@ -247,6 +261,11 @@ def run(ctx) -> dict:
             )
     record_check(checks, "every_row_labelled_is_liger_bit_for_bit", test_every_row_labelled_is_liger_bit_for_bit)
     record_check(checks, "no_row_labelled_gives_zero", test_no_row_labelled_gives_zero)
+    record_check(
+        checks,
+        "the_head_gradient_overwrites_its_uninitialized_buffer",
+        test_the_head_gradient_overwrites_its_uninitialized_buffer,
+    )
     record_check(checks, "reads_the_device_once", test_reads_the_device_once)
     record_check(checks, "the_warm_up_compiles_what_a_step_runs", test_the_warm_up_compiles_what_a_step_runs)
     record_check(checks, "no_label_count_compiles_a_second_binary", test_no_label_count_compiles_a_second_binary)

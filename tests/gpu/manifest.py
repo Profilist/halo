@@ -511,6 +511,12 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_moe_expert_ffn.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
     ),
+    "kernels/test_moe_sync_free_slots.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
+    ),
+    "kernels/test_moe_mxfp8_receive.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
+    ),
     "kernels/test_moe_expert_ffn_repeat.py": TestSpec(
         nproc=1, markers=("gpu", "full", "1gpu", "moe", "nemotron"), timeout=900
     ),
@@ -1073,6 +1079,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--expert-path quack",
             "--expert-path torch --graphs-recompute",
             "--expert-path quack --graphs-recompute",
+            "--expert-path quack --seq 2048",
         ),
     ),
     "parallelism/ep/test_ep_grad_hook_buckets.py": TestSpec(

@@ -9,6 +9,7 @@ from itertools import chain
 import torch
 import torch.distributed as dist
 
+from halo.kernels.pinned_staging import stage_to_device
 from halo.runtime.collectives import collective_device
 from halo.runtime.ranks import is_multi_rank_run
 
@@ -80,9 +81,9 @@ def _home_device(values: Iterable[Count]) -> torch.device | None:
 
 
 def _staged(numbers: list[float], device: torch.device) -> torch.Tensor:
-    """To a GPU through pinned memory, asynchronously, since a pageable host-to-device copy synchronizes the stream."""
-    pinned = device.type == "cuda"
-    return torch.tensor(numbers, dtype=torch.float64, pin_memory=pinned).to(device, non_blocking=pinned)
+    """To a GPU through the reused pinned ring, asynchronously, since a pageable host-to-device copy synchronizes the
+    stream."""
+    return stage_to_device([numbers], torch.float64, device)[0]
 
 
 def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:

@@ -13,7 +13,7 @@ import torch
 from halo.distributed.expert_parallel.deepep import backends, settings
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
-from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows
+from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier
 
 HIDDEN = 2688
 WIRE = 2816
@@ -62,8 +62,15 @@ def _dispatcher(monkeypatch, *, forward_mxfp8: bool) -> DeepEPDispatcher:
     dispatcher.agree_dispatch = lambda tokens, top_k: None
     dispatcher.dispatches_mxfp8 = lambda agreed, *, sync_free: forward_mxfp8
 
-    def dispatch_apply(x, topk_idx, topk_weights, owner_dispatcher, sync_free, mxfp8):
-        return x, topk_idx, topk_weights, SimpleNamespace(), (x.shape[0],)
+    def dispatch_apply(x, topk_idx, topk_weights, owner_dispatcher, sync_free, mxfp8, keep_mxfp8=False):
+        if not (mxfp8 and keep_mxfp8):
+            return x, topk_idx, topk_weights, SimpleNamespace(), (x.shape[0],)
+        # As the elastic backend keeps a receive packed: the rows on the side, a NaN carrier in their place.
+        owner_dispatcher._last_mxfp8_recv = (
+            x.to(torch.uint8),
+            torch.zeros(x.shape[0], WIRE // 128, dtype=torch.int32),
+        )
+        return nan_carrier(x.shape, x.dtype, x.device), topk_idx, topk_weights, SimpleNamespace(), (x.shape[0],)
 
     monkeypatch.setattr(ep_dispatcher.DeepEPDispatchFunction, "apply", dispatch_apply)
     return dispatcher
@@ -103,6 +110,28 @@ def test_the_gradient_dispatch_follows_the_forward_dispatch(monkeypatch, under, 
     owner = SimpleNamespace(training=False)
     _combine_and_backward(dispatcher, _dispatch(dispatcher, owner), owner, under=under)
     assert dispatcher.backend.gradient_formats == [sends]
+
+
+@pytest.mark.parametrize("under", [False, True])
+def test_a_receive_kept_packed_still_sends_an_mxfp8_gradient(monkeypatch, under):
+    """The receive cache (HALO_EP_MXFP8_RECV_CACHE) hands back a NaN carrier holding the packed rows; the gradient's
+    format keys on the forward dispatch's MXFP8 decision and its handle, which the carrier leaves alone, in the first
+    pass and in a recompute's replay."""
+    monkeypatch.setattr(ep_dispatcher, "EP_MXFP8_BACKWARD_DISPATCH", True)
+    slots = {}
+    owner = SimpleNamespace(training=False)
+    dispatcher = _dispatcher(monkeypatch, forward_mxfp8=True)
+    x, topk_idx, topk_weights = torch.ones(2, HIDDEN), torch.zeros(2, 6, dtype=torch.long), torch.ones(2, 6)
+    for is_recompute in (False, True):
+        monkeypatch.setattr(
+            ep_dispatcher, "active_recompute_scope", lambda r=is_recompute: _Scope(slots, is_recompute=r)
+        )
+        recv_x, _, _, handle, _ = dispatcher.dispatch(
+            x, topk_idx, topk_weights, owner=owner, mxfp8=True, keep_mxfp8=True
+        )
+        assert recv_x.stride() == (0, 0) and getattr(recv_x, "_halo_mxfp8_recv", None) is not None
+        _combine_and_backward(dispatcher, handle, owner, under=under)
+    assert dispatcher.backend.gradient_formats == [True, True]
 
 
 def test_a_combine_takes_the_choice_once(monkeypatch):
