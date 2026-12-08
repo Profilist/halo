@@ -372,13 +372,14 @@ class _GraphOnlySum(torch.autograd.Function):
     """A sum's backward under an unwritten tensor standing in for it."""
 
     @staticmethod
-    def forward(ctx, first, second):
-        return torch.empty_like(first, memory_format=torch.contiguous_format)
+    def forward(ctx, *terms):
+        ctx.terms = len(terms)
+        return torch.empty_like(terms[0], memory_format=torch.contiguous_format)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        return grad, grad
+        return (grad,) * ctx.terms
 
 
 def _in_reentrant_recompute() -> bool:
@@ -444,12 +445,18 @@ def install_output_projection(linear: nn.Linear) -> None:
     linear.forward = functools.partial(_output_projection_forward, linear)
 
 
-def output_sum(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
-    """``first + second`` for two terms of a checkpointed layer's output that reaches the checkpoint's output through
-    value-free ops only, as :func:`output_projection`: in a reentrant recompute an unwritten tensor carrying the sum's
-    backward when the terms match in shape and dtype."""
-    if _in_reentrant_recompute() and first.shape == second.shape and first.dtype == second.dtype:
-        return _GraphOnlySum.apply(first, second)
+def output_sum(first: torch.Tensor, second: torch.Tensor, third: torch.Tensor | None = None) -> torch.Tensor:
+    """``first + second``, or ``first + (second + third)``, for terms of a checkpointed layer's output that reaches the
+    checkpoint's output through value-free ops only, as :func:`output_projection`: in a reentrant recompute an
+    unwritten tensor carrying the sum's backward when the terms match in shape and dtype."""
+    terms = (first, second) if third is None else (first, second, third)
+    if _in_reentrant_recompute() and all(t.shape == first.shape and t.dtype == first.dtype for t in terms):
+        return _GraphOnlySum.apply(*terms)
+    if third is not None:
+        # One pass with the bits of the two adds, which would write the inner sum and read it back.
+        if uses_row_sum(second, third, first):
+            return row_sum(second, third, first)
+        return first + output_sum(second, third)
     # A row-strided term (an EP combine's view of its padded transport buffer) sums in one pass.
     if uses_row_sum(first, second):
         return row_sum(first, second)

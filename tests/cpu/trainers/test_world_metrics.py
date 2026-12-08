@@ -581,5 +581,22 @@ def test_a_flush_equals_the_host_fold_of_every_ranks_records_exactly(tmp_path):
             assert logged["nan"] == ("nan",), "a NaN in a sum must reach the log"
 
 
+def test_host_numbers_reach_a_gpu_through_the_reused_pinned_ring(monkeypatch):
+    """A column's host numbers go to a GPU as one row of the shared pinned ring, read back as a vector; none is
+    allocated pinned per call."""
+    staged = []
+
+    def stage(rows, dtype, device):
+        staged.append((rows, dtype, device))
+        return torch.tensor(rows, dtype=dtype)
+
+    monkeypatch.setattr(world_metrics, "stage_to_device", stage)
+    cuda = torch.device("cuda", 0)
+    column = world_metrics._column([1.5, 2, 3.25], cuda)
+    assert staged == [([[1.5, 2.0, 3.25]], torch.float64, cuda)]
+    assert torch.equal(column, torch.tensor([1.5, 2.0, 3.25], dtype=torch.float64))
+    assert world_metrics._staged([], cuda).shape == (0,)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

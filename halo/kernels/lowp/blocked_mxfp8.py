@@ -25,6 +25,9 @@ _ROWS_PER_PROGRAM = 64
 _COLS_PER_PROGRAM = 128
 _NUM_WARPS = 4
 
+# One NaN element per (device, dtype), which every carrier expands: a consumer reading a carrier's values reads NaN.
+_nan_elements: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
 
 @triton.jit
 def _e8m0_biased(amax, FMAX: tl.constexpr):
@@ -238,18 +241,101 @@ def quantize_rows(
     return q, scales
 
 
-def dequantize_rows(q: torch.Tensor, packs: torch.Tensor, width: int | None = None) -> torch.Tensor:
+def dequantize_rows(
+    q: torch.Tensor, packs: torch.Tensor, width: int | None = None, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
     """bf16 rows of ``q [R, K]`` e4m3 under ``packs [R, ceil(K / 128)]``, :func:`quantize_rows` ``packed`` scales, laid
-    ``width`` columns wide (``K`` by default) with the columns past ``K`` zero; the caller views ``[:, :K]``."""
+    ``width`` columns wide (``K`` by default) with the columns past ``K`` zero; the caller views ``[:, :K]``. ``out``, a
+    contiguous bf16 ``[R, width]`` tensor allocated ahead (``width`` then read off it), receives them in place."""
     total, k = q.shape
-    width = k if width is None else width
-    out = torch.empty((total, width), dtype=torch.bfloat16, device=q.device)
+    if out is None:
+        width = k if width is None else width
+        out = torch.empty((total, width), dtype=torch.bfloat16, device=q.device)
+    elif out.dtype != torch.bfloat16 or out.dim() != 2 or out.shape[0] != total or not out.is_contiguous():
+        raise ValueError(f"dequantize_rows writes contiguous bf16 [{total}, width] rows, got {out.dtype} {out.shape}.")
+    width = out.shape[1]
     if total:
         grid = (triton.cdiv(total, _ROWS_PER_PROGRAM), triton.cdiv(width, 128))
         _mxfp8_dequant_kernel[grid](
             q, packs, out, width, total, k, packs.shape[1], BLOCK_M=_ROWS_PER_PROGRAM, num_warps=_NUM_WARPS
         )
     return out
+
+
+@triton.jit(do_not_specialize=["S", "rk"])
+def _gather_mxfp8_rows_kernel(
+    q_in_ptr,
+    packs_in_ptr,
+    rows_ptr,
+    cu_ptr,
+    q_out_ptr,
+    sf_out_ptr,
+    S,
+    K,
+    rk,
+    GROUPS: tl.constexpr,
+    GROUPS_P2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Gather packed MXFP8 rows ``q_in[rows[s]]`` and swizzle their packed int32 e8m0 scales straight into quack's
+    varlen blocked ``(32, 4, 4)`` atom buffer without dequantizing to bf16 or recomputing block scales."""
+    pid_k = tl.program_id(1)
+    s = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    limit = tl.load(cu_ptr + GROUPS)
+    valid = s < limit
+    cols = pid_k * 128 + tl.arange(0, 128)
+    col_ok = cols < K
+    src = tl.load(rows_ptr + s, mask=valid, other=0).to(tl.int64)
+    q = tl.load(q_in_ptr + src[:, None] * K + cols[None, :], mask=valid[:, None] & col_ok[None, :], other=0)
+    tl.store(q_out_ptr + s[:, None] * K + cols[None, :], q, mask=valid[:, None] & col_ok[None, :])
+    pack = tl.load(packs_in_ptr + src * rk + pid_k, mask=valid & (pid_k < rk), other=0)
+    ends = tl.load(cu_ptr + 1 + tl.arange(0, GROUPS_P2), mask=tl.arange(0, GROUPS_P2) < GROUPS, other=2**31 - 1)
+    group = tl.sum((ends.to(tl.int64)[None, :] <= s[:, None]).to(tl.int64), axis=1)
+    start = tl.load(cu_ptr + group, mask=valid, other=0).to(tl.int64)
+    local = s - start
+    words = _atom_word(start // 128 + group + local // 128, rk, pid_k, local)
+    tl.store(sf_out_ptr + words, pack, mask=valid)
+
+
+def gather_mxfp8_rows(
+    q: torch.Tensor, packs: torch.Tensor, *, rows: torch.Tensor, cu_seqlens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather packed MXFP8 rows ``(q, packs)`` at ``rows`` into a contiguous e4m3 matrix and varlen blocked scale
+    buffer matching :func:`quantize_rows` with ``rows`` and ``cu_seqlens``."""
+    slots, k = rows.shape[0], q.shape[1]
+    groups = cu_seqlens.shape[0] - 1
+    rk = packs.shape[1]
+    q_out = torch.empty((slots, k), dtype=q.dtype, device=q.device)
+    sf_out = varlen_scales(slots, groups, k, q.device)
+    if slots and groups:
+        grid = (triton.cdiv(slots, _ROWS_PER_PROGRAM), rk)
+        _gather_mxfp8_rows_kernel[grid](
+            q.view(torch.uint8),
+            packs,
+            rows,
+            cu_seqlens,
+            q_out.view(torch.uint8),
+            sf_out.view(torch.int32),
+            slots,
+            k,
+            rk,
+            GROUPS=groups,
+            GROUPS_P2=triton.next_power_of_2(groups),
+            BLOCK_M=_ROWS_PER_PROGRAM,
+            num_warps=_NUM_WARPS,
+        )
+    return q_out, sf_out
+
+
+def nan_carrier(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """A stride-0 view of one NaN element shaped ``shape``: it stands in for rows a consumer must not read (a received
+    MXFP8 payload kept packed, an expert output nothing reads), so a consumer that reads them anyway computes NaN, which
+    the non-finite step guard refuses, instead of garbage. It holds one element of memory."""
+    key = (torch.device(device), dtype)
+    element = _nan_elements.get(key)
+    if element is None:
+        element = _nan_elements[key] = torch.full((1,), float("nan"), dtype=dtype, device=device)
+    return element.expand(shape)
 
 
 def quantize_weights(w: torch.Tensor, dim: int, *, transposed: bool = False) -> tuple[torch.Tensor, torch.Tensor]:

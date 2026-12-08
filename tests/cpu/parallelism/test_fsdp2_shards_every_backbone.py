@@ -12,6 +12,7 @@ from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
 import halo.distributed.fsdp as fsdp
 from halo.distributed.fsdp import IdentityParamSet
 from halo.models.introspection.module_tree import DECODER_LAYER_LIST_ATTRS
+from tests.common.nemotron_h import nemotron_h_lightning_config
 
 
 class _ProbeConfig(PretrainedConfig):
@@ -136,17 +137,22 @@ class _ShortForwardDecoder(nn.Module):
 
 
 @pytest.mark.parametrize(
-    "forward_tokens,unit_bytes,expected",
+    "forward_tokens,unit_bytes,uniform,ramped",
     [
-        (fsdp.SHORT_FORWARD_TOKENS, 4 * 2**20, [4] * 6),  # the byte cap binds
-        (1, 4 * 2**20, [4] * 6),
-        (1, 2**40, [6] * 4),  # the minimum unit count binds
-        (fsdp.SHORT_FORWARD_TOKENS + 1, 4 * 2**20, [2] * 12),
-        (0, 4 * 2**20, [2] * 12),  # undeclared
+        # The byte cap binds; ramped, the first units take 1, 2 and 4 layers.
+        (fsdp.SHORT_FORWARD_TOKENS, 4 * 2**20, [4] * 6, [1, 2, 4, 4, 4, 4, 4, 1]),
+        (1, 4 * 2**20, [4] * 6, [1, 2, 4, 4, 4, 4, 4, 1]),
+        (1, 2**40, [6] * 4, [1, 2, 4, 6, 6, 5]),  # the minimum unit count binds
+        # A long or undeclared forward keeps the default width, which no ramp narrows.
+        (fsdp.SHORT_FORWARD_TOKENS + 1, 4 * 2**20, [2] * 12, [2] * 12),
+        (0, 4 * 2**20, [2] * 12, [2] * 12),
     ],
 )
-def test_short_forwards_shard_in_wider_units(monkeypatch, forward_tokens, unit_bytes, expected):
+@pytest.mark.parametrize("ramp", [False, True], ids=["uniform", "ramped"])
+def test_short_forwards_shard_in_wider_units(monkeypatch, forward_tokens, unit_bytes, uniform, ramped, ramp):
     monkeypatch.setattr(fsdp, "SHORT_FORWARD_UNIT_BYTES", unit_bytes)
+    monkeypatch.setattr(fsdp, "SHORT_FORWARD_UNIT_RAMP", ramp)
+    expected = ramped if ramp else uniform
     model = _ShortForwardDecoder()
     experts = IdentityParamSet(layer.experts.weight for layer in model.model.layers)
     count, calls = _shard_calls(model, forward_tokens=forward_tokens, ignored_params=experts)
@@ -199,6 +205,25 @@ def test_no_unit_ends_on_an_moe_block_it_could_end_before(moe, width, expected):
         [nn.Linear(2, 2) for _ in moe], [[] for _ in moe], [IdentityParamSet() for _ in moe], width
     )
     assert plain == [list(range(i, min(i + width, len(moe)))) for i in range(0, len(moe), width)]
+
+
+def test_lightning_short_forward_units_widen_from_one_layer():
+    """Lightning's 52 layers at its short-forward width of 13: the first unit's gather is all the forward waits for and
+    its reduce-scatter all the step ends on, so it holds one layer, and each later unit at most twice the layers
+    before it, an MoE block still never closing a unit it could open."""
+    moe = [kind == "moe" for kind in nemotron_h_lightning_config()["layers_block_type"]]
+    layers = [nn.Linear(2, 2) for _ in moe]
+    units = fsdp._layer_units(layers, [[] for _ in layers], [IdentityParamSet() for _ in layers], 13, None, moe, True)
+    assert [unit[0] for unit in units] == [0, 1, 3, 6, 13, 26, 38, 51]
+    assert [len(unit) for unit in units] == [1, 2, 3, 7, 13, 12, 13, 1]
+    assert sum(units, []) == list(range(len(moe)))
+    assert fsdp._layer_units(layers, [[] for _ in layers], [IdentityParamSet() for _ in layers], 13, None, moe) == [
+        list(range(0, 13)),
+        list(range(13, 26)),
+        list(range(26, 38)),
+        list(range(38, 51)),
+        [51],
+    ]
 
 
 class _HybridMoEDecoder(nn.Module):

@@ -52,6 +52,10 @@ single-group EP sweep defers its expert divide this way instead of a pass over e
 ([Expert Parallelism → Gradient synchronization](../parallelism/expert-parallelism.md#gradient-synchronization));
 `HALO_EP_FOLD_EXPERT_DIVIDE=0` has it divide in place instead.
 
+`register_lead_hook(params, hook)` has every later step queue those parameters' updates in launches of their own,
+call `hook`, then queue the rest; only the launch order changes. FSDP2 uses it to start the next forward's gathers
+beside the expert update ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
+
 `skip_next_step_if(flag)` (`halo/optimizers/step_skip.py`) hands the next step a 0-dim device bool. With the flag set, the fused kernel steps no block and the eager bf16 path keeps every old value. The fp32 path carries the flag in its own ops: decay factors of one, an infinite `eps` and the gradient selected to -0.0, one select per parameter. Its weights and moments keep their values, though a -0.0 weight can turn +0.0.
 
 The host bookkeeping (`state["step"]` and first-step state) still moves until `settle_step(skipped)` rolls it back, and `settle_step` drops the copy of the old state either way. With the flag unset, the step writes what a step without the flag does, bit for bit. The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) skips this way, so it never waits for its verdict.

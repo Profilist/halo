@@ -4,6 +4,9 @@ Nemotron-H's MoE blocks replay as CUDA graphs on its sync-free dispatch, Qwen3 M
 afresh, as a zero-initialized one sends every row to the first experts, and a small selection bias leans the routing
 toward the first rank's experts while every rank's still take rows.
 
+``--expandable-segments`` runs it on the allocator policy training runs on, where the move's cache release unmaps
+pages after draining the device.
+
 1. Exports: one counted training step, then the placement. Every layer's gathered experts, their gradients and its
    whole checkpoint state equal what was gathered before the move, bit for bit, and the experts did move.
 2. Forward: on a fixed batch, the first placed layer's routed output (the combine's, before any shared expert), whose
@@ -18,6 +21,7 @@ toward the first rank's experts while every rank's still take rows.
 """
 
 import argparse
+import os
 from unittest import mock
 
 import torch
@@ -167,7 +171,13 @@ def _train(ctx, *, placed: bool) -> dict:
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--family", choices=("nemotron_h", "qwen3_moe"), required=True)
+# Training runs on expandable segments (HALO_CUDA_EXPANDABLE_SEGMENTS), where the move's cache release unmaps pages:
+# the move then runs under the allocator policy of a real run.
+parser.add_argument("--expandable-segments", action="store_true")
 ARGS = parser.parse_args()
+if ARGS.expandable_segments:
+    # Read when the allocator first allocates, which no import above does.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 @gpu_test_main(exact_world_size=2, prefix="ep_expert_placement")

@@ -8,8 +8,10 @@ out projection graph-only) gives the plain run's gradients bit for bit, the mode
 the control, scales read from the wrong tile, fails the error bound. Lightning's shared expert and attention (Q, K and V
 stacked into one product) the same way: within fp8's error of bf16 with every parameter's gradient, and bit for bit
 under the recompute. The mixer's warm-up runs no MXFP8 GEMM under a declared 8,192 tokens per forward, and all four at
-32,768 or with none declared."""
+32,768 or with none declared. Under each knob's ``dgrad`` the Mamba mixer and the shared expert keep bf16's forward bit for
+bit and take only their input gradients on MXFP8, within fp8's error of bf16."""
 
+import contextlib
 import functools
 from unittest.mock import patch
 
@@ -129,11 +131,11 @@ def _mixer_step(mixer, hidden, wrap, owner=None):
     return output.detach(), grads
 
 
-def _knob(edges: int = 1):
+def _knob(edges: int = 1, kernels=nemotron_h.MXFP8_LINEAR):
     """The projections' knob on at every token count; ``torch._scaled_mm`` (only the MXFP8 kernels call it here)
     counted."""
     return (
-        patch.object(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", True),
+        patch.object(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", kernels),
         patch.object(nemotron_h, "MAMBA_MXFP8_MIN_TOKENS", 0),
         patch.object(nemotron_h, "MAMBA_MXFP8_EDGE_LAYERS", edges),
         patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm),
@@ -189,9 +191,9 @@ def _lightning_dense(device, kind):
     return module.to(device, torch.bfloat16), torch.randn(1, 4096, config.hidden_size, device=device).bfloat16()
 
 
-def _dense_knob(kind):
+def _dense_knob(kind, kernels=nemotron_h.MXFP8_LINEAR):
     flag = "MLP_MXFP8_PROJECTIONS" if kind == "shared_expert" else "ATTENTION_MXFP8_PROJECTIONS"
-    return patch.object(nemotron_h, flag, True), patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm)
+    return patch.object(nemotron_h, flag, kernels), patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm)
 
 
 def _dense_call(module):
@@ -229,6 +231,28 @@ def test_the_dense_recompute_keeps_the_plain_runs_gradients(device, kind) -> Non
         assert torch.equal(grad, plain_grads[name]), f"d{name} moved under the recompute"
 
 
+def test_dgrad_keeps_the_bf16_forward(device, kind) -> None:
+    """``dgrad``: the forward is bf16's bit for bit, the two input gradients run on MXFP8 and every gradient stays within
+    fp8's error of bf16."""
+    if kind == "mamba":
+        module, hidden = _lightning_mixer(device, 1)
+        call, knob, tolerance = module, _knob(kernels=nemotron_h.MXFP8_INPUT_GRAD_LINEAR), _MIXER_GRAD_TOL
+    else:
+        module, hidden = _lightning_dense(device, kind)
+        call, knob, tolerance = module, _dense_knob(kind, nemotron_h.MXFP8_INPUT_GRAD_LINEAR), _FP8_TOL
+    bf16 = _mixer_step(call, hidden, _direct, module)
+    with contextlib.ExitStack() as stack:
+        *_, scaled_mm = [stack.enter_context(context) for context in knob]
+        dgrad = _mixer_step(call, hidden, _direct, module)
+    assert scaled_mm.call_count == 2, f"MXFP8 GEMMs: {scaled_mm.call_count}"
+    assert torch.equal(dgrad[0], bf16[0]), "the forward moved under dgrad"
+    errors = {f"d{name}": fro_rel_err(grad, bf16[1][name]) for name, grad in dgrad[1].items()}
+    log(f"  dgrad vs bf16 {kind}: " + ", ".join(f"{name} {error:.2e}" for name, error in errors.items()))
+    assert errors["dhidden"] > 0, "the input gradient kept bf16's bits"
+    for name, error in errors.items():
+        assert error <= tolerance, f"{name}: rel-L2 {error:.3e}"
+
+
 def test_the_first_mamba_layer_stays_bf16(device) -> None:
     mixer, hidden = _lightning_mixer(device, 0)
     knob = _knob()
@@ -242,7 +266,7 @@ def test_the_warm_up_skips_the_products_no_forward_reaches(device) -> None:
     counts = {}
     for declared in (8192, 32768, 0):
         with (
-            patch.object(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", True),
+            patch.object(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", nemotron_h.MXFP8_LINEAR),
             patch.object(nemotron_h, "MAMBA_MXFP8_MIN_TOKENS", 32768),
             patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm) as scaled_mm,
             declared_forward_tokens(declared),
@@ -327,6 +351,12 @@ def run(ctx):
             checks,
             f"{kind}_recompute_keeps_the_plain_runs_gradients",
             functools.partial(test_the_dense_recompute_keeps_the_plain_runs_gradients, device, kind),
+        )
+    for kind in ("mamba", "shared_expert"):
+        record_check(
+            checks,
+            f"{kind}_dgrad_keeps_the_bf16_forward",
+            functools.partial(test_dgrad_keeps_the_bf16_forward, device, kind),
         )
     return {"checks": checks}
 

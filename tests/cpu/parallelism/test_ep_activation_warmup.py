@@ -39,7 +39,7 @@ class _RecordingDispatcher:
     def __init__(self, events: list):
         self.events = events
 
-    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False):
+    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False, keep_mxfp8=False):
         self.events.append(("dispatch",))
         return flat, experts, weights, None, None
 
@@ -232,7 +232,11 @@ def test_the_routing_sort_and_permute_kernels_are_warmed_where_the_compute_path_
     calls = _record_permute_backwards(monkeypatch)
     sorts = []
     real_warm = compute.warm_route_sort_kernels
-    monkeypatch.setattr(compute, "warm_route_sort_kernels", lambda *args: sorts.append(args[:2]) or real_warm(*args))
+    monkeypatch.setattr(
+        compute,
+        "warm_route_sort_kernels",
+        lambda *args, **kwargs: sorts.append(args[:2]) or real_warm(*args, **kwargs),
+    )
     layer = _RecordingLayer(ep_size=ep_size)
     layer._use_grouped_mm = grouped_mm
     flat = torch.randn(3, HIDDEN)
@@ -485,7 +489,7 @@ def test_the_native_fp8_backward_warms_each_trainable_banks_long_group_wgrad(mon
 class _ScopeCachingDispatcher(_RecordingDispatcher):
     """Takes its owner's replay slot, the way ``DeepEPDispatcher.dispatch`` does in a recompute scope."""
 
-    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False):
+    def dispatch(self, flat, experts, weights, *, owner, sync_free=False, mxfp8=False, keep_mxfp8=False):
         active_recompute_scope().slot(owner, "dispatch").setdefault("flat", flat.detach())
         return super().dispatch(flat, experts, weights, owner=owner)
 

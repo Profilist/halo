@@ -99,6 +99,10 @@ group's hooks cost more than the overlap of its gather and reduce saves. Its ZeR
 `SHORT_FORWARD_UNIT_BYTES` (1 GiB of this rank's parameters) holds, keeping at least `SHORT_FORWARD_MIN_UNITS` (4)
 units, since nothing overlaps the first gather or the last reduce, and never fewer than two layers: 13 layers on
 Nemotron 3.5 Lightning under EP, whose Mamba layer brings 77 MB, so 4 units instead of 26.
+The forward waits for the first unit's gather and the step ends on its reduce-scatter, so under
+`HALO_FSDP_SHORT_FORWARD_UNIT_RAMP` (on) the first units widen from one layer, doubling up to that width: each later
+unit's gather then runs beside the forward of the narrower units before it, and its reduce-scatter beside their
+backward. Lightning's units hold 1, 2, 3, 7, 13, 12, 13 and 1 layers, the first 77 MB where 13 layers held 761 MB.
 `HALO_FSDP_SHORT_FORWARD_UNITS=0` keeps two layers per unit at every length.
 Under EP, a model mixing MoE blocks with other layers never ends a unit on an MoE block (`HALO_FSDP_MOE_UNITS`, on):
 a unit reduce-scatters after its first layer's backward, and an MoE block's backward opens on an exposed DeepEP
@@ -108,6 +112,10 @@ more than one rank as an all-to-all of the bf16 gradients, summed in fp32 by the
 (`Bf16WireReduceScatter`, as Megatron-Core's `reduce_scatter_with_fp32_accumulation`): half the copy-in and wire
 bytes. The sum runs in another order than NCCL's fp32 ring, so a sum of more than two terms can differ in its last
 bits; HSDP's all-reduce stays fp32, and a run with `fsdp_defer_grad_sync`, whose accumulators are fp32, keeps NCCL's.
+`HALO_FSDP_OPT_OVERLAP=1` (off) starts the next forward's all-gathers inside the optimizer step
+(`install_next_forward_gathers`): AdamWBF16 updates the gathered groups' parameters first
+(`register_lead_hook`), FSDP2's gather streams wait for that update alone, and each group's gather then runs beside the
+update of the EP experts, which FSDP2 leaves out, so the forward's start neither waits for a gather nor issues one.
 
 ZeRO-2 keeps every layer's parameters gathered from its forward to its backward at any unit size, so a unit adds
 gradient memory. Until its first layer's backward ends, a unit holds its later layer's unreduced gradients and

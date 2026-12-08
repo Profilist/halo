@@ -32,8 +32,10 @@ def _ep_layers(model: nn.Module) -> list[EPMoELayerBase]:
 def _release_moved_blocks() -> None:
     """Hand the move's freed gather buffers back to the device, so the recompute plan's step-2 reading starts from the
     reserve training keeps rather than from blocks only the move used. Rank-local; under expandable segments it unmaps
-    their pages and keeps the address range."""
+    their pages and keeps the address range. The device drains first: a freed block's last reader (the gather's NCCL
+    kernel, the copy out of it) can still be queued, and an unmap does not wait for it as a free does."""
     if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
 

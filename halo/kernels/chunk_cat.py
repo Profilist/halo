@@ -49,8 +49,14 @@ def _chunk_cat_kernel(
     offsets = (pid - first).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     taken = rank * chunk + offsets
     live = offsets < chunk
-    values = tl.load(base_ptr + source + taken, mask=live & (taken < numel), other=0)
-    tl.store(out_ptr + rank * row_width + destination + offsets, values.to(out_ptr.dtype.element_ty), mask=live)
+    # Each byte is read and written once, so neither stays in L2 at the cost of the backward's working set.
+    values = tl.load(base_ptr + source + taken, mask=live & (taken < numel), other=0, eviction_policy="evict_first")
+    tl.store(
+        out_ptr + rank * row_width + destination + offsets,
+        values.to(out_ptr.dtype.element_ty),
+        mask=live,
+        eviction_policy="evict_first",
+    )
 
 
 def chunk_cat_into(tensors: list[torch.Tensor], num_chunks: int, out: torch.Tensor) -> bool:

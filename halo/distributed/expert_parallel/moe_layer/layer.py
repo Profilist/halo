@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from typing import ClassVar
@@ -19,6 +20,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CHECKPOINT_GRAPHS,
     EP_GRAPHS_NO_RECOMPUTE,
     EP_OVERLAP_MIN_TOKENS,
+    EP_SYNC_FREE_BUDGETS,
     EP_SYNC_FREE_DISPATCH,
     EP_SYNC_FREE_TOKENS,
 )
@@ -33,6 +35,7 @@ from halo.distributed.grad_reduce import GRAD_HOOK_FUSED, SumAcrossGroup, SumGra
 from halo.env import env_flag, env_optional_flag
 from halo.hardware import current_device
 from halo.kernels.hook_casts import warm_hook_casts
+from halo.kernels.moe_expert_ffn import EXPERT_FFN_ACTIVATIONS, EXPERT_FFN_ENABLED
 from halo.log import warn_once
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
@@ -50,6 +53,14 @@ _SHARED_OVERLAP = env_optional_flag("HALO_EP_SHARED_OVERLAP")
 # Where an overlapped shared expert runs: on the current stream under the combine's transfer, its backward under the
 # dispatch of the output gradient (on), or on a side stream beside the dispatch (0). One side stream per device.
 _SHARED_UNDER_COMBINE = env_flag("HALO_EP_SHARED_UNDER_COMBINE", True)
+# The share of a device the worst-case buffers of a sync-free forward may take: every EP layer's receive and slots, held
+# for the step by its recompute-free graphs, plus one layer's backward temporaries (sync_free_worst_case_bytes).
+SYNC_FREE_MEMORY_SHARE = 0.3
+# A device below this keeps the smallest budget whatever the share says: an 80 GB card holding a model's weights and
+# optimizer states (Lightning's are about 40 GiB per rank) and a 4,096-token step's activations has too little left.
+SYNC_FREE_MIN_DEVICE_BYTES = 128 << 30
+# Every EP layer built in this process, whose count the sync-free budget's worst case takes.
+_ep_layers: weakref.WeakSet = weakref.WeakSet()
 # Where the in-backward hooks would average the router and replicated parameters (one EP group per rank block),
 # FSDP2 shards and reduce-scatters them with their block instead, so each rank steps an eighth of them at ep8 (on).
 # The same average in another summation order. 0 keeps them whole on every rank, averaged by the hooks.
@@ -57,6 +68,7 @@ EP_FSDP_REPLICATED = env_flag("HALO_EP_FSDP_REPLICATED", True)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 # Layer classes whose blocks were kept off their graphs by calls differing across ranks, logged once each.
 _graph_divergence_logged: set[str] = set()
+_sync_free_budget_logged: set[int] = set()
 
 
 @functools.cache
@@ -207,6 +219,7 @@ class EPMoELayerBase(
 
         self.dispatcher = DeepEPDispatcher(ep_config, self.num_experts, hidden_dim)
         self._grad_sync_hooks = []
+        _ep_layers.add(self)
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
 
@@ -337,20 +350,22 @@ class EPMoELayerBase(
         input_dtype: torch.dtype,
         orig_shape: torch.Size,
         shared_fn: Callable[[], torch.Tensor] | None,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer input and so
         overlaps DeepEP (``HALO_EP_SHARED_OVERLAP``): on the current stream under the combine's transfer, its backward
         under the dispatch of the output gradient (``HALO_EP_SHARED_UNDER_COMBINE``), else on a side stream beside the
-        dispatch, where its backward runs too."""
+        dispatch, where its backward runs too. ``residual`` (:meth:`supports_block_residual`) is added to the sum."""
         if shared_fn is None:
-            return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            return routed if residual is None else output_sum(residual, routed)
 
         overlap = flat.is_cuda and self._agree_shared_overlap(flat.shape[0], experts.shape[1])
         if overlap and _SHARED_UNDER_COMBINE:
             # Built after the routed experts in every pass, so a recompute draws a live dropout's numbers in the first
             # pass's order and the gradient hooks reduce in the same order on every rank.
             routed, shared = self._dispatch_compute_combine(flat, experts, weights, input_dtype, under=shared_fn)
-            return self._routed_plus_shared(routed.view(*orig_shape), shared)
+            return self._routed_plus_shared(routed.view(*orig_shape), shared, residual)
 
         if overlap:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
@@ -378,17 +393,23 @@ class EPMoELayerBase(
                 routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return self._routed_plus_shared(routed, shared)
+            return self._routed_plus_shared(routed, shared, residual)
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-        return self._routed_plus_shared(routed, shared_fn())
+        return self._routed_plus_shared(routed, shared_fn(), residual)
 
     def _agree_shared_overlap(self, tokens: int, top_k: int) -> bool:
         """COLLECTIVE once per forward (the dispatch's agreement) unless forced: decided on the capacity every rank
-        agreed on, as the order the shared expert is built in sets the order its gradient hooks reduce in."""
+        agreed on, as the order the shared expert is built in sets the order its gradient hooks reduce in. Off within
+        the sync-free budget, whose forwards replay as CUDA graphs: the shared expert stays on the current stream."""
         if _SHARED_OVERLAP is not None:
             return _SHARED_OVERLAP
-        return self.ep_size > 1 and self.dispatcher.agree_dispatch(tokens, top_k).capacity >= EP_OVERLAP_MIN_TOKENS
+        if self.ep_size <= 1:
+            return False
+        cap = self.dispatcher.agree_dispatch(tokens, top_k).capacity
+        if EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device() and cap <= resolve_sync_free_tokens(self):
+            return False
+        return cap >= EP_OVERLAP_MIN_TOKENS
 
     def _draws_random_numbers(self, shared: nn.Module | None) -> bool:
         """Whether the routed experts' adapters or the shared expert apply a live dropout."""
@@ -401,7 +422,17 @@ class EPMoELayerBase(
         projection's weight gradient), so the combine's cache must hold them."""
         return False
 
-    def _routed_plus_shared(self, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+    def supports_block_residual(self) -> bool:
+        """Whether the forward takes its block's residual (``residual=``) and returns the block's output, the residual
+        summed with the routed and shared outputs in one pass: a family whose block adds this layer's output to its
+        residual as the block's output (``_OUTPUT_IS_RESIDUAL_TERM``)."""
+        return self._OUTPUT_IS_RESIDUAL_TERM
+
+    def _routed_plus_shared(
+        self, routed: torch.Tensor, shared: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if residual is not None:
+            return output_sum(residual, routed, shared)
         return output_sum(routed, shared) if self._OUTPUT_IS_RESIDUAL_TERM else routed + shared
 
     def _dispatch_compute_combine(
@@ -439,7 +470,13 @@ class EPMoELayerBase(
         sync_free = self._agree_sync_free(flat.shape[0], experts.shape[1])
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self, sync_free=sync_free, mxfp8=self._quack_expert_mxfp8
+                flat,
+                experts,
+                weights,
+                owner=self,
+                sync_free=sync_free,
+                mxfp8=self._quack_expert_mxfp8,
+                keep_mxfp8=self._quack_expert_mxfp8 and self._takes_mxfp8_receive(flat, input_dtype),
             )
 
         with self._perf("ep.expert_compute"):
@@ -491,6 +528,7 @@ class EPMoELayerBase(
             scope=RecomputeScope,
             pinned=frozenset(id(param) for param in self.parameters() if id(param) not in sharded),
             forward=self._graph_forward if EP_GRAPHS_NO_RECOMPUTE else None,
+            tokens=resolve_sync_free_tokens(self),
         )
 
     @contextlib.contextmanager
@@ -554,7 +592,7 @@ class EPMoELayerBase(
             # Made before any capture, so the graphs and the balancing callback count into the same tensor.
             self.expert_load_counter = torch.zeros(self.num_experts, device=self._resident_device())
         agreed = self.dispatcher.agree_dispatch(tokens, self.top_k, call_digest=digest)
-        short = agreed.tokens_uniform and agreed.capacity <= EP_SYNC_FREE_TOKENS
+        short = agreed.tokens_uniform and agreed.capacity <= resolve_sync_free_tokens(self)
         if short and agreed.call_digest is None and is_global_main_process():
             warn_once(
                 logger,
@@ -593,7 +631,7 @@ class EPMoELayerBase(
         first_pass = scope is not None and scope.is_reentrant and not scope.is_recompute
         if not (first_pass or self._in_graph_forward):
             return False
-        return self.dispatcher.agree_dispatch(tokens, top_k).capacity <= EP_SYNC_FREE_TOKENS
+        return self.dispatcher.agree_dispatch(tokens, top_k).capacity <= resolve_sync_free_tokens(self)
 
     def _dispatch_stays_on_device(self) -> bool:
         """A family whose block replays as CUDA graphs, at a dispatch group within one NVLink domain, on the grouped
@@ -611,6 +649,41 @@ class EPMoELayerBase(
             and _supports_worst_case_receive()
         )
 
+    def _resolve_sync_free_budget(self) -> int | None:
+        """None off a GPU (a layer not yet on its device); else the largest of ``EP_SYNC_FREE_BUDGETS`` tokens per rank
+        whose worst-case sync-free buffers over every EP layer built fit ``SYNC_FREE_MEMORY_SHARE`` of this device,
+        above the smallest only on a device of at least ``SYNC_FREE_MIN_DEVICE_BYTES`` where the quack expert FFN runs
+        (an activation it fuses, bf16 experts): its kernels stop at the received count, where torch's grouped path runs
+        its elementwise kernels over the whole bound. Read only where the dispatch stays on the device, which is on
+        SM100/SM103 alone (``_supports_worst_case_receive``). Rank-uniform: the device's memory is the same across the
+        one NVLink domain a sync-free dispatch requires, and the shapes across the ranks."""
+        floor = EP_SYNC_FREE_BUDGETS[-1]
+        device = self._resident_device()
+        if device.type != "cuda":
+            return None
+        if not (
+            EXPERT_FFN_ENABLED
+            and self._expert_ffn_activation in EXPERT_FFN_ACTIVATIONS
+            and self.down_proj.dtype == torch.bfloat16
+        ):
+            return floor
+        total = torch.cuda.get_device_properties(device).total_memory
+        if total < SYNC_FREE_MIN_DEVICE_BYTES:
+            return floor
+        allowed = SYNC_FREE_MEMORY_SHARE * total
+        for budget in EP_SYNC_FREE_BUDGETS:
+            worst = sync_free_worst_case_bytes(
+                budget,
+                layers=max(len(_ep_layers), 1),
+                ep_size=self.ep_size,
+                top_k=self.top_k,
+                wire_width=self.dispatcher.wire_width,
+                intermediate=self._expert_intermediate_width(),
+            )
+            if budget <= floor or worst <= allowed:
+                return budget
+        return floor
+
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
         builds the same dispatch/combine backward nodes."""
@@ -623,6 +696,43 @@ class EPMoELayerBase(
         if not any(param.requires_grad for _, param in self.expert_named_params()):
             return flat
         return flat.detach().requires_grad_()
+
+
+def sync_free_worst_case_bytes(
+    tokens: int, *, layers: int, ep_size: int, top_k: int, wire_width: int, intermediate: int, element_size: int = 2
+) -> int:
+    """The bytes a sync-free forward at ``tokens`` per rank takes at its worst case over ``layers`` EP layers on the
+    quack expert FFN, every buffer sized for the receive's bound of ``ep_size * tokens`` rows and ``top_k`` slots each:
+    held for the step per layer, as the recompute-free graphs hold them, the received rows at the wire width with their
+    expert ids, weights and slot map, and per slot the up projection's pre-activation, the sort's indices and weight and
+    the gathered row's index; plus one layer's backward temporaries, per slot the activation's gradient, the weighted
+    activation and the input-gradient row, and the received rows' gradient."""
+    rows = ep_size * tokens
+    slots = rows * top_k
+    held = rows * (element_size * wire_width + 20 * top_k) + slots * (element_size * intermediate + 28)
+    transient = slots * element_size * (2 * intermediate + wire_width) + rows * element_size * wire_width
+    return layers * held + transient
+
+
+def resolve_sync_free_tokens(layer: EPMoELayerBase) -> int:
+    """The agreed tokens per rank up to which ``layer`` dispatches sync-free: ``HALO_EP_SYNC_FREE_TOKENS`` where set,
+    else its :meth:`~EPMoELayerBase._resolve_sync_free_budget`, resolved once on its GPU (the smallest budget before)."""
+    if EP_SYNC_FREE_TOKENS is not None:
+        return EP_SYNC_FREE_TOKENS
+    budget = layer.__dict__.get("_sync_free_budget")
+    if budget is None:
+        budget = layer._resolve_sync_free_budget()
+        if budget is None:
+            return EP_SYNC_FREE_BUDGETS[-1]
+        layer.__dict__["_sync_free_budget"] = budget
+        if is_global_main_process() and budget not in _sync_free_budget_logged:
+            _sync_free_budget_logged.add(budget)
+            logger.info(
+                f"EP layers dispatch sync-free up to {budget} tokens per rank (HALO_EP_SYNC_FREE_TOKENS unset: the "
+                f"largest of {list(EP_SYNC_FREE_BUDGETS)} whose worst-case buffers fit "
+                f"{SYNC_FREE_MEMORY_SHARE:.0%} of the device)."
+            )
+    return budget
 
 
 def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:

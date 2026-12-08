@@ -7,7 +7,8 @@ the second step. Steps whose rows differ in length across ranks run eagerly on e
 another runs eagerly, and still match the eager run; so do steps whose rows hold the same tokens in another shape on
 one rank, and a no-grad forward at another capacity leaves the graphs in place.
 
-``--expert-path`` picks torch's grouped GEMMs or the quack expert FFN, which then runs over the padded receive too.
+``--expert-path`` picks torch's grouped GEMMs or the quack expert FFN, which then runs over the padded receive too;
+``--seq`` the row length (two rows a step), 2,048 for the 4,096-token sync-free budget.
 The MoE blocks' graphs run their forward with grad and their backward, holding the activations (the default), with
 every run's recompute computing the expert output (``HALO_EP_RECOMPUTE_OUTPUT_SKIP=0``) as a recompute-free backward
 does; or with ``--graphs-recompute`` (``HALO_EP_GRAPHS_NO_RECOMPUTE=0``) their first pass and their recompute.
@@ -29,6 +30,7 @@ from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_pinned
 from halo.models import checkpoint_graphs
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.ep_reference import random_token_batch
@@ -38,7 +40,7 @@ from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 SEED = 42
-BATCH, SEQ = 2, 128
+BATCH = 2
 STEPS = 6
 BIAS_SCALE = 0.05
 # The kit's loss check at step 1, for the host-synced dispatch, whose grouped GEMMs take other tile shapes; a padding row
@@ -76,6 +78,14 @@ def _train(ctx, mode: str, *, shape_by_step=None, no_grad_before=None, control: 
             stack.enter_context(mock.patch.object(compute, "RECOMPUTE_OUTPUT_SKIP", False))
         stack.enter_context(mock.patch.object(ep_layer, "EP_CHECKPOINT_GRAPHS", mode == "graphs"))
         stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", mode != "synced"))
+        # Every step's capacity within the budget and the checkpoint graphs' limit, the reshaped steps' twice-longer
+        # rows among them.
+        longest = ep_dispatch_capacity(2 * BATCH * SEQ)
+        stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_TOKENS", longest))
+        limit = max(longest, checkpoint_graphs.DEFAULT_GRAPH_TOKENS)
+        # Pinned, not mock.patch.dict: restoring the whole environment would drop DeepEP's process-global settings
+        # (EP_DISABLE_GIN), which the first run sets once, and the next run's arena would ask for Gin.
+        stack.enter_context(env_pinned("HALO_CHECKPOINT_GRAPH_TOKENS", str(limit)))
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_ENABLED", ARGS.expert_path == "quack"))
         # The received rows of every quack expert FFN call: the padded receive is ep_size x the agreed capacity.
         quack_rows = []
@@ -140,7 +150,11 @@ def _differing(a: dict, b: dict) -> list[str]:
 parser = argparse.ArgumentParser()
 parser.add_argument("--expert-path", choices=("torch", "quack"), default="torch")
 parser.add_argument("--graphs-recompute", action="store_true")
+# Tokens per row: at 2,048 a step holds 4,096 per rank, from which the expert weight gradients overlap the dispatch's
+# backward eagerly (HALO_EP_OVERLAP_MIN_TOKENS) and stay inline in a captured backward.
+parser.add_argument("--seq", type=int, default=128)
 ARGS = parser.parse_args()
+SEQ = ARGS.seq
 
 
 @gpu_test_main(exact_world_size=2, prefix="ep_checkpoint_graphs")

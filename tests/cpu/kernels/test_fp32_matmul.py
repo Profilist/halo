@@ -251,5 +251,28 @@ def test_replayed_columns_through_add_the_views_gradient_to_the_inputs():
     assert torch.equal(torch.autograd.grad(replayed, x, grad)[0], want_x)
 
 
+def test_replayed_columns_through_two_views_add_their_gradients_in_order():
+    """Two views (the dispatch's and the shared expert's) add their gradients after the router's in order: the bits of
+    autograd's sum when the second reader's gradient waits in the input's buffer for the replay's; an unread view adds
+    nothing."""
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(4, 8, generator=generator, requires_grad=True)
+    weight = torch.randn(5, 8, generator=generator, requires_grad=True)
+    columns = torch.tensor([[0, 2], [1, 2], [3, 4], [4, 1]])
+    grad = torch.randn(4, 2, generator=generator)
+    first, second = (torch.randn(4, 8, generator=generator) * scale for scale in (1e3, 1e-3))
+    values = F.linear(x, weight).gather(1, columns).detach()
+    want_x, want_weight = torch.autograd.grad(
+        replayed_linear_fp32_columns(x, weight, columns, values), (x, weight), grad
+    )
+    dispatched, shared, replayed = replayed_linear_fp32_columns(x, weight, columns, values, 2)
+    got_x, got_weight = torch.autograd.grad((replayed, dispatched, shared), (x, weight), (grad, first, second))
+    assert torch.equal(got_x, second + (first + want_x)) and torch.equal(got_weight, want_weight)
+    dispatched, shared, replayed = replayed_linear_fp32_columns(x, weight, columns, values, 2)
+    assert torch.equal(torch.autograd.grad((replayed, dispatched), x, (grad, first))[0], first + want_x)
+    dispatched, shared, replayed = replayed_linear_fp32_columns(x, weight, columns, values, 2)
+    assert torch.equal(torch.autograd.grad((dispatched, shared), x, (first, second))[0], second + first)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

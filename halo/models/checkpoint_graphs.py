@@ -69,7 +69,9 @@ class CollectiveGraphHooks:
     opens the recompute scope the two passes share, whose first-pass results stay alive for the backward graph;
     ``forward()``, where given, opens the context a recompute-free forward with grad runs in, as no scope does, and
     without it the layer's graphs recompute;
-    ``pinned`` names the parameters whose storage never moves, which the graphs read in place."""
+    ``pinned`` names the parameters whose storage never moves, which the graphs read in place; ``tokens``, where above
+    ``HALO_CHECKPOINT_GRAPH_TOKENS``, the tokens per forward up to which the layer's checkpointed calls may replay (an
+    EP layer's sync-free budget, beyond which ``prepare`` finds no call replayable anyway)."""
 
     agree: Callable[[bool], bool]
     prepare: Callable[[int, Callable[[], int] | None], tuple[tuple, bool]]
@@ -77,6 +79,7 @@ class CollectiveGraphHooks:
     scope: Callable[[], contextlib.AbstractContextManager]
     pinned: frozenset[int]
     forward: Callable[[], contextlib.AbstractContextManager] | None = None
+    tokens: int = 0
 
 
 def _no_hooks(_layer: nn.Module) -> None:
@@ -873,6 +876,13 @@ class _LayerGraphs:
             self.layer(), "checkpointed again past the checkpoint's budget, it drops its recompute-free graphs"
         )
 
+    def checkpoint_tokens(self) -> int:
+        """The tokens per forward up to which a checkpointed call may replay: ``HALO_CHECKPOINT_GRAPH_TOKENS``, raised to
+        a collective layer's own ``tokens`` where graphs are on."""
+        limit = graph_tokens()
+        hooks = self._collective_hooks()
+        return max(limit, hooks.tokens) if limit > 0 and hooks is not None else limit
+
     def _live_capture(self, layer: nn.Module) -> _CapturedLayer | None:
         """The capture, dropped where its backward graph failed to capture, on every rank of a layer running
         collectives alike."""
@@ -911,7 +921,7 @@ def graphed_checkpoint_func(layer: nn.Module, inner: Callable) -> Callable:
     def graphed(function: Callable, *args, **kwargs):
         graphs = layer._checkpoint_graphs
         # Built at most once, and for a layer running collectives only where a decision reads it.
-        build_call = functools.cache(lambda: graphs.call(function, args, kwargs, graph_tokens()))
+        build_call = functools.cache(lambda: graphs.call(function, args, kwargs, graphs.checkpoint_tokens()))
         hooks = graphs.prepare(function, args, build_call)
         if hooks is not None:
             if not (graphs.replayable and torch.is_grad_enabled()):
