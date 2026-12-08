@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """A warm-up that raises, as a kernel a GPU cannot build does, turns its family off with one warning and reports it
-where ``FALL_BACK`` is on, and raises with the family left on where it is off (the default while kernels are tuned); the
-Gluon switch and the quack expert FFN's gate then refuse every device."""
+where ``FALL_BACK`` is on (the default), and raises with the family left on where it is off (``HALO_KERNEL_FALLBACK=0``,
+the strict mode for tuning); the Gluon switch and the quack expert FFN's gate then refuse every device."""
 
+import importlib
 import logging
 
 import pytest
@@ -51,6 +52,17 @@ def test_turned_off_paths_refuse_every_device(monkeypatch):
     disable_quack_expert_ffn()
     assert not supports_gluon(torch.device("cuda", 0)), "the Gluon switch stayed on"
     assert not supports_quack_expert_ffn(torch.device("cuda", 0), "relu_sq"), "the quack gate stayed on"
+
+
+def test_the_fallback_is_on_unless_the_knob_asks_for_strict_mode(monkeypatch):
+    try:
+        monkeypatch.delenv("HALO_KERNEL_FALLBACK", raising=False)
+        assert importlib.reload(gpu_fallback).FALL_BACK, "a failing warm-up would stop the run by default"
+        monkeypatch.setenv("HALO_KERNEL_FALLBACK", "0")
+        assert not importlib.reload(gpu_fallback).FALL_BACK, "HALO_KERNEL_FALLBACK=0 left the fallback on"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(gpu_fallback)
 
 
 if __name__ == "__main__":

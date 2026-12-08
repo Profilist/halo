@@ -6,11 +6,13 @@ from collections.abc import Callable
 
 import torch
 
+from halo.env import env_flag
 from halo.fallbacks import record_fallback
 
-# Off while the kernels are tuned, so a fallback never hides a regression in a measurement: a warm-up or block capture
-# that raises then fails the run. On for the submission.
-FALL_BACK = False
+# A warm-up or block capture that raises, as on a GPU that cannot build a kernel, takes the Triton or torch path with one
+# unexpected [halo-fallback] line instead of failing the run. 0 is the strict mode for tuning, where a fallback would hide
+# a regression in a measurement.
+FALL_BACK = env_flag("HALO_KERNEL_FALLBACK", True)
 
 # Holds one entry once a warm-up turned the Gluon kernels off.
 _gluon_disabled: list[bool] = []
