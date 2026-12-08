@@ -528,7 +528,11 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   neither recomputes; an unchecked call it refuses runs the plain forward. The activations stay allocated between
   steps, and a layer the plan checkpoints again past the checkpoint's budget drops its graphs to free them. The
   captures of one forward share a pool; a capture in a later step takes a new one, as its activations could sit in an
-  earlier graph's temporaries. A ZeRO-2 unit holding such a layer keeps its gathered parameters at one address
+  earlier graph's temporaries. The forward graph's output is the layer's own, held with its activations, and the
+  backward graph is captured at the layer's first backward into a second pool, in the order the backward graphs replay,
+  so its gradients stay in place as its outputs and nothing is copied into a static buffer; once per backward pass a
+  parameter gradient autograd took over from one in an earlier pass (accumulating micro-batches) becomes its own copy
+  before the first replay. A ZeRO-2 unit holding such a layer keeps its gathered parameters at one address
   (`install_kept_unsharded_storage`, `halo/distributed/fsdp.py`): a reshard leaves their storage allocated and the
   next all-gather writes into it, and from their first gather they are pinned for the graphs, which read them in place
   with no static copy. An MoE block replays without recompute too, within its checkpoint

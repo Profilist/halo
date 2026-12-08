@@ -5,11 +5,13 @@ step's loss and gradients equal the eager checkpoint's bit for bit, the graphs r
 refused call runs the eager checkpoint, and a cyclic collection due inside a capture waits for its end. Under
 HALO_GRAPHS_NO_RECOMPUTE the blocks replay their forward with grad and their backward instead, checkpointed or left
 unchecked as the recompute plan leaves them, bit for bit the eager unchecked forward's, reading FSDP2's kept
-parameters in place."""
+parameters in place, at 1,024 and 4,096 tokens and over accumulated micro-batches, and copy neither their output nor
+their gradients into static buffers."""
 
 import functools
 import gc
 import os
+import tempfile
 from unittest import mock
 
 import torch
@@ -152,11 +154,19 @@ def test_graphs_equal_eager_and_replay(device: torch.device, fsdp: bool) -> None
 
 
 def _train_unchecked(
-    device: torch.device, *, recompute_free: bool, fsdp: bool, unchecked_from: dict[int, int], checkpoint_graphs: bool
+    device: torch.device,
+    *,
+    recompute_free: bool,
+    fsdp: bool,
+    unchecked_from: dict[int, int],
+    checkpoint_graphs: bool,
+    length: int = _TOKENS,
+    micro_batches: int = 1,
 ) -> tuple[list, list, dict[int, str], list]:
-    """Losses and gradients of each step with each Mamba and attention block ``i`` unchecked from step
-    ``unchecked_from[i]`` (as the recompute plan leaves layers, between steps), the layers' backward nodes in the last
-    step, and each captured layer's (recomputes, count of parameters read through a static copy)."""
+    """Losses and gradients of each step of ``micro_batches`` rows of ``length`` tokens with each Mamba and attention
+    block ``i`` unchecked from step ``unchecked_from[i]`` (as the recompute plan leaves layers, between steps), the
+    layers' backward nodes in the last step, and each captured layer's (recomputes, count of parameters read through a
+    static copy)."""
     os.environ[_NO_RECOMPUTE] = "1" if recompute_free else "0"
     if not checkpoint_graphs:
         os.environ[_KNOB] = "0"
@@ -166,27 +176,28 @@ def _train_unchecked(
         named = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
         optimizer = torch.optim.AdamW([parameter for _, parameter in named], lr=1e-3, foreach=False)
         generator = torch.Generator(device=device).manual_seed(_SEED)
-        boundaries = torch.tensor([0, _TOKENS], dtype=torch.int32, device=device)
+        boundaries = torch.tensor([0, length], dtype=torch.int32, device=device)
         varlen = {
             "cu_seq_lens_q": boundaries,
             "cu_seq_lens_k": boundaries,
-            "max_length_q": _TOKENS,
-            "max_length_k": _TOKENS,
+            "max_length_q": length,
+            "max_length_k": length,
         }
         losses, gradients, nodes = [], [], {}
         for step in range(_STEPS):
             for index, layer in graphed.items():
                 layer.gradient_checkpointing = step < unchecked_from[index]
-            tokens = torch.randint(0, _CONFIG["vocab_size"], (1, _TOKENS + 1), generator=generator, device=device)
-            hooks = []
-            if step == _STEPS - 1:
-                nodes, hooks = _layer_nodes(model)
-            logits = model(input_ids=tokens[:, :-1], use_cache=False, **varlen).logits
-            loss = F.cross_entropy(logits.float().flatten(0, 1), tokens[:, 1:].flatten())
-            loss.backward()
-            for hook in hooks:
-                hook.remove()
-            complete_fsdp2_post_backward(groups)
+            for micro_batch in range(micro_batches):
+                tokens = torch.randint(0, _CONFIG["vocab_size"], (1, length + 1), generator=generator, device=device)
+                hooks = []
+                if step == _STEPS - 1 and micro_batch == micro_batches - 1:
+                    nodes, hooks = _layer_nodes(model)
+                logits = model(input_ids=tokens[:, :-1], use_cache=False, **varlen).logits
+                loss = F.cross_entropy(logits.float().flatten(0, 1), tokens[:, 1:].flatten())
+                loss.backward()
+                for hook in hooks:
+                    hook.remove()
+                complete_fsdp2_post_backward(groups)
             losses.append(loss.detach())
             gradients.append([(name, _full(parameter.grad)) for name, parameter in named])
             optimizer.step()
@@ -213,21 +224,26 @@ _SCHEDULES = {
 }
 
 
-def test_recompute_free_graphs_equal_eager(device: torch.device, fsdp: bool, schedule: str) -> None:
+def test_recompute_free_graphs_equal_eager(
+    device: torch.device, fsdp: bool, schedule: str, length: int = _TOKENS, micro_batches: int = 1
+) -> None:
     """Under the knob a block's first eligible call runs eagerly and its second captures without recompute, on the
-    checkpoint's path or the unchecked one. Every step's loss and gradients are those of the eager run computing the
-    same thing (no graphs, the knob off): the checkpoint where the graphed run's block ran it eagerly, and from the
-    capture on the plain forward, which the recompute-free graphs replay. Under FSDP2 no captured block copies a
-    parameter."""
+    checkpoint's path or the unchecked one, its backward graph at its first backward. Every step's loss and gradients
+    are those of the eager run computing the same thing (no graphs, the knob off): the checkpoint where the graphed
+    run's block ran it eagerly, and from the capture on the plain forward, which the recompute-free graphs replay; over
+    accumulated micro-batches too, where a parameter holds a backward graph's gradient into the next pass. Under FSDP2
+    no captured block copies a parameter."""
     unchecked_from, checkpoint_graphs = _SCHEDULES[schedule]
     # With the checkpoint's graphs on, every call counts and each block captures at step 1, unchecked from then on.
     eager_from = (
         {index: min(step, 1) for index, step in unchecked_from.items()} if checkpoint_graphs else unchecked_from
     )
+    assert micro_batches == 1 or eager_from == unchecked_from, "a checkpointed capture between micro-batches"
+    options = {"fsdp": fsdp, "length": length, "micro_batches": micro_batches}
     runs = [
-        _train_unchecked(device, recompute_free=False, fsdp=fsdp, unchecked_from=eager_from, checkpoint_graphs=False),
+        _train_unchecked(device, recompute_free=False, unchecked_from=eager_from, checkpoint_graphs=False, **options),
         _train_unchecked(
-            device, recompute_free=True, fsdp=fsdp, unchecked_from=unchecked_from, checkpoint_graphs=checkpoint_graphs
+            device, recompute_free=True, unchecked_from=unchecked_from, checkpoint_graphs=checkpoint_graphs, **options
         ),
     ]
     (eager_losses, eager_gradients, _, _), (losses, gradients, nodes, captures) = runs
@@ -248,7 +264,54 @@ def test_recompute_free_graphs_equal_eager(device: torch.device, fsdp: bool, sch
         assert not any(copied for _, copied in captures), (
             f"a captured block copies FSDP2's kept parameters: {captures}"
         )
-    log(f"  recompute-free fsdp={fsdp} {schedule}: {_STEPS} steps bit-identical, layers {nodes}")
+    log(
+        f"  recompute-free fsdp={fsdp} {schedule} {length} tokens x{micro_batches}: {_STEPS} steps bit-identical, "
+        f"layers {nodes}"
+    )
+
+
+class _DumpedGraph(torch.cuda.CUDAGraph):
+    """A CUDA graph that keeps its captured form for ``debug_dump``."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.enable_debug_mode()
+
+
+def test_recompute_free_graphs_copy_nothing(device: torch.device) -> None:
+    """A recompute-free Mamba block's forward graph leaves its output where it computes it and its backward graph its
+    gradients, captured at its first backward, so neither graph holds a memcpy node (the forms that copied into static
+    buffers held one forward, and three and a foreach copy backward)."""
+    os.environ[_NO_RECOMPUTE] = "1"
+    try:
+        with mock.patch.object(torch.cuda, "CUDAGraph", _DumpedGraph):
+            model, _ = _model(device, fsdp=False)
+            mamba = [layer for layer in model.model.layers if isinstance(layer.mixer, _GRAPHED[0])]
+            for layer in mamba:
+                layer.gradient_checkpointing = False
+            boundaries = torch.tensor([0, _TOKENS], dtype=torch.int32, device=device)
+            varlen = {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries, "max_length_q": _TOKENS}
+            varlen["max_length_k"] = _TOKENS
+            for _ in range(3):
+                tokens = torch.randint(0, _CONFIG["vocab_size"], (1, _TOKENS), device=device)
+                model(input_ids=tokens, use_cache=False, **varlen).logits.float().sum().backward()
+        dumps = {}
+        with tempfile.TemporaryDirectory() as directory:
+            for index, layer in enumerate(mamba):
+                captured = layer._checkpoint_graphs.captured
+                assert captured is not None and not captured.recomputes, index
+                for name, graph in (("forward", captured.first_graph), ("backward", captured.backward_graph)):
+                    path = os.path.join(directory, f"{index}_{name}.dot")
+                    graph.debug_dump(path)
+                    with open(path) as dump:
+                        dumps[index, name] = dump.read()
+        for (index, name), text in dumps.items():
+            assert "KERNEL" in text, f"block {index}'s {name} dump lists no kernel node: {text[:400]}"
+            assert "MEMCPY" not in text, f"block {index}'s {name} graph copies: {text.count('MEMCPY')} memcpy mentions"
+            assert "multi_tensor_apply" not in text, f"block {index}'s {name} graph holds a foreach copy"
+        log(f"  recompute-free Mamba graphs copy nothing: {sorted(dumps)}")
+    finally:
+        os.environ.pop(_NO_RECOMPUTE, None)
 
 
 def test_recompute_free_refusals_run_eager(device: torch.device) -> None:
@@ -426,6 +489,22 @@ def run(ctx):
                 f"recompute_free_graphs_equal_eager[fsdp={fsdp},{schedule}]",
                 functools.partial(test_recompute_free_graphs_equal_eager, ctx.device, fsdp, schedule),
             )
+    for fsdp, schedule, length, micro_batches in (
+        (True, "unchecked", 4096, 1),
+        (False, "checkpointed", 4096, 1),
+        (False, "unchecked", _TOKENS, 2),
+        (True, "captured_in_two_steps", _TOKENS, 2),
+    ):
+        record_check(
+            checks,
+            f"recompute_free_graphs_equal_eager[fsdp={fsdp},{schedule},{length},x{micro_batches}]",
+            functools.partial(
+                test_recompute_free_graphs_equal_eager, ctx.device, fsdp, schedule, length, micro_batches
+            ),
+        )
+    record_check(
+        checks, "recompute_free_graphs_copy_nothing", lambda: test_recompute_free_graphs_copy_nothing(ctx.device)
+    )
     record_check(
         checks, "recompute_free_refusals_run_eager", lambda: test_recompute_free_refusals_run_eager(ctx.device)
     )
