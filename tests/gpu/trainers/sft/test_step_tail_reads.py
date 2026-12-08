@@ -161,6 +161,7 @@ def _arm(ctx, base: str, tokenizer, *, reads_ahead: bool, tag: str) -> dict:
         remove_unused_columns=False,
         max_length=LENGTH,
         seed=SEED,
+        use_liger_kernel=True,
     )
     script_args = CommonScriptArguments(moe_balancing="bias_update", enable_efficiency_metrics=True)
     mode = configure_moe_balancing(script_args, model, parallelism)
