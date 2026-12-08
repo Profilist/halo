@@ -32,8 +32,10 @@ _cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 # One target row per thread over four warps: the 128-step chunk, whose 32-row blocks are the mask group's row tiles.
 _CHUNK = 128
 _WARPS = 4
-# Registers per thread of the fused backward's dx epilogue group; the mask group takes the rest.
+# Registers per thread of the fused backward's dx epilogue group, more where it also reads C·Bᵀ's diagonal for the
+# strict sums; the mask group takes the rest.
 _FUSED_EPILOGUE_REGS = 192
+_STRICT_EPILOGUE_REGS = 208
 _FUSED_WORKER_REGS = 64
 # The dC/dB kernel's output group, its warps and registers per thread, and its TMA and MMA warps' registers; the scale
 # group takes the rest.
@@ -276,9 +278,11 @@ def _fused_mma_partition(
 
 @gluon.jit
 def _fused_epilogue_partition(
-    x_bufs, dy_bufs, vec_bufs, dxi_tmem, dxs_tmem, stage_ready, stage_free, dx_ready, dx_free, d_ptr, dx_ptr, ddt_ptr,
-    dstate_cumsum_ptr, dd_ptr, length, stride_dx_row, tiles, groups, chunks, heads, pid, nprog,
+    c_smem, b_smem, x_bufs, dy_bufs, vec_bufs, dxi_tmem, dxs_tmem, bc_ready, stage_ready, stage_free, dx_ready, dx_free,
+    d_ptr, dx_ptr, ddt_ptr, dstate_cumsum_ptr, dd_ptr, dintra_ptr, length, stride_dx_row, tiles, groups, chunks, heads,
+    pid, nprog,
     HAS_D: gl.constexpr, HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr,
+    STATE: gl.constexpr, STRICT: gl.constexpr,
 ):  # fmt: skip
     count = (tiles - pid + nprog - 1) // nprog
     PIECE: gl.constexpr = 16
@@ -291,6 +295,16 @@ def _fused_epilogue_partition(
         row, chunk, group = _fused_tile(pid + i * nprog, groups, chunks)
         batch = row.to(gl.int64)
         steps = chunk * CHUNK + rows
+        if STRICT:
+            # dx's diagonal term, which W leaves out, from C and B in fp32: read before this tile's second head frees
+            # its first dx, so ahead of the tile's last dx, after which the next tile's C and B land.
+            gl.static_assert(HEADS_PER_GROUP > 1, "C and B outlive the reads below only behind a later head's dx")
+            mbarrier.wait(bc_ready, i & 1)
+            diag = gl.zeros([CHUNK], gl.float32, gl.SliceLayout(1, dx_layout))
+            for piece in gl.static_range(STATE // PIECE):
+                c = c_smem.reshape([CHUNK, STATE]).slice(piece * PIECE, PIECE, dim=1).load(dx_layout)
+                b = b_smem.reshape([CHUNK, STATE]).slice(piece * PIECE, PIECE, dim=1).load(dx_layout)
+                diag += gl.sum(c.to(gl.float32) * b.to(gl.float32), 1)
         for member in range(HEADS_PER_GROUP):
             k = i * HEADS_PER_GROUP + member
             slot = k % 2
@@ -308,6 +322,7 @@ def _fused_epilogue_partition(
             ddt = gl.zeros([CHUNK], gl.float32, gl.SliceLayout(1, dx_layout))
             dstate = gl.zeros_like(ddt)
             dd = gl.zeros_like(ddt)
+            column = gl.zeros_like(ddt)
             # By 16-wide pieces of the head's dims, which keeps the epilogue's live values in registers.
             for piece in gl.static_range(HEAD_DIM // PIECE):
                 intra = dxi_tmem.slice(piece * PIECE, PIECE).load(dx_layout)
@@ -315,6 +330,9 @@ def _fused_epilogue_partition(
                 x = x_tile.slice(piece * PIECE, PIECE, dim=1).load(dx_layout).to(gl.float32)
                 dy = dy_tile.slice(piece * PIECE, PIECE, dim=1).load(dx_layout).to(gl.float32)
                 dxdt = intra + through_state
+                if STRICT:
+                    dxdt += diag[:, None] * dy
+                    column += gl.sum(intra * x, 1)
                 dx = dxdt * dt
                 if HAS_D:
                     dx += d * dy
@@ -333,6 +351,9 @@ def _fused_epilogue_partition(
                 gl.store(dd_ptr + (batch * chunks + chunk) * heads + head, gl.sum(dd, 0))
             gl.store(ddt_ptr + sequence + rows, ddt)
             gl.store(dstate_cumsum_ptr + sequence + rows, dstate * gl.sum(dt, 1))
+            if STRICT:
+                # The column side, c_k = Σ_{i>k} G_ik = dt_k·<x_k, (Wᵀ·dy)_k>.
+                gl.store(dintra_ptr + sequence + rows, column * gl.sum(dt, 1))
 
 
 @gluon.jit
@@ -340,6 +361,7 @@ def _fused_mask_partition(
     cb_tmem, g_tmem, dcb_tmem, w_smem, transposed, vec_bufs, within_bufs, stage_ready, cb_ready, cb_free, g_ready,
     g_free, w_ready, w_free, between_ptr, dcb_ptr, dintra_ptr, tiles, groups, chunks, heads, batches, pid, nprog,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr,
+    STRICT: gl.constexpr,
 ):  # fmt: skip
     num_warps: gl.constexpr = gl.num_warps()
     QUARTERS: gl.constexpr = CHUNK // QUARTER
@@ -373,6 +395,13 @@ def _fused_mask_partition(
             QUARTER, GROUP,
         )  # fmt: skip
         mbarrier.wait(cb_ready, i & 1)
+        if STRICT:
+            # W leaves out its diagonal, which the epilogue adds to dx in fp32, so neither side of the identity holds
+            # the term that dwarfs the rest of its sum under strong decay.
+            for quarter in gl.static_range(QUARTERS):
+                square = gl.convert_layout(cb_tmem.index(quarter).load(tmem_layout), layout)
+                own = (quarter * QUARTER + columns)[None, :] == targets[:, None]
+                cb_tmem.index(quarter).store(gl.convert_layout(gl.where(own, 0.0, square), tmem_layout))
         for member in range(HEADS_PER_GROUP):
             k = i * HEADS_PER_GROUP + member
             slot = k % 2
@@ -408,7 +437,11 @@ def _fused_mask_partition(
                 # Column pairs per instruction (f32x2), each lane the scalar operation it replaces.
                 inside = float2.pack(gl.where(diagonal, within_wide, 0.0), 1)
                 decay = float2.fma(float2.pack(into * between, 1), float2.pack(out_of, 1), inside)
-                dweights = float2.pack(product_dy_x, 1) * decay * float2.pack(dt, 1)
+                if STRICT:
+                    row_dt = float2.pack(product_dy_x, 1) * float2.pack(dt, 1)
+                    dweights = row_dt * decay
+                else:
+                    dweights = float2.pack(product_dy_x, 1) * decay * float2.pack(dt, 1)
                 dcb = dcb_tmem.index(quarter)
                 if member == 0:
                     dcb.store(gl.convert_layout(float2.unpack(dweights, 1), tmem_layout))
@@ -419,22 +452,28 @@ def _fused_mask_partition(
                 # time step applied after the dot.
                 if quarter == 0 and k >= 1:
                     mbarrier.wait(w_free, (k - 1) & 1)
-                w_smem.slice(quarter * QUARTER, QUARTER, dim=1).store(
-                    float2.unpack(float2.pack(cb, 1) * decay, 1).to(w_smem.dtype)
-                )
-                # Each source's intra-chunk d(A·dt): the products before it in each later target row, summed directly.
-                product = float2.unpack(dweights, 1) * cb
-                preceding, _ = gl.associative_scan((gl.zeros_like(product), product), 1, exclusive_sum)
-                preceding = carry[:, None] + preceding
-                carry = carry + gl.sum(product, 1)
-                transposed.store(gl.where(targets[:, None] >= source[None, :], preceding, 0.0))
-                _cta_barrier()
-                by_column = transposed.load(column_layout)
-                per_block = gl.sum(gl.reshape(by_column, [num_warps, CHUNK // num_warps, QUARTER]), 1)
-                gl.store(
-                    dintra_ptr + block[:, None] * plane + sequence + quarter * QUARTER + block_column[None, :],
-                    per_block,
-                )
+                w = float2.unpack(float2.pack(cb, 1) * decay, 1).to(w_smem.dtype)
+                w_smem.slice(quarter * QUARTER, QUARTER, dim=1).store(w)
+                if STRICT:
+                    # The row side, r_k = Σ_{j<k} G_kj, on the rounded W the dx MMA's column sums read.
+                    carry = carry + gl.sum(float2.unpack(row_dt, 1) * w.to(gl.float32), 1)
+                else:
+                    # Each source's intra-chunk d(A·dt): the products before it in each later target row, summed
+                    # directly.
+                    product = float2.unpack(dweights, 1) * cb
+                    preceding, _ = gl.associative_scan((gl.zeros_like(product), product), 1, exclusive_sum)
+                    preceding = carry[:, None] + preceding
+                    carry = carry + gl.sum(product, 1)
+                    transposed.store(gl.where(targets[:, None] >= source[None, :], preceding, 0.0))
+                    _cta_barrier()
+                    by_column = transposed.load(column_layout)
+                    per_block = gl.sum(gl.reshape(by_column, [num_warps, CHUNK // num_warps, QUARTER]), 1)
+                    gl.store(
+                        dintra_ptr + block[:, None] * plane + sequence + quarter * QUARTER + block_column[None, :],
+                        per_block,
+                    )
+            if STRICT:
+                gl.store(dintra_ptr + plane + sequence + targets, -carry)
             fence_async_shared()
             _cta_barrier()
             mbarrier.arrive(w_ready)
@@ -455,12 +494,14 @@ def _fused_dx_dcb_kernel(
     groups, batches, tiles,
     HAS_D: gl.constexpr, HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr,
     STATE: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr, W_LAYOUT: gl.constexpr,
-    EPILOGUE_REGS: gl.constexpr, WORKER_REGS: gl.constexpr, num_warps: gl.constexpr,
+    EPILOGUE_REGS: gl.constexpr, WORKER_REGS: gl.constexpr, STRICT: gl.constexpr, num_warps: gl.constexpr,
 ):  # fmt: skip
     """Per (chunk, group) tile, persistent: C·Bᵀ once into tensor memory; per head and 32-source quarter dy·xᵀ, the
     masked dCB summed over the heads, each source's intra-chunk ``d(A·dt)`` sums per 32-row target block, and
     Wᵀ = (C·Bᵀ∘decay)ᵀ in shared memory; per head dx = (Wᵀ·dy + to_end∘(B·dSᵀ))·dt + D·dy and its time-step and
-    ``dD`` partials. Warp roles: the mask group (default), the dx epilogue, the MMA warp and the TMA warp."""
+    ``dD`` partials. Warp roles: the mask group (default), the dx epilogue, the MMA warp and the TMA warp. ``STRICT``
+    takes the intra sums by the strict-sum identity R_k - R_{k+1} = r_k - c_k instead, G = dy·xᵀ∘dt∘W off W's diagonal:
+    the column sums c (planes[0]) from the dx MMA's Wᵀ·dy in the epilogue, the row sums -r (planes[1]) in the mask."""
     gl.static_assert(QUARTER == 32, "one column per lane")
     QUARTERS: gl.constexpr = CHUNK // QUARTER
     pid = gl.program_id(0)
@@ -510,13 +551,13 @@ def _fused_dx_dcb_kernel(
             (_fused_mask_partition, (
                 cb_tmem, g_tmem, dcb_tmem, w_smem, transposed, vec_bufs, within_bufs, stage_ready, cb_ready, cb_free,
                 g_ready, g_free, w_ready, w_free, between_ptr, dcb_ptr, dintra_ptr, tiles, groups, chunks, heads,
-                batches, pid, nprog, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP,
+                batches, pid, nprog, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP, STRICT,
             )),
             (_fused_epilogue_partition, (
-                x_bufs, dy_bufs, vec_bufs, dxi_tmem, dxs_tmem, stage_ready, stage_free, dx_ready, dx_free, d_ptr,
-                dx_ptr, ddt_ptr, dstate_cumsum_ptr, dd_ptr, length, stride_dx_row, tiles, groups, chunks, heads, pid, nprog,
-                HAS_D,
-                HEADS_PER_GROUP, CHUNK, HEAD_DIM,
+                c_smem, b_smem, x_bufs, dy_bufs, vec_bufs, dxi_tmem, dxs_tmem, bc_ready, stage_ready, stage_free,
+                dx_ready, dx_free, d_ptr, dx_ptr, ddt_ptr, dstate_cumsum_ptr, dd_ptr, dintra_ptr, length,
+                stride_dx_row, tiles, groups, chunks, heads, pid, nprog, HAS_D, HEADS_PER_GROUP, CHUNK, HEAD_DIM,
+                STATE, STRICT,
             )),
             (_fused_mma_partition, (
                 c_smem, b_smem, x_bufs, dy_bufs, ds_bufs, w_smem, cb_tmem, g_tmem, dxi_tmem, dxs_tmem, bc_ready,
@@ -1176,12 +1217,15 @@ def group_dx_dcb(
     within: torch.Tensor,
     D: torch.Tensor | None,
     dx: torch.Tensor,
+    strict: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """Writes ``dx`` and returns the time step's gradient through ``dt·x`` and through the chunk state ``[batch, heads,
     padded]``, the per-(chunk, head) ``dD`` partials, ``dCB [batch, chunks, groups, chunk, chunk]`` summed over each
     group's heads in x's dtype and the intra-chunk ``d(A·dt)`` sums per 32-row target block ``[4, batch, heads,
     padded]``, fp32, from one persistent program per SM over (chunk, group) tiles that computes C·Bᵀ itself, where
-    :func:`uses_chunk_group` holds and the gradient walk gave the state gradients."""
+    :func:`uses_chunk_group` holds and the gradient walk gave the state gradients. ``strict`` (at least two heads per
+    group) returns in their place each step's column and negated row sums of the strict-sum identity, ``[2, batch,
+    heads, padded]``, whose sums over the steps before each step are its intra-chunk ``d(A·dt)``."""
     x, dy, B, C = tma_rows(x), tma_rows(dy), tma_rows(B), tma_rows(C)
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
@@ -1192,7 +1236,7 @@ def group_dx_dcb(
     dstate_cumsum = torch.empty_like(ddt_x)
     dd = torch.empty(batch, chunks, 1, heads, **fp32) if D is not None else None
     dcb = torch.empty(batch, chunks, groups, _CHUNK, _CHUNK, device=x.device, dtype=x.dtype)
-    dintra = torch.empty(_CHUNK // 32, batch, heads, padded, **fp32)
+    dintra = torch.empty(2 if strict else _CHUNK // 32, batch, heads, padded, **fp32)
     ds_block = (head_dim, state)
     tiles = batch * chunks * groups
     _fused_dx_dcb_kernel[(min(tiles, multiprocessor_count(x.device)),)](
@@ -1202,8 +1246,9 @@ def group_dx_dcb(
         _flat_descriptor(within, (_CHUNK, 8)), across, D, dx, ddt_x, dstate_cumsum, dd, dcb, dintra, length,
         dx.stride(1), chunks, heads, groups, batch, tiles, HAS_D=D is not None, HEADS_PER_GROUP=heads // groups,
         CHUNK=_CHUNK, HEAD_DIM=head_dim, STATE=state, QUARTER=_QUARTER, GROUP=8,
-        W_LAYOUT=shared_layout((_CHUNK, _CHUNK), x.dtype), EPILOGUE_REGS=_FUSED_EPILOGUE_REGS,
-        WORKER_REGS=_FUSED_WORKER_REGS, num_warps=_WARPS,
+        W_LAYOUT=shared_layout((_CHUNK, _CHUNK), x.dtype),
+        EPILOGUE_REGS=_STRICT_EPILOGUE_REGS if strict else _FUSED_EPILOGUE_REGS, WORKER_REGS=_FUSED_WORKER_REGS,
+        STRICT=strict, num_warps=_WARPS,
     )  # fmt: skip
     return ddt_x, dstate_cumsum, dd, dcb, dintra
 
