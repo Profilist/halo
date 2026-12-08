@@ -158,9 +158,9 @@ class _ConvScan(torch.autograd.Function):
             conv_bias,
             True,
             dprojected[..., inner : inner + channels],
-            conv_weight.dtype,
+            conv_weight.dtype if conv_bias is None or conv_bias.dtype == conv_weight.dtype else torch.float32,
         )
-        dconv_weight = dconv_weight.reshape(conv_weight.shape)
+        dconv_weight = dconv_weight.reshape(conv_weight.shape).to(conv_weight.dtype)
         dconv_bias = None if dconv_bias is None else dconv_bias.to(conv_bias.dtype)
         return dprojected, dconv_weight, dconv_bias, dA_log, dD, ddt_bias, None, None, None, None
 

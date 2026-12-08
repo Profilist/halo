@@ -27,11 +27,15 @@ CASES = (
 # Columns of the projection around the conv's: its rows are strided, as the mixer hands them over.
 _LEFT, _RIGHT = 64, 64
 # (width, bias, silu, batch, length, channels, left, right, dtype): Lightning's projection rows (the gate's 4,096
-# columns, the conv's 6,144, dt's 64) at its batch-max shape and on a long ragged row, and a half-precision row.
+# columns, the conv's 6,144, dt's 64) at its batch-max shape and on a long ragged row, a half-precision row, and
+# narrow convs over channels off a block on grids just wide enough for the Gluon backward's 8 channels a thread (the
+# cases above take its 2-channel kernel).
 LAYOUT_CASES = (
     (4, True, True, 6, 8192, 6144, 4096, 64, torch.bfloat16),
     (4, True, True, 1, 32767, 6144, 4096, 64, torch.bfloat16),
     (4, True, True, 2, 300, 1088, _LEFT, _RIGHT, torch.float16),
+    (2, True, True, 86, 512, 528, _LEFT, _RIGHT, torch.bfloat16),
+    (3, False, False, 41, 640, 1088, _LEFT, _RIGHT, torch.float16),
 )
 
 

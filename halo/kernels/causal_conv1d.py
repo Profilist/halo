@@ -616,6 +616,17 @@ def causal_conv1d_forward(
     )  # fmt: skip
 
 
+def _gluon_conv_backward(dout, x, weight, bias, silu, dx, partials, vec):
+    """The Gluon backward over :func:`causal_conv1d_backward`'s rows, ``vec`` channels a thread."""
+    batch, length, channels = x.shape
+    strips = partials.shape[0] // batch
+    _gluon_conv_bwd_kernel[(triton.cdiv(channels, vec * 32), strips, batch)](
+        x, weight, weight if bias is None else bias, dout, dx, partials, length, strips, channels, x.stride(1),
+        dout.stride(1), dx.stride(1), WIDTH=weight.shape[1], HAS_BIAS=bias is not None, SILU=silu, ROWS=_BWD_ROWS,
+        RING=_GLUON_BWD_RING, STEP=_GLUON_BWD_STEP, VEC=vec, num_warps=1,
+    )  # fmt: skip
+
+
 def causal_conv1d_backward(
     dout: torch.Tensor,
     x: torch.Tensor,
@@ -633,12 +644,7 @@ def causal_conv1d_backward(
     partials = torch.empty(batch * strips, width + 1, channels, device=x.device, dtype=torch.float32)
     if _uses_gluon(x, dout, dx):
         wide = triton.cdiv(channels, _GLUON_VEC * 32) * strips * batch >= _GLUON_BWD_PROGRAMS
-        vec = _GLUON_VEC if wide else _GLUON_BWD_NARROW_VEC
-        _gluon_conv_bwd_kernel[(triton.cdiv(channels, vec * 32), strips, batch)](
-            x, weight, weight if bias is None else bias, dout, dx, partials, length, strips, channels, x.stride(1),
-            dout.stride(1), dx.stride(1), WIDTH=width, HAS_BIAS=bias is not None, SILU=silu, ROWS=_BWD_ROWS,
-            RING=_GLUON_BWD_RING, STEP=_GLUON_BWD_STEP, VEC=vec, num_warps=1,
-        )  # fmt: skip
+        _gluon_conv_backward(dout, x, weight, bias, silu, dx, partials, _GLUON_VEC if wide else _GLUON_BWD_NARROW_VEC)
     else:
         _causal_conv1d_bwd_kernel[(triton.cdiv(channels, _BWD_BLOCK_C), strips, batch)](
             x, weight, bias, dout, dx, partials, length, strips, channels, x.stride(1), dout.stride(1), dx.stride(1),
@@ -652,11 +658,13 @@ def causal_conv1d_backward(
 def warm_causal_conv1d_backward(
     device: torch.device, dtype: torch.dtype, channels: int, width: int, has_bias: bool
 ) -> None:
-    """Compile both Gluon backward binaries of one conv, the narrow one short rows take and the wide one, on the
-    shortest row each takes, so no step compiles one. Rank-local."""
-    wide = triton.cdiv(_GLUON_BWD_PROGRAMS, triton.cdiv(channels, _GLUON_VEC * 32)) * _BWD_ROWS
+    """Compile both Gluon backward binaries of one conv with SiLU in ``dtype``, as the mixer runs it, on one row, so
+    no step compiles one; nothing where the Triton kernels run. Rank-local."""
+    x = torch.zeros(1, 1, channels, device=device, dtype=dtype)
+    if not _uses_gluon(x, x):
+        return
     weight = torch.zeros(channels, width, device=device, dtype=dtype)
     bias = torch.zeros(channels, device=device, dtype=dtype) if has_bias else None
-    for length in (1, wide):
-        x = torch.zeros(1, length, channels, device=device, dtype=dtype)
-        causal_conv1d_backward(x, x, weight, bias, True, torch.empty_like(x))
+    partials = torch.empty(1, width + 1, channels, device=device, dtype=torch.float32)
+    for vec in (_GLUON_VEC, _GLUON_BWD_NARROW_VEC):
+        _gluon_conv_backward(x, x, weight, bias, True, torch.empty_like(x), partials, vec)
