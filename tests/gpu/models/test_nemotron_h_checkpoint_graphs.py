@@ -6,8 +6,10 @@ refused call runs the eager checkpoint, and a cyclic collection due inside a cap
 HALO_GRAPHS_NO_RECOMPUTE the blocks replay their forward with grad and their backward instead, checkpointed or left
 unchecked as the recompute plan leaves them, bit for bit the eager unchecked forward's, reading FSDP2's kept
 parameters in place, at 1,024 and 4,096 tokens and over accumulated micro-batches, and copy neither their output nor
-their gradients into static buffers."""
+their gradients into static buffers. An eager run compared with a graphed one takes the graphed blocks' norm (the
+residual kernel from 1,024 tokens)."""
 
+import contextlib
 import functools
 import gc
 import os
@@ -28,6 +30,8 @@ from halo.distributed.fsdp import (
     mixed_precision_policy,
 )
 from halo.kernels import gpu_fallback
+from halo.models.checkpoint_graphs import DEFAULT_GRAPH_TOKENS
+from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.harness import gpu_test_main, record_check
@@ -97,8 +101,21 @@ def _layer_nodes(model) -> tuple[dict[int, str], list]:
     return nodes, handles
 
 
+def _graphed_norm(graphed: bool) -> contextlib.AbstractContextManager:
+    """An eager run's blocks taking the norm a graphed block takes at the default budget (the residual kernel from
+    1,024 tokens), so it computes what the graphed run it is compared with computes."""
+    if not graphed:
+        return contextlib.nullcontext()
+    return mock.patch.object(nemotron_h, "graph_tokens", lambda: DEFAULT_GRAPH_TOKENS)
+
+
 def _train(device: torch.device, graphs: bool, fsdp: bool) -> tuple[list, list, dict[int, str]]:
     """Losses and gradients of each step, and the layers' backward nodes in the last one."""
+    with _graphed_norm(not graphs):
+        return _train_steps(device, graphs, fsdp)
+
+
+def _train_steps(device: torch.device, graphs: bool, fsdp: bool) -> tuple[list, list, dict[int, str]]:
     if graphs:
         os.environ.pop(_KNOB, None)
     else:
@@ -153,7 +170,14 @@ def test_graphs_equal_eager_and_replay(device: torch.device, fsdp: bool) -> None
     log(f"  fsdp={fsdp}: {_STEPS} steps bit-identical, layers {nodes}")
 
 
-def _train_unchecked(
+def _train_unchecked(device: torch.device, *, graphed_norm: bool = False, **options) -> tuple[list, list, dict, list]:
+    """:func:`_train_unchecked_steps`; ``graphed_norm``: the blocks take a graphed block's norm with the checkpoint's
+    graphs off."""
+    with _graphed_norm(graphed_norm):
+        return _train_unchecked_steps(device, **options)
+
+
+def _train_unchecked_steps(
     device: torch.device,
     *,
     recompute_free: bool,
@@ -241,7 +265,14 @@ def test_recompute_free_graphs_equal_eager(
     assert micro_batches == 1 or eager_from == unchecked_from, "a checkpointed capture between micro-batches"
     options = {"fsdp": fsdp, "length": length, "micro_batches": micro_batches}
     runs = [
-        _train_unchecked(device, recompute_free=False, unchecked_from=eager_from, checkpoint_graphs=False, **options),
+        _train_unchecked(
+            device,
+            recompute_free=False,
+            unchecked_from=eager_from,
+            checkpoint_graphs=False,
+            graphed_norm=checkpoint_graphs,
+            **options,
+        ),
         _train_unchecked(
             device, recompute_free=True, unchecked_from=unchecked_from, checkpoint_graphs=checkpoint_graphs, **options
         ),
