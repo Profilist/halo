@@ -33,7 +33,8 @@ def patched(monkeypatch):
 
 
 class _RecordingMul:
-    """Stands in for Liger's Triton ``element_mul_kernel``: records each launch and scales its rows."""
+    """Stands in for Liger's Triton ``element_mul_kernel``: records each launch and scales what it covers, ``n_cols``
+    elements from ``x`` at each program's row stride."""
 
     def __init__(self):
         self.launches = []
@@ -41,7 +42,7 @@ class _RecordingMul:
     def __getitem__(self, grid):
         def launch(x, stride, scale, n_cols, **meta):
             self.launches.append((grid[0], stride, n_cols, meta["BLOCK_SIZE"], meta["num_warps"]))
-            x.mul_(scale)
+            x.as_strided((grid[0], n_cols), (stride, 1)).mul_(scale)
 
         return launch
 
@@ -63,6 +64,24 @@ def test_backward_scales_with_liger_kernel_and_no_host_tensor(patched, monkeypat
     assert mul.launches == [(3, 4, 4, 4, 32), (5, 4, 4, 4, 32), (5, 1, 1, 4, 32)]
     assert (out[0] == 0.5 * grad_output).all() and (out[1] == 0.25 * grad_output).all()
     assert (out[2] == 2.0 * grad_output).all()
+
+
+def test_large_contiguous_gradients_scale_as_flat_runs(patched, monkeypatch):
+    # Whole runs of _FLAT_SCALE_COLUMNS elements, then the remainder in one program, at the widest block Liger allows;
+    # a row-strided gradient keeps the launch over its own rows.
+    mul = _RecordingMul()
+    monkeypatch.setattr(liger_flce_ops, "element_mul_kernel", mul)
+    columns = cross_entropy._FLAT_SCALE_COLUMNS
+    block = min(liger_flce_ops.MAX_FUSED_SIZE, columns)
+    grad_input = torch.full((2 * columns // 64 + 1, 64), 0.5)
+    grad_weight = torch.full((columns // 32, 128), 0.25)[:, :64]
+    out = liger_flce_ops.fused_linear_cross_entropy_backward(torch.tensor(0.5), grad_input, grad_weight, None)
+    assert mul.launches == [
+        (2, columns, columns, block, 32),
+        (1, 64, 64, block, 32),
+        (columns // 32, 128, 64, 64, 32),
+    ]
+    assert (out[0] == 0.25).all() and (out[1] == 0.125).all()
 
 
 def test_liger_backward_reaches_the_replacement(patched):
