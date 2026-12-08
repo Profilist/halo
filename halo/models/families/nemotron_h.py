@@ -15,6 +15,7 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fp32_matmul import warm_replayed_linear_fp32_columns
@@ -69,6 +70,10 @@ MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1
 MLP_MXFP8_PROJECTIONS = env_flag("HALO_MLP_MXFP8_PROJECTIONS", False)
 ATTENTION_MXFP8_PROJECTIONS = env_flag("HALO_ATTENTION_MXFP8_PROJECTIONS", False)
 _DENSE_MXFP8_MIN_TOKENS = 4096
+# Attention's Q, K and V as one bf16 product over their stacked weights where they are not on MXFP8: K and V, 256
+# columns each at Lightning's two KV heads, fill few of the GPU's SMs alone, and their input gradients sum into Q's in
+# two more passes. Not bit for bit with three products, so off by default; 1 turns it on.
+ATTENTION_FUSED_QKV = env_flag("HALO_ATTENTION_FUSED_QKV", False)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
@@ -672,9 +677,19 @@ def _patch_mlp() -> None:
     patch_layer_forward(mlp_cls, forward)
 
 
+def _takes_fused_qkv(qkv: tuple[nn.Module, ...], hidden_states: torch.Tensor) -> bool:
+    """Whether attention's Q, K and V take one bf16 product under ``HALO_ATTENTION_FUSED_QKV``: plain projections of
+    whole weights (a TP shard's DTensor keeps three). It reads only the layer and the input, so a recompute multiplies as
+    its first pass did."""
+    return ATTENTION_FUSED_QKV and all(
+        is_plain_projection(linear, hidden_states) and not isinstance(linear.weight, DTensor) for linear in qkv
+    )
+
+
 def _patch_attention() -> None:
-    """Attention's Q, K and V as one product over their stacked weights, and its output projection, on MXFP8 under
-    ``HALO_ATTENTION_MXFP8_PROJECTIONS``; the parameters stay three, each taking its slice of the stacked gradient."""
+    """Attention's Q, K and V as one product over their stacked weights, on MXFP8 with its output projection under
+    ``HALO_ATTENTION_MXFP8_PROJECTIONS``, else in bf16 under ``HALO_ATTENTION_FUSED_QKV``; the parameters stay three,
+    each taking its slice of the stacked gradient."""
     attention_cls = nemotron_modeling.NemotronHAttention
     stock = attention_cls.forward
 
@@ -682,11 +697,14 @@ def _patch_attention() -> None:
     def forward(self, hidden_states, attention_mask=None, cache=None, **kwargs):
         qkv = (self.q_proj, self.k_proj, self.v_proj)
         # Training only: a cache, under either name, takes upstream's forward.
-        on = ATTENTION_MXFP8_PROJECTIONS and cache is None and kwargs.get("past_key_values") is None
-        kernels = _mxfp8_kernels(on, hidden_states, _DENSE_MXFP8_MIN_TOKENS, *qkv, self.o_proj)
-        if kernels is None:
+        training = cache is None and kwargs.get("past_key_values") is None
+        kernels = _mxfp8_kernels(
+            ATTENTION_MXFP8_PROJECTIONS and training, hidden_states, _DENSE_MXFP8_MIN_TOKENS, *qkv, self.o_proj
+        )
+        if kernels is None and not (training and _takes_fused_qkv(qkv, hidden_states)):
             return stock(self, hidden_states, attention_mask=attention_mask, cache=cache, **kwargs)
-        stacked = kernels.product(hidden_states, torch.cat([linear.weight for linear in qkv]))
+        product = F.linear if kernels is None else kernels.product
+        stacked = product(hidden_states, torch.cat([linear.weight for linear in qkv]))
         heads = (*hidden_states.shape[:-1], -1, self.head_dim)
         query, key, value = (
             part.view(heads).transpose(1, 2) for part in stacked.split([linear.out_features for linear in qkv], -1)
