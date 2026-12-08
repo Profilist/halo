@@ -153,8 +153,10 @@ def test_the_weight_gradient_window_stays_shut_in_a_captured_backward(monkeypatc
     monkeypatch.setattr(dispatcher_mod, "EP_OVERLAP_MIN_TOKENS", 4)
     monkeypatch.setattr(dispatcher_mod, "open_weight_grad_window", lambda: opened.append(True))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    backend = SimpleNamespace(combine_backward=lambda grad, handle: grad)
-    ctx = SimpleNamespace(dispatcher=SimpleNamespace(backend=backend), handle=None, input_dtype=torch.float32)
+    backend = SimpleNamespace(combine_backward=lambda grad, handle, mxfp8=False: grad)
+    ctx = SimpleNamespace(
+        dispatcher=SimpleNamespace(backend=backend), handle=None, input_dtype=torch.float32, mxfp8_gradient=False
+    )
     dispatcher_mod._combine_backward(ctx, torch.zeros(8, 2))
     assert opened == ([] if capturing else [True])
 

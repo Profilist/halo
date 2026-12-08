@@ -32,7 +32,7 @@ class LoopbackBackend(DeepEPBackend):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest=None) -> None:
         pass
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False, keep_mxfp8=False):
         handle = f"handle{len(self._log)}"
         self._log.append(("dispatch_forward", self._d, handle))
         counts = tuple(torch.bincount(topk_idx[topk_idx >= 0], minlength=self._d.num_experts).tolist())
