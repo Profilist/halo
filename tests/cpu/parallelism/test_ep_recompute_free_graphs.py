@@ -1,7 +1,7 @@
 """MoE blocks replayed as recompute-free CUDA graphs (``HALO_GRAPHS_NO_RECOMPUTE``): a layer running collectives
 captures without recompute exactly where the knob says, and its forward with grad, which no recompute scope frames,
 dispatches with the receive counts on the device inside the graph forward's context at the short capacity only,
-as a reentrant first pass does, and with them on the host outside it."""
+as a reentrant first pass does, and with them on the host outside it, on an SM100/SM103 GPU only."""
 
 import contextlib
 import functools
@@ -37,6 +37,28 @@ def test_a_graph_forward_dispatches_sync_free_at_the_short_capacity(monkeypatch)
     with pytest.raises(RuntimeError), EPMoELayerBase._graph_forward(layer):
         raise RuntimeError("capture")
     assert not layer._in_graph_forward, "a forward that raised left the flag on"
+
+
+@pytest.mark.parametrize("capability, stays", [((10, 0), True), ((10, 3), True), ((9, 0), False)])
+def test_only_an_sm100_gpu_keeps_the_receive_counts_on_the_device(monkeypatch, capability, stays):
+    """Off SM100/SM103 torch's grouped path would save every slot of the worst-case receive, which the recompute-free
+    graphs hold for the step: 38 GiB on an 80 GB H100 at 2,048 Lightning tokens."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    layer = SimpleNamespace(
+        _CHECKPOINT_GRAPHS=True,
+        ep_size=8,
+        dispatcher=SimpleNamespace(supports_sync_free=True, spans_domains=False),
+        _use_grouped_mm=True,
+        expert_tp_size=1,
+        ep_config=SimpleNamespace(experts_fsdp_managed=False),
+        _lowp=None,
+    )
+    ep_layer._supports_worst_case_receive.cache_clear()
+    try:
+        assert EPMoELayerBase._dispatch_stays_on_device(layer) is stays
+    finally:
+        ep_layer._supports_worst_case_receive.cache_clear()
 
 
 @pytest.mark.parametrize("recompute_free, forward", [(True, True), (False, True), (True, False)])
