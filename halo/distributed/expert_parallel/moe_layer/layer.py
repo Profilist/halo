@@ -49,6 +49,10 @@ _SHARED_OVERLAP = env_optional_flag("HALO_EP_SHARED_OVERLAP")
 # Where an overlapped shared expert runs: on the current stream under the combine's transfer, its backward under the
 # dispatch of the output gradient (on), or on a side stream beside the dispatch (0). One side stream per device.
 _SHARED_UNDER_COMBINE = env_flag("HALO_EP_SHARED_UNDER_COMBINE", True)
+# Where the in-backward hooks would average the router and replicated parameters (one EP group per rank block),
+# FSDP2 shards and reduce-scatters them with their block instead, so each rank steps an eighth of them at ep8 (on).
+# The same average in another summation order. 0 keeps them whole on every rank, averaged by the hooks.
+EP_FSDP_REPLICATED = env_flag("HALO_EP_FSDP_REPLICATED", True)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 # Layer classes whose blocks were kept off their graphs by calls differing across ranks, logged once each.
 _graph_divergence_logged: set[str] = set()
@@ -465,16 +469,18 @@ class EPMoELayerBase(
 
     def collective_graph_hooks(self) -> CollectiveGraphHooks | None:
         """How this layer's block replays its reentrant checkpoint as CUDA graphs (``HALO_EP_CHECKPOINT_GRAPHS``), or
-        None where it cannot: without a sync-free dispatch, or with its experts sharded by FSDP2. Every parameter of an
-        EP layer is left out of FSDP2, so the graphs read them in place."""
+        None where it cannot: without a sync-free dispatch, or with its experts sharded by FSDP2. The graphs read in
+        place the parameters FSDP2 leaves out, whose storage stays put; the ones it shards go through its kept storage
+        or a static copy, as the block's norm does."""
         if not (EP_CHECKPOINT_GRAPHS and EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device()):
             return None
+        sharded = {id(param) for _, param in self.named_dp_averaged_params()} if self._replicated_in_fsdp else set()
         return CollectiveGraphHooks(
             agree=self._agree_on_capture,
             prepare=self._agree_graph_call,
             state=self._graph_mutated_state,
             scope=RecomputeScope,
-            pinned=frozenset(id(param) for param in self.parameters()),
+            pinned=frozenset(id(param) for param in self.parameters() if id(param) not in sharded),
             forward=self._graph_forward if EP_GRAPHS_NO_RECOMPUTE else None,
         )
 
@@ -486,6 +492,30 @@ class EPMoELayerBase(
             yield
         finally:
             self._in_graph_forward = False
+
+    def supports_fsdp_replicated_sync(self) -> bool:
+        """Whether FSDP2 may shard and reduce the router and replicated parameters in place of the in-backward hooks
+        (``HALO_EP_FSDP_REPLICATED``): where the hooks run, without expert TP or expert adapters, with a bf16 router (an
+        fp32 one would take a group of its own) and the shared expert on the current stream, as FSDP2's reduce-scatter
+        waits for no side stream's weight gradients."""
+        cfg = self.ep_config
+        side_stream = _SHARED_OVERLAP is not False and not _SHARED_UNDER_COMBINE
+        return (
+            EP_FSDP_REPLICATED
+            and cfg.uses_backward_grad_hooks
+            and cfg.expert_tp_size == 1
+            and not cfg.expert_lora
+            and not cfg.fp32_router
+            and not side_stream
+        )
+
+    def adopt_fsdp_replicated_sync(self) -> None:
+        """FSDP2 shards and reduces the router and replicated parameters from now on: their hooks go, none return,
+        and the CUDA graphs stop reading them in place."""
+        for handle in self._grad_sync_hooks:
+            handle.remove()
+        self._grad_sync_hooks.clear()
+        self._replicated_in_fsdp = True
 
     def checkpoint_graph_refusal(self) -> str | None:
         """Why a call of this layer's block runs its eager checkpoint, or None: state a graph would bake in."""
@@ -594,6 +624,11 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
 # quantizes) and the gradient hooks' fused take compile in the load-time warm-up rather than at step 1's first dispatch.
 # 0 leaves them to the first forward.
 WARM_EP_AT_LOAD = env_flag("HALO_EP_WARM_AT_LOAD", True)
+
+
+def uses_fsdp_replicated_sync(model: nn.Module) -> bool:
+    """Whether FSDP2 shards the EP layers' router and replicated parameters (``adopt_fsdp_replicated_sync``)."""
+    return any(layer._replicated_in_fsdp for _, layer in named_ep_layers(model))
 
 
 def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None) -> None:

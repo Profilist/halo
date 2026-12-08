@@ -162,6 +162,19 @@ def test_a_saved_fingerprint_missing_a_key_mismatches(subtests):
             assert live.mismatches(saved) == [f"{key}: saved='<absent>' current={live.to_dict()[key]!r}"]
 
 
+def test_sharded_ep_router_moments_are_another_layout():
+    """``HALO_EP_FSDP_REPLICATED``: the router and shared expert moments are shards, not whole copies, so either side
+    mismatches the other; a meta written without the field reads as the whole copies it holds."""
+    optimizer = _sgd(_TinyModel())
+    whole = _live_fp(optimizer)
+    sharded = OptimizerStateFingerprint.capture(_StubParallelismConfig(), optimizer, 1, ep_replicated_sharded=True)
+    assert "ep_replicated_sharded" not in whole.to_dict()
+    assert not whole.mismatches(whole.to_dict())
+    assert not sharded.mismatches(sharded.to_dict())
+    assert sharded.mismatches(whole.to_dict()) == ["ep_replicated_sharded: saved=False current=True"]
+    assert whole.mismatches(sharded.to_dict()) == ["ep_replicated_sharded: saved=True current=False"]
+
+
 def test_a_saved_field_the_live_run_lacks_mismatches():
     live = _live_fp(_sgd(_TinyModel()))
     assert live.mismatches({**live.to_dict(), "future_field": 123}) == ["future_field: saved=123 current='<absent>'"]

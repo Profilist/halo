@@ -17,6 +17,7 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.mtp.head import frozen_trunk_params
+from halo.optimizers.registry import optim_name
 from halo.runtime.collectives import nccl_safe_broadcast
 from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.ranks import is_global_main_process
@@ -131,7 +132,17 @@ class ModeSetupMixin:
             not self._accelerate_manages_wrap and config.needs_ep_layers and self._ep_layers()
         ):
             self._install_ep_clip()
+            ep_layers = self._ep_layers()
+            # Not under Muon, which orthogonalizes each rank's shard of a matrix rather than the whole matrix.
+            self._replicated_ep_params_in_fsdp = (
+                bool(ep_layers)
+                and optim_name(self.args.optim) != "muon"
+                and all(layer.supports_fsdp_replicated_sync() for layer in ep_layers)
+            )
             self._apply_ep_fsdp2()
+            self._replicated_ep_params_in_fsdp &= self._fsdp_wrapped
+            for layer in ep_layers if self._replicated_ep_params_in_fsdp else ():
+                layer.adopt_fsdp_replicated_sync()
             mode = "EP"
         elif self._accelerate_manages_wrap:
             reject_ep_layers_under_accelerate(self._ep_layers())
@@ -331,6 +342,9 @@ class ModeSetupMixin:
         if self.parallelism_config.experts_fsdp_managed:
             ep_modules = []
         ep_params = [p for module in ep_modules for p in module.parameters()]
+        if getattr(self, "_replicated_ep_params_in_fsdp", False):
+            sharded = {id(p) for module in ep_modules for _, p in module.named_dp_averaged_params()}
+            ep_params = [p for p in ep_params if id(p) not in sharded]
         params = ep_params + self._dtype_excluded_params() + frozen_trunk_params(self.model)
         return list({id(p): p for p in params}.values())
 

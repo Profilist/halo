@@ -64,6 +64,9 @@ class _StubEPLayer(StubEPLayerBase):
             experts_fsdp_managed=managed,
             sweep_reduces_across_replicas=False,
             uses_backward_grad_hooks=not managed,
+            expert_tp_size=1,
+            expert_lora=False,
+            fp32_router=False,
         )
         self.gate = nn.Linear(H, E, bias=False)  # The base's default _ROUTER_ATTR.
         self.gate_proj = nn.Parameter(torch.randn(E, H, M))

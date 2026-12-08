@@ -281,7 +281,16 @@ What an EP run has to plan around:
 Hybrid sync, with one EP group:
 
 - **Non-EP parameters** reduce-scatter through FSDP2's `fully_shard` over the DP world; EP modules
-  sit in `ignored_params`.
+  sit in `ignored_params`. Under `HALO_EP_FSDP_REPLICATED` (on), the router and replicated parameters join their
+  block's shard group instead, where the hooks below would run. That needs one EP group in EP-only mode, no expert TP
+  or expert adapters, a bf16 router, the shared expert on the current stream (FSDP2's reduce-scatter waits for no side
+  stream) and an optimizer other than Muon (which orthogonalizes each rank's shard of a matrix). The optimizer
+  fingerprint records the layout (`ep_replicated_sharded`), so a resume across it warm-restarts or refuses as a
+  topology change does. Each rank then steps an eighth of them at ep8, and the reduce-scatter takes the hooks' all-reduce's
+  place: the same average in another summation order. The trainer decides once at the wrap
+  (`supports_fsdp_replicated_sync`). Each layer then drops their hooks and takes none again
+  (`adopt_fsdp_replicated_sync`), and its CUDA graphs read them through FSDP2's kept storage or a static copy rather
+  than in place.
 - **Router and replicated parameters** (`register_post_accumulate_grad_hook`,
   `halo/distributed/expert_parallel/moe_layer/grad_sync.py`): computed on the local batch before
   all-to-all, then `all_reduce(SUM) / world_size` without blocking (`reduce_grad_after_backward`,
