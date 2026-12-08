@@ -16,6 +16,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
+from halo.env import env_flag
 from halo.kernels.mamba2_chunk_group import (
     group_dc_db,
     group_dx_dcb,
@@ -45,6 +46,11 @@ _DECAY_GROUP = 8
 # pay: fewer leave the GPU idle between the bands' launches.
 _NARROWEST_BAND = 32
 _BANDED_PROGRAMS = 256
+# The fused dx and dCB kernel takes each step's intra-chunk d(A·dt) by the strict-sum identity, not by direct sums.
+_STRICT_SUM = env_flag("HALO_MAMBA2_STRICT_SUM", False)
+# A step's A·dt under which the exponential flushes every decay across the step to zero, e^-87 being about fp32's
+# smallest normal: the direct sums of its d(A·dt) are exactly zero there.
+_DECAY_UNDERFLOW = tl.constexpr(-87.0)
 
 
 class _Tiles(NamedTuple):
@@ -1014,10 +1020,12 @@ def _time_step_bwd_kernel(
     BLOCK_H: tl.constexpr,
     ROW_TILES: tl.constexpr,
     TILE_ROWS: tl.constexpr,
+    STRICT: tl.constexpr,
 ):
     """Gathers ``d(A·dt)`` per step, each term summed where its decays depend on the step, then the raw time step's
     gradient through the clamp and softplus, and this chunk's parts of ``dA`` (of ``dA_log = dA·A`` where ``LOG_A``)
-    and ``d dt_bias``."""
+    and ``d dt_bias``. ``STRICT`` reads the intra-chunk term as the ``ROW_TILES`` planes of the strict-sum identity,
+    whose sums over the earlier steps it is."""
     chunk, batch, head_block = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
     local = tl.arange(0, CHUNK)
     steps = chunk * CHUNK + local
@@ -1028,10 +1036,18 @@ def _time_step_bwd_kernel(
     plane = tl.num_programs(1).to(tl.int64) * heads * padded
     mask = in_head[None, :]
     dcumsum = tl.zeros((CHUNK, BLOCK_H), dtype=tl.float32)
-    # A tile of target rows adds to steps up to its last row only, and its plane holds nothing past them.
-    for row_tile in range(0, ROW_TILES):
-        within = mask & (local < (row_tile + 1) * TILE_ROWS)[:, None]
-        dcumsum += tl.load(dintra_ptr + row_tile * plane + offset, mask=within, other=0.0)
+    if STRICT:
+        # One step behind, as the sums run over the earlier steps; zero where the step's own decay underflows.
+        for row_tile in range(0, ROW_TILES):
+            dcumsum += tl.load(dintra_ptr + row_tile * plane + offset - 1, mask=mask & (local[:, None] > 0), other=0.0)
+        rate = _decay_rate(tl.load(a_ptr + heads_, mask=in_head, other=0.0), LOG_A)[None, :]
+        increment = tl.load(dt_ptr + offset, mask=mask, other=0.0) * rate
+        dcumsum = tl.where(increment < _DECAY_UNDERFLOW, 0.0, tl.cumsum(dcumsum, axis=0))
+    else:
+        # A tile of target rows adds to steps up to its last row only, and its plane holds nothing past them.
+        for row_tile in range(0, ROW_TILES):
+            within = mask & (local < (row_tile + 1) * TILE_ROWS)[:, None]
+            dcumsum += tl.load(dintra_ptr + row_tile * plane + offset, mask=within, other=0.0)
     dout = tl.load(dout_cumsum_ptr + offset, mask=mask, other=0.0)
     # Each step's chunk-state share sums over the steps before it, read one step behind rather than subtracted.
     dstate_before = tl.load(dstate_cumsum_ptr + offset - 1, mask=mask & (local[:, None] > 0), other=0.0)
@@ -1288,9 +1304,11 @@ def chunk_scan_backward(
     dx, ddt_raw, dB, dC = gradients
     decays = (scan.into_block, scan.out_of_block, scan.across_blocks, scan.within_block)
     # The gradient walk stores the state gradients in dy's dtype, which autograd makes y's and so x's.
+    strict = False
     if walks and uses_chunk_group(x, B, chunk):
+        strict = _STRICT_SUM and heads_per_group > 1
         ddt_x, dstate_cumsum, dd, dcb, dintra = group_dx_dcb(
-            x, B, C, dy, dstates, scan.dt, scan.to_end, *decays, D, dx
+            x, B, C, dy, dstates, scan.dt, scan.to_end, *decays, D, dx, strict
         )
     else:
         if scan.cb is None:
@@ -1343,7 +1361,7 @@ def chunk_scan_backward(
         dt_raw, dt_bias, A, scan.dt, ddt_x, dstate_cumsum, dout_cumsum, dintra, dlast.sum(-1), ddt_raw, da, dbias,
         length, chunks, heads, dt_raw.stride(1), ddt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]),
         HAS_BIAS=dt_bias is not None, SOFTPLUS=softplus, LOG_A=log_a, CHUNK=chunk, BLOCK_H=block_h,
-        ROW_TILES=dintra.shape[0], TILE_ROWS=chunk // dintra.shape[0], num_warps=4,
+        ROW_TILES=dintra.shape[0], TILE_ROWS=chunk // dintra.shape[0], STRICT=strict, num_warps=4,
     )  # fmt: skip
     dD = None if D is None else dd.sum((0, 1, 2)).to(D.dtype)
     ddt_bias = None if dt_bias is None else dbias.sum((0, 1)).to(dt_bias.dtype)

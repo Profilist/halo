@@ -4,7 +4,8 @@ geometries, at states other than 128 on the Triton kernels, on ragged lengths, w
 under decays whose prefix sums dwarf their segment sums; repeat calls bit-identical and finite; the load-time warm-up
 compiling every kernel a short and a banded row take; the Nemotron-H dispatch taking the kernel for bf16 and the fp32
 body for fp32; and a scoped checkpoint's recompute replaying the first pass's output to the same gradients; on
-Blackwell each Gluon kernel against the Triton kernels it stands in for, the others held on one side."""
+Blackwell each Gluon kernel against the Triton kernels it stands in for, the others held on one side, and the fused
+backward's strict-sum intra sums against fp64 and against its direct sums."""
 
 import contextlib
 import functools
@@ -60,6 +61,14 @@ _DECAY_TABLES = (
     "within_block",
 )
 _DECAYS = {"burst24": (2.0**24, 0.5), "burst30": (2.0**30, 32.0), "strong": (30.0, 30.0)}
+# Single steps inside a chunk, their inputs nonzero, at one A for every head: (A, {chunk step: its decay A·dt}). The
+# 2^24 bursts zero every decay across them; -40 and -80 leave those decays tiny but above the exponential's underflow.
+_STEEP = {
+    "burst24-mid": (-1.0, {37: -(2.0**24), 101: -(2.0**24)}),
+    "burst24-mid-A0.02": (-0.02, {64: -(2.0**24)}),
+    "steep-A12": (-12.0, {50: -40.0, 90: -80.0}),
+    "steep-A0.02": (-0.02, {50: -40.0, 90: -80.0}),
+}
 # The gradients whose decay sums read the entering states unrounded.
 _DECAY_GRADIENTS = ("dt", "A", "dt_bias")
 # The scan's gates of the Gluon kernels that read the walks' states: off, the Triton output, dx, dCB, dC and dB run.
@@ -76,7 +85,9 @@ def _adversarial_steps(batch, length, heads, chunk, decays, generator, device):
     return torch.where(steps > 20, steps, torch.log(torch.expm1(steps))), opens
 
 
-def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torch.bfloat16, bare=False, decays=None):
+def _inputs(
+    batch, length, geometry, chunk, *, initial: bool, device, dtype=torch.bfloat16, bare=False, decays=None, steep=None
+):
     heads, head_dim, groups, state = geometry
     generator = torch.Generator(device=device).manual_seed(_SEED + length)
 
@@ -104,7 +115,20 @@ def _inputs(batch, length, geometry, chunk, *, initial: bool, device, dtype=torc
             dt_bias=None,
             hidden_states=inputs["hidden_states"].masked_fill(opens[..., None], 0.0),
         )
+    if steep is not None:
+        rate, decays_at = _STEEP[steep]
+        local = torch.arange(length, device=device)[None, :, None] % chunk
+        dt = torch.nn.functional.softplus(inputs["dt"].double())
+        for step, decay in decays_at.items():
+            dt = torch.where(local == step, decay / rate, dt)
+        raw = torch.where(dt > 20, dt, torch.log(torch.expm1(dt)))
+        inputs.update(dt=raw.to(dtype), A=torch.full((heads,), rate, device=device), dt_bias=None)
     return inputs
+
+
+def _strict(enabled=True):
+    """The patch that takes the fused backward's intra-chunk sums by the strict-sum identity (or not)."""
+    return (patch.object(mamba2_scan, "_STRICT_SUM", enabled),)
 
 
 def _never(*arguments):
@@ -144,11 +168,13 @@ def _kernel(hidden_states, dt, A, B, C, D, dt_bias, initial_states, chunk, softp
 
 
 def test_the_kernel_matches_fp64(
-    device, geometry, batch, length, chunk, initial: bool, dtype=torch.bfloat16, bare=False, decays=None, **options
-) -> None:
+    device, geometry, batch, length, chunk, initial: bool, dtype=torch.bfloat16, bare=False, decays=None, steep=None,
+    strict=False, **options,
+) -> None:  # fmt: skip
     inputs = _inputs(
-        batch, length, geometry, chunk, initial=initial, device=device, dtype=dtype, bare=bare, decays=decays
-    )
+        batch, length, geometry, chunk, initial=initial, device=device, dtype=dtype, bare=bare, decays=decays,
+        steep=steep,
+    )  # fmt: skip
     generator = torch.Generator(device=device).manual_seed(_SEED + 1)
     weights = torch.randn(*inputs["hidden_states"].shape, generator=generator, device=device, dtype=torch.float64)
     final_weights = None
@@ -156,7 +182,7 @@ def test_the_kernel_matches_fp64(
         final_weights = torch.randn(
             *inputs["initial_states"].shape, generator=generator, device=device, dtype=torch.float64
         )
-    output, final, grads = _run(_kernel, inputs, weights, final_weights, chunk, **options)
+    output, final, grads = _run(_kernel, inputs, weights, final_weights, chunk, backward=_strict(strict), **options)
     ref_output, ref_final, ref_grads = _run(mamba2_scan_reference, inputs, weights, final_weights, chunk, **options)
     assert output.dtype == inputs["hidden_states"].dtype and final.dtype == torch.float32
     errors = {"output": fro_rel_err(output, ref_output), "final": fro_rel_err(final, ref_final)}
@@ -167,14 +193,14 @@ def test_the_kernel_matches_fp64(
         assert error <= bound, f"{name}: rel-L2 {error:.3e} > {bound}"
 
 
-def test_repeat_calls_are_identical(device, geometry, batch, length) -> None:
+def test_repeat_calls_are_identical(device, geometry, batch, length, strict=False) -> None:
     """A race in a kernel shows as a call that differs from the first, or a NaN, as no kernel reads an atomic."""
     inputs = _inputs(batch, length, geometry, 128, initial=False, device=device)
     weights = torch.randn_like(inputs["hidden_states"], dtype=torch.float64)
-    first_output, _, first_grads = _run(_kernel, inputs, weights, None, 128)
+    first_output, _, first_grads = _run(_kernel, inputs, weights, None, 128, backward=_strict(strict))
     assert first_output.isfinite().all() and all(grad.isfinite().all() for grad in first_grads.values())
     for _ in range(_REPEATS):
-        output, _, grads = _run(_kernel, inputs, weights, None, 128)
+        output, _, grads = _run(_kernel, inputs, weights, None, 128, backward=_strict(strict))
         assert torch.equal(output, first_output), "the output changed between identical calls"
         for name, grad in grads.items():
             assert torch.equal(grad, first_grads[name]), f"d{name} changed between identical calls"
@@ -398,7 +424,7 @@ def test_the_fused_backward_keeps_its_gradients(
         assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
 
 
-def test_the_fused_backward_takes_any_grid(device) -> None:
+def test_the_fused_backward_takes_any_grid(device, strict=False) -> None:
     """The fused backward's persistent programs give the same bits however many of them share the tiles: one program
     walking every tile, a few wrapping each barrier's phase many times, or one per SM. A missed wait between its warp
     roles, or a ring slot reused early, shows as a difference between grids."""
@@ -410,11 +436,49 @@ def test_the_fused_backward_takes_any_grid(device) -> None:
     runs = []
     for programs in (1, 3, 7, torch.cuda.get_device_properties(device).multi_processor_count):
         with patch.object(mamba2_chunk_group, "multiprocessor_count", lambda _, programs=programs: programs):
-            runs.append(_run(_kernel, inputs, weights, final_weights, 128))
+            runs.append(_run(_kernel, inputs, weights, final_weights, 128, backward=_strict(strict)))
     (_, _, first), *rest = runs
     for _, _, grads in rest:
         for name, grad in grads.items():
             assert torch.equal(grad, first[name]), f"d{name} depends on the fused backward's grid"
+
+
+def test_the_strict_sums_keep_the_direct_sums(
+    device, geometry, batch, length, initial: bool, dtype=torch.bfloat16
+) -> None:
+    """Under ``HALO_MAMBA2_STRICT_SUM`` the fused backward takes each step's intra-chunk ``d(A·dt)`` by the strict-sum
+    identity: the output, the final state and D's and the entering state's gradients equal the direct sums' bit for
+    bit; x's moves by its diagonal term, added in fp32 where W held it in bf16, B's and C's by dCB's products taken in
+    another order, and the time step's, A's and dt_bias's, whose sums the identity takes off the bf16 W the dx MMA
+    reads, by at most the bounds below."""
+    inputs = _inputs(batch, length, geometry, 128, initial=initial, device=device, dtype=dtype)
+    weights = torch.randn(*inputs["hidden_states"].shape, device=device, dtype=torch.float64)
+    final_weights = torch.ones_like(inputs["initial_states"], dtype=torch.float64) if initial else None
+    blackwell = torch.cuda.get_device_capability(device)[0] == 10
+    stock = mamba2_scan.group_dx_dcb
+    runs = {}
+    for strict in (True, False):
+        taken = []
+
+        def spy(*arguments):
+            taken.append(arguments[-1])
+            return stock(*arguments)
+
+        backward = (*_strict(strict), patch.object(mamba2_scan, "group_dx_dcb", spy))
+        runs[strict] = _run(_kernel, inputs, weights, final_weights, 128, backward=backward)
+        assert taken == ([strict] if blackwell else []), f"strict={strict}: the fused backward took {taken}"
+    (output, final, grads), (base_output, base_final, base_grads) = runs[True], runs[False]
+    assert torch.equal(output, base_output) and torch.equal(final, base_final)
+    bounds = {"hidden_states": 5e-3, "B": 5e-3, "C": 5e-3, "dt": 1e-2, "A": 1e-2, "dt_bias": 1e-2}
+    errors = {}
+    for name, grad in grads.items():
+        if name in bounds:
+            errors[name] = fro_rel_err(grad, base_grads[name])
+        else:
+            assert torch.equal(grad, base_grads[name]), f"the strict sums moved d{name}"
+    log("  strict vs direct sums: " + ", ".join(f"d{name} {error:.2e}" for name, error in errors.items()))
+    for name, error in errors.items():
+        assert error <= bounds[name], f"d{name}: {error:.2e} > {bounds[name]}"
 
 
 def test_the_group_forward_keeps_its_output(
@@ -677,10 +741,33 @@ def run(ctx):
         functools.partial(test_the_kernel_matches_fp64, device, _HEAD_DIM_80, 2, 333, 128, True, **_BARE),
     )
     for decays in _DECAYS:
+        for strict in (False, True):
+            record_check(
+                checks,
+                f"the_kernel_matches_fp64[lightning-{decays}-2x1000{'-strict' * strict}]",
+                functools.partial(
+                    test_the_kernel_matches_fp64, device, _LIGHTNING, 2, 1000, 128, False, decays=decays, strict=strict
+                ),
+            )
+    for steep in _STEEP:
+        for strict in (False, True):
+            record_check(
+                checks,
+                f"the_kernel_matches_fp64[lightning-{steep}-2x1000{'-strict' * strict}]",
+                functools.partial(
+                    test_the_kernel_matches_fp64, device, _LIGHTNING, 2, 1000, 128, False, steep=steep, strict=strict
+                ),
+            )
+    for name, geometry, batch, length, initial in (
+        ("lightning", _LIGHTNING, 3, 517, True),
+        ("super_vl", _SUPER_VL, 2, 700, False),
+    ):
         record_check(
             checks,
-            f"the_kernel_matches_fp64[lightning-{decays}-2x1000]",
-            functools.partial(test_the_kernel_matches_fp64, device, _LIGHTNING, 2, 1000, 128, False, decays=decays),
+            f"the_kernel_matches_fp64[{name}-{batch}x{length}-initial={initial}-strict]",
+            functools.partial(
+                test_the_kernel_matches_fp64, device, geometry, batch, length, 128, initial, strict=True
+            ),
         )
     walk_cases = (
         ("lightning", _LIGHTNING, 1, 1000, 128, False, torch.bfloat16, None),
@@ -743,6 +830,19 @@ def run(ctx):
             ),
         )
     record_check(checks, "the_fused_backward_takes_any_grid", lambda: test_the_fused_backward_takes_any_grid(device))
+    record_check(
+        checks,
+        "the_fused_backward_takes_any_grid[strict]",
+        lambda: test_the_fused_backward_takes_any_grid(device, strict=True),
+    )
+    for name, geometry, batch, length, initial, dtype in fused_cases:
+        record_check(
+            checks,
+            f"the_strict_sums_keep_the_direct_sums[{name}-{batch}x{length}-initial={initial}]",
+            functools.partial(
+                test_the_strict_sums_keep_the_direct_sums, device, geometry, batch, length, initial, dtype
+            ),
+        )
     for state in _OTHER_STATES:
         record_check(
             checks,
@@ -783,11 +883,12 @@ def run(ctx):
         checks, "the_state_walk_keeps_each_row_to_itself", lambda: test_the_state_walk_keeps_each_row_to_itself(device)
     )
     record_check(checks, "the_state_walk_takes_no_empty_rows", lambda: test_the_state_walk_takes_no_empty_rows(device))
-    record_check(
-        checks,
-        "repeat_calls_are_identical[lightning-1x2048]",
-        functools.partial(test_repeat_calls_are_identical, device, _LIGHTNING, 1, 2048),
-    )
+    for strict in (False, True):
+        record_check(
+            checks,
+            f"repeat_calls_are_identical[lightning-1x2048{'-strict' * strict}]",
+            functools.partial(test_repeat_calls_are_identical, device, _LIGHTNING, 1, 2048, strict),
+        )
     record_check(checks, "the_warm_up_covers_every_band", lambda: test_the_warm_up_covers_every_band(device))
     record_check(checks, "the_family_dispatch", lambda: test_the_family_dispatch(device))
     record_check(
