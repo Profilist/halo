@@ -1,7 +1,7 @@
 """Bias-free linear layers on MXFP8 operands through cuBLASLt's block-scaled ``torch._scaled_mm``: the product and the
 input gradient quantize both operands along their contraction axis (:mod:`halo.kernels.lowp.blocked_mxfp8`, whose
 blocked scales are cuBLASLt's swizzled layout), the weight gradient stays bf16, and the weight is quantized from its
-bf16 copy at each use."""
+bf16 copy at each use. The input-gradient-only variant keeps the product bf16."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
 
 from halo.kernels.lowp.blocked_mxfp8 import MX_BLOCK, quantize_rows, quantize_weights
 
@@ -69,6 +70,15 @@ class _MXFP8Linear(torch.autograd.Function):
         return grad_x, grad_weight
 
 
+class _MXFP8InputGradLinear(_MXFP8Linear):
+    """``x @ weight.T`` as ``nn.Linear`` computes it, in ``x``'s dtype; its gradients as :class:`_MXFP8Linear`'s."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        return F.linear(x, weight)
+
+
 def mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``x @ weight.T`` over ``x``'s last axis (:class:`_MXFP8Linear`)."""
     return _MXFP8Linear.apply(x, weight)
@@ -83,6 +93,8 @@ class LinearKernels(NamedTuple):
 
 
 MXFP8_LINEAR = LinearKernels(mxfp8_linear, mxfp8_input_grad)
+# The input gradient alone on MXFP8: the product, so a forward and its loss, keeps bf16's bits.
+MXFP8_INPUT_GRAD_LINEAR = LinearKernels(_MXFP8InputGradLinear.apply, mxfp8_input_grad)
 
 
 def supports_mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> bool:

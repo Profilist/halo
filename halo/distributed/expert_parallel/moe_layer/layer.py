@@ -350,20 +350,22 @@ class EPMoELayerBase(
         input_dtype: torch.dtype,
         orig_shape: torch.Size,
         shared_fn: Callable[[], torch.Tensor] | None,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer input and so
         overlaps DeepEP (``HALO_EP_SHARED_OVERLAP``): on the current stream under the combine's transfer, its backward
         under the dispatch of the output gradient (``HALO_EP_SHARED_UNDER_COMBINE``), else on a side stream beside the
-        dispatch, where its backward runs too."""
+        dispatch, where its backward runs too. ``residual`` (:meth:`supports_block_residual`) is added to the sum."""
         if shared_fn is None:
-            return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            return routed if residual is None else output_sum(residual, routed)
 
         overlap = flat.is_cuda and self._agree_shared_overlap(flat.shape[0], experts.shape[1])
         if overlap and _SHARED_UNDER_COMBINE:
             # Built after the routed experts in every pass, so a recompute draws a live dropout's numbers in the first
             # pass's order and the gradient hooks reduce in the same order on every rank.
             routed, shared = self._dispatch_compute_combine(flat, experts, weights, input_dtype, under=shared_fn)
-            return self._routed_plus_shared(routed.view(*orig_shape), shared)
+            return self._routed_plus_shared(routed.view(*orig_shape), shared, residual)
 
         if overlap:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
@@ -391,10 +393,10 @@ class EPMoELayerBase(
                 routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return self._routed_plus_shared(routed, shared)
+            return self._routed_plus_shared(routed, shared, residual)
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-        return self._routed_plus_shared(routed, shared_fn())
+        return self._routed_plus_shared(routed, shared_fn(), residual)
 
     def _agree_shared_overlap(self, tokens: int, top_k: int) -> bool:
         """COLLECTIVE once per forward (the dispatch's agreement) unless forced: decided on the capacity every rank
@@ -420,7 +422,17 @@ class EPMoELayerBase(
         projection's weight gradient), so the combine's cache must hold them."""
         return False
 
-    def _routed_plus_shared(self, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+    def supports_block_residual(self) -> bool:
+        """Whether the forward takes its block's residual (``residual=``) and returns the block's output, the residual
+        summed with the routed and shared outputs in one pass: a family whose block adds this layer's output to its
+        residual as the block's output (``_OUTPUT_IS_RESIDUAL_TERM``)."""
+        return self._OUTPUT_IS_RESIDUAL_TERM
+
+    def _routed_plus_shared(
+        self, routed: torch.Tensor, shared: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if residual is not None:
+            return output_sum(residual, routed, shared)
         return output_sum(routed, shared) if self._OUTPUT_IS_RESIDUAL_TERM else routed + shared
 
     def _dispatch_compute_combine(

@@ -269,9 +269,11 @@ What an EP run has to plan around:
   throughput under EP, so set it only to fit
   ([measured](../optimization/throughput-benchmarks.md#allocator-expandable-segments)).
 - **Dtype contract** (`halo/distributed/expert_parallel/deepep/dispatcher.py`): `topk_weights` must be FP32
-  contiguous; token tensors keep their dtype across dispatch/combine. The wire zero-pads the feature
-  dimension to a multiple of 256 and slices it back symmetrically (GPT-OSS pads its hidden size 2880
-  to 3072), so gradients are exact.
+  contiguous on the dispatch and its backward; the forward combine sends none, as DeepEP would only sum them back
+  beside the rows and nothing reads that. Token tensors keep their dtype across dispatch/combine. The combines
+  zero-pad the feature dimension to a multiple of 256 on the wire and slice it back (GPT-OSS pads its hidden size
+  2880 to 3072), and the dispatches send the hidden width, so gradients are exact
+  ([Hidden padding](../infrastructure/deepep.md#hidden-padding-hidden--256)).
 - **`ep_buffer_backend: legacy`** selects the V1 CUDA-IPC `deep_ep.Buffer`: numerically identical,
   intranode only. It is rejected at config time for a cross-node group, a dispatch width above 8
   NVLink peers or above `gpus_per_node`, or a rank count DeepEP ships no tuned `Config` for.
@@ -466,7 +468,9 @@ selected logits, through elementwise scores, so the reentrant recompute gates on
 own backward: no router GEMM, score, bias add or top-k over `[T, num_experts]`, the gradients bit-identical on the
 tensor cores. The expert-load counters still record the original pass only, as above. A family whose block adds the
 MoE output to its residual as the block's output (`_OUTPUT_IS_RESIDUAL_TERM`) returns the routed + shared sum as an
-unwritten tensor carrying the sum's backward (`output_sum`), and `install_output_projection` makes a linear an upstream
+unwritten tensor carrying the sum's backward (`output_sum`); Nemotron-H's block hands the layer its residual
+(`supports_block_residual`), so every pass sums the three as one `output_sum` with the bits of the two adds, and
+`install_output_projection` makes a linear an upstream
 forward calls graph-only in the same recompute: Nemotron-H installs it on the attention `o_proj`, the MLP's
 `down_proj` (its shared expert's) and the latent `fc2_latent_proj`. Under a LoRA adapter the base product is skipped
 and the adapter's own runs. `test_ep_router_replay.py`, `test_output_projection_recompute.py` and the whole tiny

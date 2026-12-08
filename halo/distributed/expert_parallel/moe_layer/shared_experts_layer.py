@@ -21,23 +21,33 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
 
     SUPPORTS_BIAS_BALANCING = True
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, residual: torch.Tensor | None = None, **kwargs) -> torch.Tensor:
+        """The routed plus shared output; with its block's ``residual`` (:meth:`supports_block_residual`) the block's
+        output."""
+        if residual is not None and not self.supports_block_residual():
+            raise ValueError(
+                f"{type(self).__name__} was handed its block's residual, but its block does not add its output to the "
+                f"residual as the block's output (_OUTPUT_IS_RESIDUAL_TERM), so the residual sum cannot be its own."
+            )
         orig_shape = hidden_states.shape
         flat = hidden_states.view(-1, orig_shape[-1])
-        topk_indices, topk_weights, dispatched = self._route_for_dispatch(flat, **kwargs)
+        topk_indices, topk_weights, dispatched, shared_input = self._route_for_dispatch(flat, **kwargs)
         shared = getattr(self, self._shared_expert_attr, None) is not None
-        shared_fn = partial(self._shared_expert_output, hidden_states) if shared else None
+        shared_input = hidden_states if shared_input is None else shared_input.view(orig_shape)
+        shared_fn = partial(self._shared_expert_output, shared_input) if shared else None
         return self._dispatch_compute_combine_shared(
-            dispatched, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn
+            dispatched, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn, residual
         )
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         return self.route_tokens_to_experts(self._router_logits(flat).float())
 
-    def _route_for_dispatch(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """:meth:`_route_hidden_states` and the tensor the dispatch reads: ``flat``, or a view of it whose gradient
-        the router's backward takes to add its own to."""
-        return (*self._route_hidden_states(flat, **kwargs), flat)
+    def _route_for_dispatch(
+        self, flat: torch.Tensor, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """:meth:`_route_hidden_states`, the tensor the dispatch reads (``flat``, or a view of it whose gradient the
+        router's backward takes to add its own to) and the one the shared expert reads, None for the layer input."""
+        return (*self._route_hidden_states(flat, **kwargs), flat, None)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """Of a ``(logits, weights, indices)`` router output only the family-native logits are kept, since routing
@@ -131,12 +141,15 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             return super()._route_hidden_states(flat, **kwargs)
         return self._route_for_dispatch(flat, **kwargs)[:2]
 
-    def _route_for_dispatch(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _route_for_dispatch(
+        self, flat: torch.Tensor, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """A ``_LINEAR_FP32_ROUTER`` family gates on the selected logits as replayed columns of the router's product
         (:func:`replayed_linear_fp32_columns`), whose backward reads their gradient alone, in every pass that takes a
         gradient, checkpointed or not; the logits and the selection take none. In a reentrant checkpoint the first pass
         keeps the selection and its logits, and the recompute gates on them without computing logits. Where ``flat``
-        takes a gradient the dispatch reads the replay's view of it (:data:`DISPATCH_GRAD_SUM`)."""
+        takes a gradient the dispatch and the shared expert read views of it the replay returns, whose gradients its
+        backward sums with its own (:data:`DISPATCH_GRAD_SUM`)."""
         if not self._LINEAR_FP32_ROUTER:
             return super()._route_for_dispatch(flat, **kwargs)
         scope = active_recompute_scope()
@@ -156,12 +169,17 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
             indices, weights = self.route_tokens_to_experts(logits)
             if slot is not None:
                 slot.update(indices=indices, logits=logits.gather(1, indices))
-            return indices, weights, flat
+            return indices, weights, flat, None
+        shared_input = None
         if DISPATCH_GRAD_SUM and flat.requires_grad:
-            dispatched, logits = replayed_linear_fp32_columns(flat, self.gate.weight, indices, selected, True)
+            readers = 2 if getattr(self, self._shared_expert_attr, None) is not None else 1
+            dispatched, *shared, logits = replayed_linear_fp32_columns(
+                flat, self.gate.weight, indices, selected, readers
+            )
+            shared_input = shared[0] if shared else None
         else:
             dispatched, logits = flat, replayed_linear_fp32_columns(flat, self.gate.weight, indices, selected)
-        return indices, self._selected_gate_weights(self._routing_scores(logits)), dispatched
+        return indices, self._selected_gate_weights(self._routing_scores(logits)), dispatched, shared_input
 
     def _routing_scores(self, router_logits: torch.Tensor) -> torch.Tensor:
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""

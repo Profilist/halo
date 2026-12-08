@@ -58,8 +58,9 @@ def test_the_dispatch_reads_a_view_whose_gradient_the_router_backward_adds(monke
     layer = _layer()
     flat = torch.randn(37, TINY_NEMOTRON_H_CONFIG["hidden_size"], generator=torch.Generator().manual_seed(1))
     x = flat.clone().requires_grad_(True)
-    _, weights, dispatched = layer._route_for_dispatch(x)
+    _, weights, dispatched, shared = layer._route_for_dispatch(x)
     assert dispatched is not x and dispatched.data_ptr() == x.data_ptr()
+    assert shared is not None and shared is not dispatched and shared.data_ptr() == x.data_ptr()
     grad_weights = torch.linspace(-1, 1, weights.numel()).view_as(weights)
     grad_dispatch = torch.randn(flat.shape, generator=torch.Generator().manual_seed(2))
     got = torch.autograd.grad((weights, dispatched), x, (grad_weights, grad_dispatch))[0]
@@ -67,9 +68,11 @@ def test_the_dispatch_reads_a_view_whose_gradient_the_router_backward_adds(monke
     want = torch.autograd.grad(layer._route_hidden_states(alone)[1], alone, grad_weights)[0] + grad_dispatch
     assert torch.equal(got, want)
     with torch.no_grad():
-        assert layer._route_for_dispatch(x)[2] is x
+        routed = layer._route_for_dispatch(x)
+    assert routed[2] is x and routed[3] is None
     monkeypatch.setattr(shared_experts_layer, "DISPATCH_GRAD_SUM", False)
-    assert layer._route_for_dispatch(x)[2] is x
+    routed = layer._route_for_dispatch(x)
+    assert routed[2] is x and routed[3] is None
 
 
 def test_a_no_grad_forward_takes_no_replay(monkeypatch):

@@ -308,17 +308,18 @@ class DeepEPBackend(ABC):
         after it."""
 
     @abstractmethod
-    def combine_forward(self, x, topk_weights, handle):
-        """Combine → ``combined_x``."""
+    def combine_forward(self, x, handle):
+        """Combine → ``combined_x``. The top-k weights stay home: a combine would only sum and return them alongside,
+        and nothing reads that, while sending them costs a remote store per received row."""
 
     @abstractmethod
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
-    def combine_forward_under(self, x, topk_weights, handle, under: Callable[[], None]):
+    def combine_forward_under(self, x, handle, under: Callable[[], None]):
         """:meth:`combine_forward` with ``under``, compute that reads neither, launched on the current stream while the
         combine transfers where the backend runs it asynchronously, else after it."""
-        combined_x = self.combine_forward(x, topk_weights, handle)
+        combined_x = self.combine_forward(x, handle)
         under()
         return combined_x
 
@@ -535,22 +536,20 @@ class _ElasticBackend(DeepEPBackend):
                 event.current_stream_wait()
         return self._slice(grad_x), grad_w
 
-    def combine_forward(self, x, topk_weights, handle):
+    def combine_forward(self, x, handle):
         combined_x, _, _ = self.buffer.combine(
             self._pad(x),
             handle=handle,
-            topk_weights=topk_weights,
             num_sms=self._combine_num_sms,
             num_qps=DEEPEP_NUM_QPS,
         )
         return self._slice(combined_x)
 
-    def combine_forward_under(self, x, topk_weights, handle, under):
+    def combine_forward_under(self, x, handle, under):
         # The combine kernels go first on DeepEP's high-priority stream, so `under` fills the SMs they leave.
         combined_x, _, event = self.buffer.combine(
             self._pad(x),
             handle=handle,
-            topk_weights=topk_weights,
             num_sms=self._combine_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             async_with_compute_stream=True,
@@ -696,8 +695,8 @@ class _LegacyBackend(DeepEPBackend):
             under()
         return grad_x, grad_w
 
-    def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+    def combine_forward(self, x, handle):
+        combined_x, _, _ = self.buffer.combine(x, handle=handle)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):

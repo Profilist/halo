@@ -19,10 +19,10 @@ class _FakeBackend:
     def wire_rows(self, x):
         return x
 
-    def combine_forward(self, x, topk_weights, handle):
+    def combine_forward(self, x, handle):
         return x * 2.0
 
-    def combine_forward_under(self, x, topk_weights, handle, under):
+    def combine_forward_under(self, x, handle, under):
         under()
         return x * 2.0
 
