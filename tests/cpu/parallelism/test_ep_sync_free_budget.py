@@ -53,11 +53,15 @@ def test_the_worst_case_counts_every_layer_held_and_one_layer_transient():
     assert sync_free_worst_case_bytes(4096, **LIGHTNING) == 4096 * per_token
     # About 24 GB at 4096 and 48 GB at 8192 tokens per rank.
     assert 23e9 < sync_free_worst_case_bytes(4096, **LIGHTNING) < 25e9
+    assert 47e9 < sync_free_worst_case_bytes(8192, **LIGHTNING) < 49e9
 
 
 def test_the_budget_takes_the_largest_that_fits_on_sm100(monkeypatch):
-    assert _budget(monkeypatch, B200) == settings_mod.EP_SYNC_FREE_BUDGETS[0]
-    assert _budget(monkeypatch, B300) == settings_mod.EP_SYNC_FREE_BUDGETS[0]
+    assert settings_mod.EP_SYNC_FREE_BUDGETS == (8192, 4096, 2048)
+    assert _budget(monkeypatch, B200) == 8192
+    assert _budget(monkeypatch, B300) == 8192
+    # 30% of 130 GiB holds the 4,096 worst case (24 GB) and not the 8,192 one (48 GB).
+    assert _budget(monkeypatch, 130 * GIB) == 4096
     # A device too small for any budget above the smallest keeps the smallest.
     assert _budget(monkeypatch, 40 * GIB) == settings_mod.EP_SYNC_FREE_BUDGETS[-1]
 

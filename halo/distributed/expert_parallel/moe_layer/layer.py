@@ -510,6 +510,7 @@ class EPMoELayerBase(
             scope=RecomputeScope,
             pinned=frozenset(id(param) for param in self.parameters() if id(param) not in sharded),
             forward=self._graph_forward if EP_GRAPHS_NO_RECOMPUTE else None,
+            tokens=resolve_sync_free_tokens(self),
         )
 
     @contextlib.contextmanager

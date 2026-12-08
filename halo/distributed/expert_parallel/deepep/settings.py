@@ -52,7 +52,7 @@ EP_SYNC_FREE_TOKENS = env_int("HALO_EP_SYNC_FREE_TOKENS", None)
 if EP_SYNC_FREE_TOKENS is not None and EP_SYNC_FREE_TOKENS < 0:
     logger.warning(f"Ignoring HALO_EP_SYNC_FREE_TOKENS={EP_SYNC_FREE_TOKENS} (expected a non-negative integer).")
     EP_SYNC_FREE_TOKENS = None
-EP_SYNC_FREE_BUDGETS = (4096, 2048)
+EP_SYNC_FREE_BUDGETS = (8192, 4096, 2048)
 # Opt-in: a sync-free sort sizes its slots for 3x the balanced load instead of every slot of the receive (ep_size times
 # it), and a routing that overruns that raises on the device (torch._assert_async), ending the run. Off by default, as
 # skew such as identical padding tokens routed to the same experts can overrun it.

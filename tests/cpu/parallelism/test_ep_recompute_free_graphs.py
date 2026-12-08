@@ -92,5 +92,21 @@ def test_a_collective_capture_recomputes_as_the_knobs_say(monkeypatch, recompute
     assert seen == [not (recompute_free and forward)]
 
 
+@pytest.mark.parametrize(
+    "graph_tokens, hooks_tokens, expected", [(4096, 8192, 8192), (4096, 2048, 4096), (0, 8192, 0)]
+)
+def test_a_collective_layer_replays_its_checkpoint_up_to_its_own_budget(
+    monkeypatch, graph_tokens, hooks_tokens, expected
+):
+    """An EP layer's checkpointed calls replay up to its sync-free budget past ``HALO_CHECKPOINT_GRAPH_TOKENS``, never
+    where that knob turns graphs off; a layer without collectives keeps the knob's limit."""
+    monkeypatch.setenv("HALO_CHECKPOINT_GRAPH_TOKENS", str(graph_tokens))
+    graphs = checkpoint_graphs._LayerGraphs(nn.Linear(2, 2))
+    graphs.hooks_read, graphs.hooks = True, SimpleNamespace(tokens=hooks_tokens)
+    assert graphs.checkpoint_tokens() == expected
+    graphs.hooks = None
+    assert graphs.checkpoint_tokens() == graph_tokens
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
