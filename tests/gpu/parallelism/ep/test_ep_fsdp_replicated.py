@@ -1,10 +1,12 @@
 #!/usr/bin/env python
 """``HALO_EP_FSDP_REPLICATED`` on 2 GPUs: a tiny Nemotron-H under EP=2, its router and shared experts sharded by FSDP2
-with their blocks and reduce-scattered there in place of the in-backward hooks, trains bit for bit like the hooked
-run under ``full_determinism`` (two ranks sum alike; clipping stays inactive, as the two runs sum the clip's squares
-in other buckets): every step's loss and every gradient of the first and last steps, past every reduce. The sharded
-run's router and shared expert weights must be DTensors with no hook left, the experts plain; the hooked run's all
-plain, hooked. A repeat of the hooked run is the control that the run itself repeats bit for bit.
+with their blocks and reduce-scattered there in place of the in-backward hooks, takes the first step's loss and every
+gradient past every reduce bit for bit as the hooked run does under ``full_determinism`` (two ranks sum alike), and
+the later losses within a rounding tolerance: AdamWBF16, which EP's mixed parameters require, draws its stochastic
+rounding by position within each rank's tensor, so a sharded update takes other noise. A missing or a doubled average
+of the router or shared expert would move the first step's gradients by half their value. The sharded run's router
+and shared expert weights must be DTensors with no hook left, the experts plain; the hooked run's all plain, hooked.
+A repeat of the hooked run is the control that the run itself repeats bit for bit.
 
 Usage:
     torchrun --nproc_per_node=2 tests/gpu/parallelism/ep/test_ep_fsdp_replicated.py
@@ -37,6 +39,8 @@ SEED = 42
 STEPS = 4
 LENGTH = 1024
 LEARNING_RATE = 1e-4
+# Steps 2-4 after updates whose stochastic rounding differs on the sharded weights (a bf16 ULP each).
+LOSS_REL_TOL = 5e-3
 LIGHTNING_REVISION = "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"
 
 
@@ -63,13 +67,8 @@ class _Record(TrainerCallback):
 
 def _arm(ctx, base: str, tokenizer, *, sharded: bool, tag: str):
     ep_layer.EP_FSDP_REPLICATED = sharded
-    # torch's AdamW: AdamWBF16 draws its stochastic rounding by position within each rank's tensor, which a shard moves.
     parallelism = ParallelismConfig(
-        ep_size=ctx.world_size,
-        ep_rows_per_device=1,
-        ep_declared_max_length=LENGTH,
-        fp32_grad_reduce=True,
-        bf16_optimizer=False,
+        ep_size=ctx.world_size, ep_rows_per_device=1, ep_declared_max_length=LENGTH, fp32_grad_reduce=True
     )
     model, _ = load_distributed_model(
         base,
@@ -163,6 +162,7 @@ def run(ctx):
 
     control = _differing(hooked, repeat)
     differing = _differing(hooked, sharded)
+    first_differing = [entry for entry in differing if entry.startswith("step 0:")]
     log(
         f"fsdp replicated: layout hooked {hooked['layout']} sharded {sharded['layout']}; losses hooked "
         f"{hooked['losses']} sharded {sharded['losses']} repeat {repeat['losses']}; control differs in "
@@ -176,10 +176,19 @@ def run(ctx):
         "the_hooked_run_keeps_them_whole_and_hooked": hooked["layout"]["replicated_plain"]
         and hooked["layout"]["hooked"],
         "the_hooked_run_repeats_bit_for_bit": not control and hooked["losses"] == repeat["losses"],
-        "every_loss_is_bit_identical": bool(hooked["losses"]) and hooked["losses"] == sharded["losses"],
-        "first_and_last_gradients_are_bit_identical": bool(hooked["gradients"]) and not differing,
+        "the_first_loss_is_bit_identical": bool(hooked["losses"]) and hooked["losses"][0] == sharded["losses"][0],
+        "the_first_gradients_are_bit_identical": bool(hooked["gradients"]) and not first_differing,
+        "later_losses_agree_to_rounding": len(sharded["losses"]) == len(hooked["losses"])
+        and all(abs(a - b) <= LOSS_REL_TOL * abs(a) for a, b in zip(hooked["losses"], sharded["losses"], strict=True)),
     }
-    metrics = {"differing_gradients": len(differing), "worst_gradient_difference": _worst(hooked, sharded)}
+    metrics = {
+        "first_step_differing_gradients": len(first_differing),
+        "last_step_differing_gradients": len(differing) - len(first_differing),
+        "worst_gradient_difference": _worst(hooked, sharded),
+        "worst_loss_relative_difference": max(
+            (abs(a - b) / abs(a) for a, b in zip(hooked["losses"], sharded["losses"], strict=True)), default=0.0
+        ),
+    }
     return {"checks": checks, "metrics": metrics}
 
 

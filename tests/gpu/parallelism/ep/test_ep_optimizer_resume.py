@@ -60,6 +60,7 @@ import halo.checkpoint.parallel.optimizer as optimizer_store_mod
 from halo.callbacks.expert_placement import ExpertPlacementCallback
 from halo.checkpoint.parallel.optimizer_meta import OptimizerStateFingerprint
 from halo.checkpoint.reading import load_full_state_dict
+from halo.distributed.expert_parallel.moe_layer.layer import uses_fsdp_replicated_sync
 from halo.distributed.expert_parallel.placement import (
     expert_placement_digest,
     expert_placement_tables,
@@ -252,7 +253,7 @@ def _unequal(expected: dict[str, torch.Tensor], actual: dict[str, torch.Tensor])
 
 
 def _verify_checkpoint_files(
-    ckpt_dir: str, world_size: int, pc: ParallelismConfig, optimizer, placement: list[list[int]]
+    ckpt_dir: str, world_size: int, pc: ParallelismConfig, optimizer, placement: list[list[int]], model
 ) -> tuple[bool, str]:
     """Rank 0: per-rank shards present, no stale optimizer.pt, meta fingerprint and expert placement match the run."""
     files = set(os.listdir(ckpt_dir))
@@ -271,7 +272,11 @@ def _verify_checkpoint_files(
             problems.append("optimizer_meta.pt carries no fingerprint")
         else:
             expected = OptimizerStateFingerprint.capture(
-                pc, optimizer, world_size, expert_placement=expert_placement_digest(placement)
+                pc,
+                optimizer,
+                world_size,
+                expert_placement=expert_placement_digest(placement),
+                ep_replicated_sharded=uses_fsdp_replicated_sync(model),
             )
             mismatched = expected.mismatches(saved_fp)
             if mismatched:
@@ -408,7 +413,9 @@ def run(ctx):
     )
     ctx.barrier()
     if ctx.rank == 0:
-        files_ok, detail = _verify_checkpoint_files(ckpt_dir, ctx.world_size, pc, trainer.optimizer, saved_placement)
+        files_ok, detail = _verify_checkpoint_files(
+            ckpt_dir, ctx.world_size, pc, trainer.optimizer, saved_placement, trainer.model
+        )
         log(f"checkpoint files: {detail}")
         weights_ok, weights_detail = _verify_checkpoint_weights(ckpt_dir, tiny_dir, mode)
         log(f"checkpoint weights: {weights_detail}")
