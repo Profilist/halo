@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from contextvars import ContextVar
 
 import liger_kernel.ops.cross_entropy as liger_ce_ops
 import liger_kernel.ops.fused_linear_cross_entropy as liger_flce_ops
@@ -59,6 +60,41 @@ FUSED_LOSS_CHUNK_LOGITS = 2**30
 # Liger's launch, one program per row of the head's 2,688 columns, masks a third of each 4,096-lane block and moves the
 # head gradient at under half of the bandwidth. The arithmetic per element is the kernel's own either way.
 _FLAT_SCALE_COLUMNS = 16384
+
+# The label count of the fused loss in flight, which the causal-LM forward starts copying to the host before its backbone
+# runs and the labelled-rows forward reads, as Liger's autograd function calls that forward with a fixed signature.
+_pending_label_count: ContextVar[_HostLabelCount | None] = ContextVar("pending_label_count", default=None)
+
+
+class _HostLabelCount:
+    """A rank's count of the targets its fused loss scores, taken behind the work queued so far and copied to pinned
+    host memory, so the loss reads it once that copy lands rather than once the stream drains. The targets are the
+    shifted labels Liger flattens: ``shift_labels``, else ``labels`` shifted left, its last position unscored."""
+
+    def __init__(self, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int):
+        targets = shift_labels if shift_labels is not None else labels
+        self.rows = targets.numel()
+        count = ((targets if shift_labels is not None else targets[..., 1:]) != ignore_index).sum()
+        self._landed = None
+        if count.is_cuda:
+            self._host = torch.empty((), dtype=count.dtype, pin_memory=True)
+            self._host.copy_(count, non_blocking=True)
+            self._landed = torch.cuda.Event()
+            self._landed.record()
+        else:
+            self._host = count
+
+    def count_for(self, target: torch.Tensor) -> int:
+        """The count, once its copy lands; raises where ``target`` is not the flattened targets it counted."""
+        if target.numel() != self.rows:
+            raise RuntimeError(
+                f"The fused loss scores {target.numel()} targets, but the label count it was handed covers "
+                f"{self.rows}: _fused_causal_lm_loss scopes the count to its one Liger call, so another fused loss "
+                f"ran inside that scope."
+            )
+        if self._landed is not None:
+            self._landed.synchronize()
+        return int(self._host)
 
 
 @functools.lru_cache(maxsize=1)
@@ -202,9 +238,11 @@ def _takes_labelled_rows(options: dict) -> bool:
 def _fused_loss_forward(**options):
     """Liger's ``fused_linear_cross_entropy_forward`` over the labelled rows alone where :func:`_takes_labelled_rows`:
     an unlabelled row adds nothing to the loss and its gradient is zero, so its share of the head GEMMs and the
-    cross-entropy kernel is skipped. One host read of the label count, as Liger's own; Liger runs every other call."""
+    cross-entropy kernel is skipped. The label count is the causal-LM forward's pending copy where one is in scope, else
+    one host read, as Liger's own; Liger runs every other call."""
     if not _takes_labelled_rows(options):
         return _LIGER_FLCE_FORWARD(**options)
+    pending = _pending_label_count.get()
     return _labelled_rows_forward(
         options["_input"],
         options["weight"],
@@ -218,6 +256,7 @@ def _fused_loss_forward(**options):
         return_token_accuracy=options.get("return_token_accuracy", False),
         return_predicted_tokens=options.get("return_predicted_tokens", False),
         chunk_mem_const=options.get("chunk_mem_const", 1),
+        labelled_count=None if pending is None else pending.count_for(options["target"]),
     )
 
 
@@ -235,18 +274,19 @@ def _labelled_rows_forward(
     return_token_accuracy: bool,
     return_predicted_tokens: bool,
     chunk_mem_const: int,
+    labelled_count: int | None = None,
 ):
     """Liger's forward contract, ``(loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight,
     grad_bias)``, over the rows of ``hidden`` whose ``target`` is not ``ignore_index``, chunked as Liger chunks that
     many rows. Each operand that needs a gradient gets one: the head's under a frozen ``hidden`` too, which Liger
-    leaves None."""
+    leaves None. ``labelled_count``, the count of those rows already on the host, spares reading it off the device."""
     device = hidden.device
     rows, width = hidden.shape
     vocab = weight.shape[0]
     input_needs_grad, weight_needs_grad = hidden.requires_grad, weight.requires_grad
     needs_grads = input_needs_grad or weight_needs_grad
     labelled = target != ignore_index
-    count = int(labelled.sum())
+    count = int(labelled.sum()) if labelled_count is None else labelled_count
     grad_weight = torch.zeros_like(weight, dtype=accum_dtype or weight.dtype) if weight_needs_grad else None
     if count == 0:
         # Nothing to score: a zero loss and accuracy, where Liger's count division gives NaN accuracy.
@@ -482,9 +522,16 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 
 
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    label_count: _HostLabelCount | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them; the
+    labelled-rows forward reads ``label_count`` in place of the device's."""
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -499,20 +546,24 @@ def _fused_causal_lm_loss(
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     weight = model.lm_head.weight
-    result = LigerForCausalLMLoss(
-        hidden_states=fused_hidden_states,
-        lm_head_weight=weight,
-        labels=labels,
-        shift_labels=shift_labels,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=weight.shape[-1],
-        chunk_mem_const=fused_loss_chunk_budget(
-            fused_hidden_states.numel() // weight.shape[-1],
-            weight,
-            token_scaling=bool(kwargs.get("use_token_scaling")),
-        ),
-        **kwargs,
-    )
+    scope = _pending_label_count.set(label_count)
+    try:
+        result = LigerForCausalLMLoss(
+            hidden_states=fused_hidden_states,
+            lm_head_weight=weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
+            hidden_size=weight.shape[-1],
+            chunk_mem_const=fused_loss_chunk_budget(
+                fused_hidden_states.numel() // weight.shape[-1],
+                weight,
+                token_scaling=bool(kwargs.get("use_token_scaling")),
+            ),
+            **kwargs,
+        )
+    finally:
+        _pending_label_count.reset(scope)
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
 
@@ -549,6 +600,12 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
+        # Started before the backbone, whose forward its copy then runs beside.
+        label_count = (
+            _HostLabelCount(labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+            if skip_logits and SKIP_UNLABELLED_ROWS
+            else None
+        )
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
@@ -566,7 +623,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, label_count
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
