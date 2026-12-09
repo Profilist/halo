@@ -195,7 +195,7 @@ def _sum_and_norm(terms, weight, dnormed, dresidual, *, fused: bool) -> list[tor
     leaves = [t.detach().requires_grad_(True) for t in terms]
     weight = weight.detach().requires_grad_(True)
     if fused:
-        hand_over(leaves[0], weight)
+        hand_over(leaves[0])
         total = output_sum(*leaves)
         handed = take_unwritten_sum(total, first_block=True)
         assert handed is not None, "the sum was not handed over"

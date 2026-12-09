@@ -47,6 +47,7 @@ from halo.kernels.residual_rms_norm import (
     warm_add_residual_rms_norm,
     warm_residual_rms_norm,
 )
+from halo.log import warn_once
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.checkpoint_graphs import (
     CollectiveGraphHooks,
@@ -57,6 +58,7 @@ from halo.models.checkpoint_graphs import (
 )
 from halo.models.gradient_checkpointing import (
     active_recompute_scope,
+    in_backward_pass,
     install_output_projection,
     is_plain_projection,
     output_projection,
@@ -81,6 +83,11 @@ logger = logging.getLogger(__name__)
 # _RESIDUAL_NORM_GRAPH_MIN_TOKENS, below which torch's norm is too short to cost more.
 _RESIDUAL_NORM_MIN_TOKENS = 8192
 _RESIDUAL_NORM_GRAPH_MIN_TOKENS = 1024
+# The modules whose forward hooks only gather, cast or reshard a block's input and output, never reading their values:
+# a block's sum may pass them unwritten.
+_VALUE_BLIND_HOOK_MODULES = ("torch.distributed.fsdp", "halo.distributed.fsdp")
+# Warnings already logged in this process.
+_warned: set[str] = set()
 
 
 def _projection_kernels_knob(name: str, default: str) -> LinearKernels | None:
@@ -573,9 +580,9 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
-def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
-    """A long forward, or a graphed block's forward, through a hook-free norm whose weight the hidden state already
-    matches in dtype, so upstream's cast is a no-op."""
+def _norm_takes_kernel(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    """:func:`_takes_residual_norm` but for the weight's dtype, which a block whose FSDP2 unit is not gathered yet does
+    not hold."""
     tokens = hidden_states.numel() // hidden_states.shape[-1]
     graphed = (
         getattr(block, "_checkpoint_graphs", None) is not None
@@ -587,7 +594,14 @@ def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: 
         and uses_block_norm_kernel()
         and isinstance(block.norm, nemotron_modeling.NemotronHRMSNorm)
         and _hook_free(block.norm)
-        and supports_residual_rms_norm(hidden_states, block.norm.weight)
+    )
+
+
+def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    """A long forward, or a graphed block's forward, through a hook-free norm whose weight the hidden state already
+    matches in dtype, so upstream's cast is a no-op."""
+    return _norm_takes_kernel(block, hidden_states, kwargs) and supports_residual_rms_norm(
+        hidden_states, block.norm.weight
     )
 
 
@@ -598,34 +612,36 @@ def _sums_residual_in_mixer(block: nn.Module) -> bool:
     return supports is not None and supports()
 
 
-# The modules whose forward hooks only gather, cast or reshard a block's input and output, never reading their values:
-# a block's sum may pass them unwritten.
-_VALUE_BLIND_HOOK_MODULES = ("torch.distributed.fsdp", "halo.distributed.fsdp")
-
-
 def _value_blind(hooks: dict) -> bool:
     return all(getattr(hook, "__module__", "").startswith(_VALUE_BLIND_HOOK_MODULES) for hook in hooks.values())
 
 
-def _handoff_weight(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> torch.Tensor | None:
-    """The next block's norm weight where ``block`` hands it its output sum unwritten (``HALO_FUSED_ADD_NORM``): both
-    blocks run their forwards eagerly at this length (no graph copies the sum in), no hook between them reads it, and
-    the next block takes the residual norm kernel, whose fused variant writes the sum. None otherwise."""
+def _hands_off(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    """Whether ``block``'s forward passes its output sum unwritten to the next block (``HALO_FUSED_ADD_NORM``): a
+    training forward, not a recompute, both blocks running their forwards eagerly at this length (no graph copies the
+    sum in), no hook between them that could read it, and the next block's norm on the kernel whose fused variant
+    writes it (which re-checks its gathered weight, else writes the sum first)."""
     following = getattr(block, "_next_block", None)
     following = following() if following is not None else None
-    if following is None or not block.training or not uses_fused_add_norm():
-        return None
+    if following is None or not block.training or in_backward_pass() or not uses_fused_add_norm():
+        return False
     tokens = hidden_states.numel() // hidden_states.shape[-1]
+    if may_replay_graphs(block, tokens) or may_replay_graphs(following, tokens):
+        return False
     if (
-        may_replay_graphs(block, tokens)
-        or may_replay_graphs(following, tokens)
-        or nn.modules.module._global_forward_hooks
+        nn.modules.module._global_forward_hooks
         or nn.modules.module._global_forward_pre_hooks
         or not (_value_blind(block._forward_hooks) and _value_blind(following._forward_pre_hooks))
-        or not _takes_residual_norm(following, hidden_states, kwargs)
     ):
-        return None
-    return following.norm.weight
+        warn_once(
+            logger,
+            _warned,
+            "handoff-hooks",
+            "HALO_FUSED_ADD_NORM: a forward hook other than FSDP's sits "
+            "between two blocks, so their output sum is written and read back as without the knob.",
+        )
+        return False
+    return _norm_takes_kernel(following, hidden_states, kwargs)
 
 
 def _link_blocks(model: nn.Module) -> None:
@@ -686,9 +702,8 @@ def _patch_block() -> None:
         else:
             # Upstream's norm, as its forward runs it.
             residual, normed = hidden_states, self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
-        handoff = None if cache is not None or use_cache else _handoff_weight(self, hidden_states, kwargs)
-        if handoff is not None:
-            hand_over(residual, handoff)
+        if cache is None and not use_cache and _hands_off(self, hidden_states, kwargs):
+            hand_over(residual)
         if self.block_type == "linear_attention":
             mixed = self.mixer(normed, cache=cache, attention_mask=attention_mask, **kwargs)
         elif self.block_type == "full_attention":

@@ -21,11 +21,10 @@ class _Pending(NamedTuple):
 
 class _Target(threading.local):
     residual: torch.Tensor | None = None
-    weight: torch.Tensor | None = None
 
 
-# Unwritten sums waiting on the next block, by address; the block about to hand its sum over (its residual and the
-# next block's norm weight), read once by ``output_sum`` and cleared as the next block starts.
+# Unwritten sums waiting on the next block, by address; the residual of the block about to pass its sum on, read once
+# by ``output_sum`` and cleared as the next block starts.
 _pending: dict[int, _Pending] = {}
 _target = _Target()
 
@@ -34,8 +33,8 @@ def uses_fused_add_norm() -> bool:
     return env_flag("HALO_FUSED_ADD_NORM", False)
 
 
-class _UnwrittenSum(torch.autograd.Function):
-    """The sum's backward under an unwritten tensor standing in for it."""
+class UnwrittenSum(torch.autograd.Function):
+    """A sum's backward under an unwritten tensor standing in for it."""
 
     @staticmethod
     def forward(ctx, *terms):
@@ -48,22 +47,21 @@ class _UnwrittenSum(torch.autograd.Function):
         return (grad,) * ctx.terms
 
 
-def hand_over(residual: torch.Tensor, weight: torch.Tensor) -> None:
-    """The ``output_sum`` whose first term is ``residual`` hands its sum to the norm whose weight is ``weight``, until
-    the next block starts."""
-    _target.residual, _target.weight = residual, weight
+def hand_over(residual: torch.Tensor) -> None:
+    """The ``output_sum`` whose first term is ``residual`` returns its sum unwritten for the next block's fused norm,
+    until the next block starts."""
+    _target.residual = residual
 
 
 def hand_off(first: torch.Tensor, terms: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
-    """The unwritten sum of ``terms`` where :func:`hand_over` named ``first`` and the next block's fused norm takes
-    them, else None (the caller sums)."""
+    """The unwritten sum of ``terms`` where :func:`hand_over` named ``first`` and the fused norm takes the terms, else
+    None (the caller sums)."""
     if _target.residual is not first:
         return None
-    weight = _target.weight
-    _target.residual = _target.weight = None
-    if not supports_add_residual_rms_norm(terms, weight):
+    _target.residual = None
+    if not supports_add_residual_rms_norm(terms):
         return None
-    out = _UnwrittenSum.apply(*terms)
+    out = UnwrittenSum.apply(*terms)
     _pending[out.data_ptr()] = _Pending(out, tuple(t.detach() for t in terms))
     return out
 
@@ -80,7 +78,7 @@ def take_unwritten_sum(hidden: torch.Tensor, *, first_block: bool) -> tuple[torc
     """The terms of the unwritten sum ``hidden`` is (or views whole), now the caller's to write; any other waiting sum
     is written. Past the first block such a leftover was handed over and read unwritten on the way, which raises; at
     the first block it is a forward's that raised midway."""
-    _target.residual = _target.weight = None
+    _target.residual = None
     if not _pending:
         return None
     entry = _pending.pop(hidden.data_ptr(), None)

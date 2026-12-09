@@ -36,8 +36,8 @@ def kernels(monkeypatch):
         residual_handoff.write_sum(x, terms)
         return _norm(x, weight, eps)
 
-    def supports_add(terms, weight):
-        return len(terms) in (2, 3) and all(t.dtype == weight.dtype == torch.bfloat16 for t in terms)
+    def supports_add(terms, weight=None):
+        return len(terms) in (2, 3) and all(t.dtype == torch.bfloat16 for t in terms)
 
     monkeypatch.setattr(nemotron_h, "_RESIDUAL_NORM_MIN_TOKENS", 8)
     monkeypatch.setattr(nemotron_h, "supports_residual_rms_norm", lambda x, w: x.dtype == w.dtype == torch.bfloat16)
@@ -55,7 +55,11 @@ def _model(checkpointed: str) -> NemotronHForCausalLM:
     torch.manual_seed(_SEED)
     model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).to(torch.bfloat16).train()
     model.config._attn_implementation = "eager"
-    if checkpointed != "none":
+    if checkpointed == "unscoped":
+        # transformers' own reentrant checkpoint, with no recompute scope (no EP layer): the recompute must still
+        # hand nothing over.
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    elif checkpointed != "none":
         enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     if checkpointed == "some":
         for block in model.model.layers[1::2]:
@@ -79,12 +83,12 @@ def _same(ours: list[torch.Tensor], plain: list[torch.Tensor]) -> bool:
     return all((a is None and b is None) or torch.equal(a, b) for a, b in zip(ours, plain, strict=True))
 
 
-@pytest.mark.parametrize("checkpointed", ["none", "every", "some"])
+@pytest.mark.parametrize("checkpointed", ["none", "every", "some", "unscoped"])
 def test_the_handed_over_sums_keep_every_bit(kernels, monkeypatch, checkpointed):
     plain = _step(_model(checkpointed), monkeypatch, "0")
     assert kernels == []
     ours = _step(_model(checkpointed), monkeypatch, "1")
-    # Every block but the last hands its sum over, once a step: a reentrant recompute hands nothing.
+    # Every block but the last passes its sum on, once a step: a reentrant recompute, scoped or not, passes nothing.
     assert kernels == [2] * (len(TINY_NEMOTRON_H_CONFIG["layers_block_type"]) - 1)
     assert _same(ours, plain)
 
@@ -125,7 +129,7 @@ def _terms(strided: bool) -> tuple[torch.Tensor, ...]:
 def test_a_written_sum_has_output_sums_bits(kernels, count):
     """The EP MoE block's three-term sum (a row-strided routed view among them) hands over as the two-term one does."""
     terms = _terms(strided=True)[:count]
-    residual_handoff.hand_over(terms[0], torch.ones(16, dtype=torch.bfloat16))
+    residual_handoff.hand_over(terms[0])
     unwritten = output_sum(*terms)
     assert residual_handoff.take_unwritten_sum(unwritten, first_block=False) is not None
     residual_handoff.write_sum(unwritten, terms)
@@ -134,7 +138,7 @@ def test_a_written_sum_has_output_sums_bits(kernels, count):
 
 def test_only_the_named_residual_hands_over(kernels):
     first, second, third = _terms(strided=False)
-    residual_handoff.hand_over(first, torch.ones(16, dtype=torch.bfloat16))
+    residual_handoff.hand_over(first)
     inner = output_sum(second, third)
     handed = output_sum(first, inner)
     after = output_sum(first, second)
@@ -146,7 +150,7 @@ def test_only_the_named_residual_hands_over(kernels):
 def test_a_sum_reaching_another_tensor_raises(kernels):
     first, second, _ = _terms(strided=False)
     for first_block in (False, True):
-        residual_handoff.hand_over(first, torch.ones(16, dtype=torch.bfloat16))
+        residual_handoff.hand_over(first)
         unwritten = output_sum(first, second)
         if first_block:
             assert residual_handoff.take_unwritten_sum(unwritten.clone(), first_block=True) is None

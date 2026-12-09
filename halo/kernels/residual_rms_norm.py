@@ -16,6 +16,7 @@ from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from halo.hardware import multiprocessor_count
 from halo.kernels.gpu_fallback import supports_gluon
+from halo.kernels.row_sum import unit_rows
 
 # Backward programs per streaming multiprocessor: each walks a strip of rows and keeps one fp32 row of weight-gradient
 # partials, enough strips in flight to hide each row's loads behind the others'.
@@ -349,6 +350,33 @@ class _ResidualRMSNorm(torch.autograd.Function):
         return dx, dweight, None
 
 
+class _AddResidualRMSNorm(_ResidualRMSNorm):
+    """:class:`_ResidualRMSNorm` of ``x``, an unwritten sum of ``terms``, which its forward writes as it norms it: the
+    same saved tensors and backward, whose ``dx`` reaches the terms through ``x``'s own sum node."""
+
+    @staticmethod
+    def forward(ctx, x, weight, eps_and_terms):
+        eps, terms = eps_and_terms
+        hidden = x.shape[-1]
+        x_rows, rows_of_terms = x.view(-1, hidden), [unit_rows(t) for t in terms]
+        rows = x_rows.shape[0]
+        out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+        rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
+        if rows:
+            first, second, *third = rows_of_terms
+            third = third[0] if third else second
+            block = triton.next_power_of_2(hidden)
+            _gluon_add_rms_norm_fwd_kernel[(min(rows, _GLUON_FWD_PROGRAMS_PER_SM * multiprocessor_count(x.device)),)](
+                first, second, third, x_rows, weight, out, rstd, rows, first.stride(0), second.stride(0),
+                third.stride(0), eps, HIDDEN=hidden, BLOCK=block, RING=_GLUON_FWD_RING, THIRD=len(terms) == 3,
+                THIRD_RING=_GLUON_FWD_RING if len(terms) == 3 else 1, num_warps=_warps(block),
+            )  # fmt: skip
+        ctx.save_for_backward(x_rows, weight, rstd)
+        ctx.x_shape = x.shape
+        ctx.set_materialize_grads(False)
+        return out, x
+
+
 def supports_residual_rms_norm(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """CUDA bf16 or fp16 activations with a weight of their dtype over their last axis."""
     return (
@@ -380,54 +408,20 @@ def warm_residual_rms_norm(device: torch.device, dtype: torch.dtype, hidden: int
         torch.autograd.grad([pair[index].float().sum() for index in outputs], (x, weight), allow_unused=True)
 
 
-class _AddResidualRMSNorm(_ResidualRMSNorm):
-    """:class:`_ResidualRMSNorm` of ``x``, an unwritten sum of ``terms``, which its forward writes as it norms it: the
-    same saved tensors and backward, whose ``dx`` reaches the terms through ``x``'s own sum node."""
-
-    @staticmethod
-    def forward(ctx, x, weight, eps_and_terms):
-        eps, terms = eps_and_terms
-        hidden = x.shape[-1]
-        x_rows, rows_of_terms = x.view(-1, hidden), [_unit_rows(t) for t in terms]
-        rows = x_rows.shape[0]
-        out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
-        rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
-        if rows:
-            first, second, *third = rows_of_terms
-            third = third[0] if third else second
-            block = triton.next_power_of_2(hidden)
-            _gluon_add_rms_norm_fwd_kernel[(min(rows, _GLUON_FWD_PROGRAMS_PER_SM * multiprocessor_count(x.device)),)](
-                first, second, third, x_rows, weight, out, rstd, rows, first.stride(0), second.stride(0),
-                third.stride(0), eps, HIDDEN=hidden, BLOCK=block, RING=_GLUON_FWD_RING, THIRD=len(terms) == 3,
-                THIRD_RING=_GLUON_FWD_RING if len(terms) == 3 else 1, num_warps=_warps(block),
-            )  # fmt: skip
-        ctx.save_for_backward(x_rows, weight, rstd)
-        ctx.x_shape = x.shape
-        ctx.set_materialize_grads(False)
-        return out, x
-
-
-def _unit_rows(t: torch.Tensor) -> torch.Tensor | None:
-    """``t`` as a ``[rows, hidden]`` view with unit-strided columns, None where that would take a copy."""
-    if t.dim() == 0 or t.stride(-1) != 1:
-        return None
-    try:
-        return t.view(-1, t.shape[-1])
-    except RuntimeError:
-        return None
-
-
-def supports_add_residual_rms_norm(terms: tuple[torch.Tensor, ...], weight: torch.Tensor) -> bool:
-    """Two or three terms of one shape, dtype and device that :func:`residual_rms_norm` takes, each a run of rows the
-    Gluon kernel reads in place (SM100/SM103): the fused path only runs where the plain one would run that kernel."""
+def supports_add_residual_rms_norm(terms: tuple[torch.Tensor, ...], weight: torch.Tensor | None = None) -> bool:
+    """Two or three terms of one shape, dtype and device, CUDA bf16 or fp16, each a run of rows the Gluon kernel reads
+    in place (SM100/SM103): the fused path runs only where the plain one would run that kernel. With ``weight``, also
+    that :func:`residual_rms_norm` takes it."""
     first = terms[0]
-    rows = [_unit_rows(t) for t in terms]
+    rows = [unit_rows(t) for t in terms]
     return (
         len(terms) in (2, 3)
-        and supports_residual_rms_norm(first, weight)
+        and first.is_cuda
+        and first.dtype in (torch.bfloat16, torch.float16)
         and all(t.shape == first.shape and t.dtype == first.dtype and t.device == first.device for t in terms)
         and all(r is not None for r in rows)
         and _uses_gluon(*rows)
+        and (weight is None or supports_residual_rms_norm(first, weight))
     )
 
 
