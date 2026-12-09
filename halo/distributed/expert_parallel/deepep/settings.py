@@ -10,6 +10,9 @@ logger = logging.getLogger(__name__)
 # 0 restores the per-layer capacity all-reduce, for a model whose later MoE layers dispatch more
 # tokens than its first.
 EP_CAPACITY_DEDUP = env_flag("HALO_EP_CAPACITY_DEDUP", True)
+# Run the 4-int64 forward capacity/digest agreement on a CPU Gloo sibling group instead of a CUDA all-reduce +
+# .tolist(), eliminating a mid-forward GPU synchronization stall at the first MoE layer of every step (on).
+EP_CPU_AGREE = env_flag("HALO_EP_CPU_AGREE", True)
 # Device-side spin budget for the dispatch/combine NVLink barrier, in seconds (DeepEP's own default is 100). The clock
 # starts when a rank enters the barrier, so it bounds rank skew, not idle time; save paths and teardown first align
 # ranks on host-blocking collectives. Raise it only for a legitimately skewed phase that can outlast it.
@@ -41,6 +44,9 @@ DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
 EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 4096)
 # The expert weight-gradient GEMMs computed while the dispatch's backward combine transfers, not before it.
 EP_WGRAD_OVERLAP = env_flag("HALO_EP_WGRAD_OVERLAP", True)
+# Allow shared-expert-under-combine and deferred expert weight-gradient overlap inside sync-free MoE CUDA graphs
+# (4,096 and 8,192 tokens per rank), where DeepEP async stream events capture directly into the graph (on).
+EP_GRAPH_OVERLAP = env_flag("HALO_EP_GRAPH_OVERLAP", True)
 # A forward whose agreed capacity is at most the sync-free budget in tokens per rank dispatches with its receive counts
 # kept on the device, the receive sized for the most every rank can send: no host wait per layer, and the block can
 # replay as CUDA graphs. Its buffers are sized for that worst case, ep_size times the tokens a rank holds; the quack
