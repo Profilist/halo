@@ -193,6 +193,39 @@ Two setups raise rather than wrap:
     construction (a SentenceTransformer, a BERT-family classification backbone) are still wrapped at
     the root.
 
+### The vocab-parallel input embedding
+
+`HALO_VOCAB_PARALLEL_EMBED=1` (off) serves the input embedding from FSDP2's row shards instead of gathering it
+(`halo/distributed/vocab_parallel_embedding.py`). The dense path all-gathers the `[vocab, hidden]` table at the step's
+start and reduce-scatters a mostly-zero gradient of the same size as the backward's last collective (Lightning: 0.70 GB
+of bf16 gather and a 1.41 GB fp32 reduce-scatter per step), and ZeRO-2 holds the gathered table through the
+activation peak.
+
+With the knob on, `apply_fsdp2_per_layer` wraps the embedding as a group of its own, so the backbone's group keeps the
+final norm alone. It then drops that group's forward hooks and replaces the module's forward:
+
+- The parameter stays FSDP2's sharded one, so the optimizer, the clip, zero_grad, checkpoints and resume read it as
+  before. The group refuses an unshard and skips FSDP2's post-backward, and the bf16-wire install leaves it out
+  (`is_vocab_parallel_group`).
+- The forward pads each rank's ids to the declared tokens per forward (`forward_token_budget`) with -1. It all-gathers
+  them on a process group of the embedding's own over the data-parallel ranks, so the exchange does not queue behind
+  FSDP2's prefetched gathers. Each rank looks up the tokens its rows own, zeros elsewhere, and a reduce-scatter
+  returns each rank its rows: the dense lookup's bits, since each row is one value plus zeros.
+- The backward all-gathers the output gradients and sums each owned row over every rank's tokens in fp32 with the
+  embedding backward's kernel, in a fixed order (no `index_add_`). It scales by FSDP2's average `1/N`, rounds once to
+  the parameter dtype and sets or adds the sharded gradient as FSDP2's reduce does, running its post-accumulate hooks.
+  It reduces in every backward, a no-sync microstep's included, where FSDP2 accumulates fp32 until the window's last.
+- A forward without grad (eval, generation) gathers the shard on the same group and runs `F.embedding`, at any length.
+
+The gradient is deterministic but not FSDP2's bits: FSDP2 rounds each rank's sum to bf16 before its fp32 reduce, so a
+row many tokens hit can move by a bf16 ulp. The wrap refuses, as an expected fallback, a tied or MTP head, a
+multimodal config, an embedding that is not a plain trainable `nn.Embedding` or whose weight is a DTensor (TP), HSDP,
+one rank, a data-parallel mesh smaller than the world (its own group would split the world's communicator on those
+ranks alone), rows that do not split evenly, undeclared tokens per forward or more than
+`HALO_VOCAB_PARALLEL_EMBED_MAX_TOKENS`, a weight FSDP2 leaves out and divide factors other than a plain average. A
+training forward of more tokens than declared raises. The extra process group is one more NCCL communicator per
+data-parallel group.
+
 ## ZeRO-2 vs ZeRO-3 (`reshard_after_forward`)
 
 `fsdp_reshard_after_forward` chooses how FSDP2 holds parameters between forward and backward; both

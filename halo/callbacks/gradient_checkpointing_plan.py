@@ -18,6 +18,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.distributed.vocab_parallel_embedding import VOCAB_PARALLEL_EMBED
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -257,7 +258,8 @@ def build_plan_fingerprint(
     training_config, model, parallelism_config: ParallelismConfig, *, num_layers: int, total_device_bytes: int
 ) -> dict:
     """The run inputs an unfinished plan's record must match to floor this run's: model shape, row shape, parallel
-    layout, device, attention backend, and the torch and transformers versions."""
+    layout (the vocab-parallel embedding included), device, attention backend, and the torch and transformers
+    versions."""
     text_config = model.config.get_text_config()
     return {
         "model_type": text_config.model_type,
@@ -274,6 +276,7 @@ def build_plan_fingerprint(
         "cp_size": parallelism_config.cp_size,
         "tp_size": parallelism_config.tp_size,
         "expert_tp_size": parallelism_config.expert_tp_size,
+        "vocab_parallel_embed": VOCAB_PARALLEL_EMBED,
         "gpu_model": detect_gpu_model(),
         "total_device_bytes": total_device_bytes,
         "torch": torch.__version__,
