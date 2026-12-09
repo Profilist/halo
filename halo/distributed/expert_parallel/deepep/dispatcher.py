@@ -361,36 +361,7 @@ class DeepEPDispatcher:
                 replayed[0]._halo_mxfp8_recv = mxfp8_recv
             return (*replayed, slot["recv_counts"])
         agreed = self.agree_dispatch(x.shape[0], topk_idx.shape[1])
-        sends_mxfp8 = mxfp8 and self.dispatches_mxfp8(agreed, sync_free=sync_free)
-        if mxfp8 and not sends_mxfp8:
-            # In dispatches_mxfp8's order, so the kind names the first gate that fell.
-            if not (EP_MXFP8_DISPATCH and self.backend.SUPPORTS_MXFP8_DISPATCH):
-                record_fallback(
-                    "mxfp8-dispatch-off:setup",
-                    "Dispatches send bf16 rows: HALO_EP_MXFP8_DISPATCH is off or the backend carries no MXFP8 rows",
-                    expected=True,
-                )
-            elif sync_free:
-                record_fallback(
-                    "mxfp8-dispatch-off:sync-free", "A sync-free dispatch sends bf16 rows, not MXFP8", expected=True
-                )
-            elif self.hidden_dim % PACKED_SCALE_COLUMNS != 0:
-                record_fallback(
-                    "mxfp8-dispatch-off:width",
-                    "Dispatches send bf16 rows: a hidden width of %d is off whole packed scale words (%d columns)",
-                    self.hidden_dim,
-                    PACKED_SCALE_COLUMNS,
-                    expected=True,
-                )
-            else:
-                record_fallback(
-                    "mxfp8-dispatch-off:tokens",
-                    "A dispatch of %d tokens per rank, below HALO_EP_MXFP8_DISPATCH_MIN_TOKENS=%d, sends bf16 rows",
-                    agreed.capacity,
-                    EP_MXFP8_DISPATCH_MIN_TOKENS,
-                    expected=True,
-                )
-        mxfp8 = sends_mxfp8
+        mxfp8 = mxfp8 and self.dispatches_mxfp8(agreed, sync_free=sync_free)
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
             x, topk_idx, topk_weights, self, sync_free, mxfp8, keep_mxfp8
         )
@@ -417,14 +388,39 @@ class DeepEPDispatcher:
         ``HALO_EP_MXFP8_DISPATCH``, on a backend that carries them, off the sync-free path, at a hidden width whole
         packed scale words cover (``PACKED_SCALE_COLUMNS``, as the rows carry four 32-column scales to an int32), and
         where the group agreed on at least ``HALO_EP_MXFP8_DISPATCH_MIN_TOKENS`` tokens per rank. Every input is the
-        layer's or the group's own agreement, so every rank answers alike."""
-        return (
-            EP_MXFP8_DISPATCH
-            and self.backend.SUPPORTS_MXFP8_DISPATCH
-            and not sync_free
-            and self.hidden_dim % PACKED_SCALE_COLUMNS == 0
-            and agreed.capacity >= EP_MXFP8_DISPATCH_MIN_TOKENS
-        )
+        layer's or the group's own agreement, so every rank answers alike. The first gate that keeps the rows bf16 is
+        an expected fallback."""
+        if not (EP_MXFP8_DISPATCH and self.backend.SUPPORTS_MXFP8_DISPATCH):
+            record_fallback(
+                "mxfp8-dispatch-off:setup",
+                "Dispatches send bf16 rows: HALO_EP_MXFP8_DISPATCH is off or the backend carries no MXFP8 rows",
+                expected=True,
+            )
+            return False
+        if sync_free:
+            record_fallback(
+                "mxfp8-dispatch-off:sync-free", "A sync-free dispatch sends bf16 rows, not MXFP8", expected=True
+            )
+            return False
+        if self.hidden_dim % PACKED_SCALE_COLUMNS != 0:
+            record_fallback(
+                "mxfp8-dispatch-off:width",
+                "Dispatches send bf16 rows: a hidden width of %d is off whole packed scale words (%d columns)",
+                self.hidden_dim,
+                PACKED_SCALE_COLUMNS,
+                expected=True,
+            )
+            return False
+        if agreed.capacity < EP_MXFP8_DISPATCH_MIN_TOKENS:
+            record_fallback(
+                "mxfp8-dispatch-off:tokens",
+                "A dispatch of %d tokens per rank, below HALO_EP_MXFP8_DISPATCH_MIN_TOKENS=%d, sends bf16 rows",
+                agreed.capacity,
+                EP_MXFP8_DISPATCH_MIN_TOKENS,
+                expected=True,
+            )
+            return False
+        return True
 
     def _sends_mxfp8_gradient(self, handle: object, slot: dict | None) -> bool:
         """Whether the backward of the combine over ``handle`` dispatches the gradient as MXFP8 rows
