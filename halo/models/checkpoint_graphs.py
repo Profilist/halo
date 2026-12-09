@@ -21,6 +21,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels import gpu_fallback
+from halo.kernels.deferred_weight_grads import capture_deferred_weight_grads
 from halo.log import warn_once
 from halo.runtime.ranks import is_global_main_process
 
@@ -592,11 +593,21 @@ class _CapturedLayer:
 
     def _gradients(self, output: torch.Tensor, hidden: torch.Tensor, *, retain_graph: bool) -> tuple:
         """The gradients of ``hidden`` (``None`` where it takes none) and of the trainable parameters."""
-        inputs = ([hidden] if self.input_needs_grad else []) + [self.parameters[index] for index in self.trainable]
-        gradients = torch.autograd.grad(
-            output, inputs, self.output_gradient, allow_unused=True, retain_graph=retain_graph
-        )
-        return gradients if self.input_needs_grad else (None, *gradients)
+        trainable_params = [self.parameters[index] for index in self.trainable]
+        inputs = ([hidden] if self.input_needs_grad else []) + trainable_params
+        with capture_deferred_weight_grads(trainable_params) as deferred:
+            gradients = torch.autograd.grad(
+                output, inputs, self.output_gradient, allow_unused=True, retain_graph=retain_graph
+            )
+        offset = 1 if self.input_needs_grad else 0
+        merged = list(gradients)
+        for i, param in enumerate(trainable_params):
+            captured = deferred.get(id(param))
+            if captured is not None:
+                prev = merged[offset + i]
+                merged[offset + i] = captured if prev is None else prev + captured
+        result = tuple(merged)
+        return result if self.input_needs_grad else (None, *result)
 
     def reads_parameters_of(self, call: _Call) -> bool:
         """Whether the pinned parameters the graphs read in place are still the call's, where they were at capture."""
