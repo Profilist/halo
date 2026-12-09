@@ -242,10 +242,23 @@ def test_the_fused_warm_up_covers_every_variant(device) -> None:
     assert _compiled_kernels() == compiled, "a step compiled a fused kernel the warm-up left out"
 
 
+def _stack_step(model, ids, knob: str) -> list[torch.Tensor]:
+    model.zero_grad(set_to_none=True)
+    with patch.dict("os.environ", {"HALO_FUSED_ADD_NORM": knob}):
+        output = model(input_ids=ids, labels=ids, use_cache=False)
+        output.loss.backward()
+    return [output.logits.detach()] + [p.grad for p in model.parameters()]
+
+
+def _gap(a: torch.Tensor | None, b: torch.Tensor | None) -> float:
+    return 0.0 if a is None and b is None else (a.float() - b.float()).abs().max().item()
+
+
 def test_the_handoff_keeps_a_stacks_bits(device) -> None:
     """A Nemotron-H stack at 1,024 wide past every graph budget, every other block under the scoped reentrant
-    checkpoint: with the hand-off on, every block but the last fuses its successor's norm, and the logits and every
-    gradient match the hand-off off bit for bit."""
+    checkpoint, deterministic algorithms on: with the hand-off on, every block but the last fuses its successor's norm,
+    the logits match the hand-off off bit for bit, and so does every gradient that two runs with it off agree on; one
+    they don't (a backward kernel's atomics) moves by no more than twice their gap."""
     apply_nemotron_h_patches()
     torch.manual_seed(_SEED)
     model = NemotronHForCausalLM(NemotronHConfig(**{**TINY_NEMOTRON_H_CONFIG, "hidden_size": 1024}))
@@ -255,20 +268,26 @@ def test_the_handoff_keeps_a_stacks_bits(device) -> None:
         block.gradient_checkpointing = False
     generator = torch.Generator(device=device).manual_seed(_SEED)
     ids = torch.randint(0, model.config.vocab_size, (2, 4200), generator=generator, device=device)
+    names = ["logits"] + [name for name, _ in model.named_parameters()]
     fused = []
-    results = []
-    for knob in ("0", "1"):
-        model.zero_grad(set_to_none=True)
-        with (
-            patch.dict("os.environ", {"HALO_FUSED_ADD_NORM": knob}),
-            patch.object(nemotron_h, "add_residual_rms_norm", lambda *a: fused.append(1) or add_residual_rms_norm(*a)),
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        with patch.object(
+            nemotron_h, "add_residual_rms_norm", lambda *a: fused.append(1) or add_residual_rms_norm(*a)
         ):
-            output = model(input_ids=ids, labels=ids, use_cache=False)
-            output.loss.backward()
-        results.append([output.logits.detach()] + [p.grad for p in model.parameters()])
+            plain, again, ours = (_stack_step(model, ids, knob) for knob in ("0", "0", "1"))
+    finally:
+        torch.use_deterministic_algorithms(False)
+    noise = {name: _gap(a, b) for name, a, b in zip(names, plain, again, strict=True)}
+    moved = {name: _gap(a, b) for name, a, b in zip(names, ours, plain, strict=True)}
+    log(
+        f"  hand-off stack: {len(fused)} fused norms; repeat gaps {[n for n, g in noise.items() if g]}; moved "
+        f"{ {n: (g, noise[n]) for n, g in moved.items() if g} }"
+    )
     assert len(fused) == len(model.model.layers) - 1, f"{len(fused)} blocks fused their successor's norm"
-    for index, (ours, theirs) in enumerate(zip(*reversed(results), strict=True)):
-        assert (ours is None and theirs is None) or torch.equal(ours, theirs), f"output {index} moved"
+    assert noise["logits"] == 0.0 and moved["logits"] == 0.0, "the forward moved"
+    beyond = [name for name in names if moved[name] > 2 * noise[name]]
+    assert not beyond, f"the hand-off moved past the run-to-run gap: { {n: (moved[n], noise[n]) for n in beyond} }"
 
 
 @gpu_test_main(exact_world_size=1, prefix="residual_rms_norm")
