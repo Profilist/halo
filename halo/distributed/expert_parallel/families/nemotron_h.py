@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # On Hopper, where the routed experts run torch's grouped GEMMs, their plain relu2 (two kernels forward, three backward
 # over the [rows, width] plane) runs as relu_squared's one kernel each way with the same bits, from this many elements.
 ROUTED_RELU2_KERNEL = env_flag("HALO_HOPPER_PLAIN_RELU2", False)
-ROUTED_RELU2_MIN_ELEMENTS = env_non_negative_int("HALO_HOPPER_PLAIN_RELU2_MIN_ELEMENTS", 8192 * 6 * 1856)
+ROUTED_RELU2_MIN_ELEMENTS = env_non_negative_int("HALO_HOPPER_PLAIN_RELU2_MIN_ELEMENTS", 4096 * 6 * 1856)
 
 
 @functools.cache
