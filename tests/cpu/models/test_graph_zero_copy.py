@@ -1,8 +1,6 @@
 #!/usr/bin/env python
 """CPU tests for ``HALO_GRAPH_ZERO_COPY`` and ``HALO_EP_CPU_AGREE``."""
 
-import sys
-
 import pytest
 
 from halo.distributed.expert_parallel.deepep import settings as deepep_settings
@@ -20,4 +18,4 @@ def test_ep_cpu_agree_default():
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

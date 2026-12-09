@@ -85,7 +85,9 @@ def _accumulate(weight: torch.Tensor, compute: Callable[[], torch.Tensor]) -> No
         weight.grad.add_(grad)
 
 
-def _capture_grad(captured: dict[int, torch.Tensor | None], weight: torch.Tensor, compute: Callable[[], torch.Tensor]) -> None:
+def _capture_grad(
+    captured: dict[int, torch.Tensor | None], weight: torch.Tensor, compute: Callable[[], torch.Tensor]
+) -> None:
     grad = compute()
     if grad.stride() != weight.stride():
         grad = torch.empty_like(weight).copy_(grad)

@@ -93,7 +93,9 @@ def run(ctx):
         blk.w.grad = None
         ref_blk.w.grad = None
 
-    captured = blk._checkpoint_graphs.captured is not None and blk._checkpoint_graphs.captured.backward_graph is not None
+    captured = (
+        blk._checkpoint_graphs.captured is not None and blk._checkpoint_graphs.captured.backward_graph is not None
+    )
     log(f"bit_exact={exact}, backward_graph_captured={captured}")
     return {"checks": {"bit_exact": exact, "backward_graph_captured": captured}}
 

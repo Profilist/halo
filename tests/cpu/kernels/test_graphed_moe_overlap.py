@@ -1,8 +1,6 @@
 #!/usr/bin/env python
 """CPU tests for ``HALO_EP_GRAPH_OVERLAP`` and ``capture_deferred_weight_grads``."""
 
-import sys
-
 import pytest
 import torch
 
@@ -50,4 +48,4 @@ def test_capture_deferred_weight_grads_under_autograd_grad():
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

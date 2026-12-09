@@ -3,7 +3,10 @@
 
 import logging
 
-import halo  # noqa: F401 — apply process-wide env defaults (e.g. HALO_CUDA_MAX_CONNECTIONS) before trl initializes CUDA
+# First, so HALO_CUDA_MAX_CONNECTIONS applies before trl's import initializes CUDA.
+import halo  # noqa: F401
+
+# isort: split
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback

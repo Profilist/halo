@@ -420,9 +420,7 @@ class _CapturedLayer:
         self.dropped = False
         self.live_parameters: list[torch.Tensor] = []
         alias_hidden = (
-            uses_graph_zero_copy()
-            and call.hidden.is_contiguous()
-            and _is_live_static(_static_outputs, call.hidden)
+            uses_graph_zero_copy() and call.hidden.is_contiguous() and _is_live_static(_static_outputs, call.hidden)
         )
         self.hidden = (
             call.hidden.detach()
@@ -802,7 +800,12 @@ class _LayerGraphs:
                     return None
                 names, _ = distinct.setdefault(id(value), ([], value))
                 names.append(name)
-                if expected != (name, tuple(value.shape), value.dtype, len(distinct) - 1 if len(names) == 1 else list(distinct).index(id(value))):
+                if expected != (
+                    name,
+                    tuple(value.shape),
+                    value.dtype,
+                    len(distinct) - 1 if len(names) == 1 else list(distinct).index(id(value)),
+                ):
                     return None
             elif expected != (name, value):
                 return None
