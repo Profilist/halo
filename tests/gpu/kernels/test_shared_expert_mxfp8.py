@@ -215,17 +215,31 @@ def run(ctx):
             f"fused_product_matches_relu_squared_then_the_mxfp8_linear[rows={rows}]",
             functools.partial(test_the_fused_product_matches_relu_squared_then_the_mxfp8_linear, device, rows),
         )
-    for name, test in (
-        ("an_inner_shared_expert_multiplies_on_mxfp8", test_an_inner_shared_expert_multiplies_on_mxfp8),
-        ("the_edge_layers_and_short_forwards_stay_bf16", test_the_edge_layers_and_short_forwards_stay_bf16),
-        ("the_recompute_keeps_the_plain_runs_gradients", test_the_recompute_keeps_the_plain_runs_gradients),
-        (
-            "the_warm_up_skips_the_shared_experts_no_forward_reaches",
-            test_the_warm_up_skips_the_shared_experts_no_forward_reaches,
-        ),
-        ("the_control_with_scales_one_tile_off_fails", test_the_control_with_scales_one_tile_off_fails),
-    ):
-        record_check(checks, name, functools.partial(test, device))
+    record_check(
+        checks,
+        "an_inner_shared_expert_multiplies_on_mxfp8",
+        functools.partial(test_an_inner_shared_expert_multiplies_on_mxfp8, device),
+    )
+    record_check(
+        checks,
+        "the_edge_layers_and_short_forwards_stay_bf16",
+        functools.partial(test_the_edge_layers_and_short_forwards_stay_bf16, device),
+    )
+    record_check(
+        checks,
+        "the_recompute_keeps_the_plain_runs_gradients",
+        functools.partial(test_the_recompute_keeps_the_plain_runs_gradients, device),
+    )
+    record_check(
+        checks,
+        "the_warm_up_skips_the_shared_experts_no_forward_reaches",
+        functools.partial(test_the_warm_up_skips_the_shared_experts_no_forward_reaches, device),
+    )
+    record_check(
+        checks,
+        "the_control_with_scales_one_tile_off_fails",
+        functools.partial(test_the_control_with_scales_one_tile_off_fails, device),
+    )
     return {"checks": checks}
 
 
