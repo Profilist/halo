@@ -129,13 +129,20 @@ def test_the_settings_leave_the_budget_unset_and_the_bound_off(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "capacity, sync_free, expected", [(4096, True, False), (4096, False, True), (8192, True, True)]
+    "capacity, sync_free, graph_overlap, expected",
+    [(4096, True, False, False), (4096, True, True, True), (4096, False, False, True), (8192, True, False, True)],
 )
-def test_the_shared_expert_overlap_is_off_within_the_budget(monkeypatch, capacity, sync_free, expected):
+def test_the_shared_expert_overlap_within_the_budget_follows_the_graph_overlap(
+    monkeypatch, capacity, sync_free, graph_overlap, expected
+):
+    """Within the sync-free budget, whose forwards replay as CUDA graphs, the shared expert runs under the combine only
+    with HALO_EP_GRAPH_OVERLAP (the combine's events then capture into the graph); off, it stays on the current
+    stream."""
     monkeypatch.setattr(ep_layer, "_SHARED_OVERLAP", None)
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_DISPATCH", True)
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", 4096)
     monkeypatch.setattr(ep_layer, "EP_OVERLAP_MIN_TOKENS", 4096)
+    monkeypatch.setattr(ep_layer, "EP_GRAPH_OVERLAP", graph_overlap)
     layer = SimpleNamespace(
         ep_size=8,
         _dispatch_stays_on_device=lambda: sync_free,
@@ -144,21 +151,31 @@ def test_the_shared_expert_overlap_is_off_within_the_budget(monkeypatch, capacit
     assert EPMoELayerBase._agree_shared_overlap(layer, capacity, 6) is expected
 
 
-@pytest.mark.parametrize("capturing", [False, True])
-def test_the_weight_gradient_window_stays_shut_in_a_captured_backward(monkeypatch, capturing):
-    """A sync-free block's captured backward runs under ``torch.autograd.grad``, where nothing defers: the combine's
-    backward opens the expert weight gradients' window only outside a capture."""
+@pytest.mark.parametrize(
+    "capturing, graph_overlap, collecting, opens",
+    [(False, False, False, True), (True, False, True, False), (True, True, False, False), (True, True, True, True)],
+)
+def test_the_weight_gradient_window_opens_in_a_captured_backward_only_to_collect(
+    monkeypatch, capturing, graph_overlap, collecting, opens
+):
+    """A sync-free block's captured backward runs under ``torch.autograd.grad``: the combine's backward opens the
+    expert weight gradients' window there only with HALO_EP_GRAPH_OVERLAP inside the capture's collecting scope, and
+    then queues no end-of-backward callback into the capture."""
     opened = []
     monkeypatch.setattr(dispatcher_mod, "EP_WGRAD_OVERLAP", True)
+    monkeypatch.setattr(dispatcher_mod, "EP_GRAPH_OVERLAP", graph_overlap)
     monkeypatch.setattr(dispatcher_mod, "EP_OVERLAP_MIN_TOKENS", 4)
-    monkeypatch.setattr(dispatcher_mod, "open_weight_grad_window", lambda: opened.append(True))
+    monkeypatch.setattr(dispatcher_mod, "is_capturing_deferred_weight_grads", lambda: collecting)
+    monkeypatch.setattr(
+        dispatcher_mod, "open_weight_grad_window", lambda queue_callback: opened.append(queue_callback)
+    )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     backend = SimpleNamespace(combine_backward=lambda grad, handle, mxfp8=False: grad)
     ctx = SimpleNamespace(
         dispatcher=SimpleNamespace(backend=backend), handle=None, input_dtype=torch.float32, mxfp8_gradient=False
     )
     dispatcher_mod._combine_backward(ctx, torch.zeros(8, 2))
-    assert opened == ([] if capturing else [True])
+    assert opened == ([not capturing] if opens else [])
 
 
 if __name__ == "__main__":

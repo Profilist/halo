@@ -401,8 +401,9 @@ class EPMoELayerBase(
 
     def _agree_shared_overlap(self, tokens: int, top_k: int) -> bool:
         """COLLECTIVE once per forward (the dispatch's agreement) unless forced: decided on the capacity every rank
-        agreed on, as the order the shared expert is built in sets the order its gradient hooks reduce in. Off within
-        the sync-free budget, whose forwards replay as CUDA graphs: the shared expert stays on the current stream."""
+        agreed on, as the order the shared expert is built in sets the order its gradient hooks reduce in. Within the
+        sync-free budget, whose forwards replay as CUDA graphs, only under the combine and only with
+        ``HALO_EP_GRAPH_OVERLAP`` (the combine's events capture into the graph); else on the current stream."""
         if _SHARED_OVERLAP is not None:
             return _SHARED_OVERLAP
         if self.ep_size <= 1:

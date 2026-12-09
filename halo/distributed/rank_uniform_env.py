@@ -18,6 +18,8 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_CPU_AGREE,
+    EP_GRAPH_OVERLAP,
     EP_UNPADDED_DISPATCH,
 )
 from halo.distributed.expert_parallel.placement import EXPERT_PLACEMENT
@@ -41,6 +43,9 @@ def rank_uniform_settings() -> dict[str, object]:
     derives it from topology identically on every rank of a group."""
     return {
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
+        # Gloo against NCCL for the forward's agreement; the shared expert's order beside the combine in graphs.
+        "HALO_EP_CPU_AGREE": EP_CPU_AGREE,
+        "HALO_EP_GRAPH_OVERLAP": EP_GRAPH_OVERLAP,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_COMBINE_NUM_SMS": DEEPEP_COMBINE_NUM_SMS,

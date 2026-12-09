@@ -31,18 +31,21 @@ def _close_at_backward_end(queued: list[Callable[[], None]]) -> None:
 @contextlib.contextmanager
 def capture_deferred_weight_grads(targets: list[torch.Tensor]) -> Iterator[dict[int, torch.Tensor | None]]:
     """Collect deferred weight gradients for ``targets`` inside a ``torch.autograd.grad`` call (such as a CUDA graph
-    backward capture) where autograd captures leaf gradients instead of running ``AccumulateGrad``."""
+    backward capture) where autograd captures leaf gradients instead of running ``AccumulateGrad``. A window opened
+    inside is computed by the scope's end, or dropped where the scope raises, as its layer's backward then runs again
+    eagerly; one open outside it is set aside meanwhile, so neither takes the other's gradients."""
     global _captured_grads, _window
-    prev_grads = _captured_grads
+    prev_grads, outer = _captured_grads, _window
     captured: dict[int, torch.Tensor | None] = {id(t): None for t in targets}
-    _captured_grads = captured
+    _captured_grads, _window = captured, None
     try:
         yield captured
-    finally:
-        queued, _window = _window, None
-        if queued:
-            _run(queued)
-        _captured_grads = prev_grads
+    except BaseException:
+        _captured_grads, _window = prev_grads, outer
+        raise
+    queued, _window, _captured_grads = _window, outer, prev_grads
+    if queued:
+        _run(queued)
 
 
 def is_capturing_deferred_weight_grads() -> bool:

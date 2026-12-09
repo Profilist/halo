@@ -21,6 +21,9 @@ class _Captured:
     def reads_parameters_of(self, call) -> bool:
         return True
 
+    def shares_live_buffer(self, call) -> bool:
+        return False
+
 
 def _call(layer: torch.nn.Module, tokens: int = 8) -> checkpoint_graphs._Call:
     hidden = torch.zeros(1, tokens, _WIDTH)

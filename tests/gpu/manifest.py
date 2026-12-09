@@ -698,6 +698,8 @@ MANIFEST: dict[str, TestSpec] = {
     "models/test_nemotron_h_recompute_keeps.py": TestSpec(
         nproc=1, markers=("gpu", "full", "1gpu", "nemotron"), timeout=600
     ),
+    "models/test_graph_zero_copy.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "kernels/test_graphed_moe_overlap.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_nemotron_h_unchecked_layers.py": TestSpec(
         nproc=1, markers=("gpu", "full", "1gpu", "nemotron"), timeout=600
     ),
@@ -1083,6 +1085,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--expert-path torch --graphs-recompute",
             "--expert-path quack --graphs-recompute",
             "--expert-path quack --seq 2048",
+            "--expert-path quack --seq 4096",
         ),
     ),
     "parallelism/ep/test_ep_grad_hook_buckets.py": TestSpec(

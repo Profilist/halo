@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from halo.distributed.expert_parallel.deepep import settings as deepep_settings
+from halo.kernels import deferred_weight_grads
 from halo.kernels.deferred_weight_grads import (
     capture_deferred_weight_grads,
     defer_weight_grad,
@@ -45,6 +46,26 @@ def test_capture_deferred_weight_grads_under_autograd_grad():
     assert torch.allclose(gx, dy @ w)
     assert captured[id(w)] is not None
     assert torch.allclose(captured[id(w)], dy.t() @ x)
+
+
+def test_a_window_open_outside_the_scope_keeps_its_own_gradients():
+    """A window open when a graphed layer's backward starts is set aside: the scope's weight gradients neither join it
+    nor run its eager accumulations inside the capture."""
+    outer = []
+    open_weight_grad_window(queue_callback=False)
+    deferred_weight_grads._window.append(lambda: outer.append("outer"))
+    x = torch.randn(8, 16, requires_grad=True)
+    w = torch.randn(12, 16, requires_grad=True)
+    y = _DeferLinear.apply(x, w)
+    with capture_deferred_weight_grads([w]) as captured:
+        open_weight_grad_window(queue_callback=False)
+        torch.autograd.grad(y, (x, w), torch.ones_like(y), allow_unused=True)
+    assert torch.allclose(captured[id(w)], torch.ones_like(y).t() @ x), "the scope's own window did not run"
+    assert outer == [], "the outer window ran inside the scope"
+    run_outer = take_deferred_weight_grads()
+    assert run_outer is not None
+    run_outer()
+    assert outer == ["outer"]
 
 
 if __name__ == "__main__":

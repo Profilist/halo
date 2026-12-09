@@ -2,11 +2,12 @@
 """GPU test verifying bit-exact zero-copy inter-layer CUDA graph chaining and fast-path replay."""
 
 import functools
-import os
+from unittest import mock
 
 import torch
 import torch.nn as nn
 
+from halo.models import checkpoint_graphs
 from halo.models.checkpoint_graphs import (
     graphed_checkpoint_func,
     register_graph_safe_layer,
@@ -30,7 +31,11 @@ register_graph_safe_layer(_TinyBlock, lambda m: True, lambda m, kw: None)
 
 
 def _run_chain(device, *, zero_copy: bool):
-    os.environ["HALO_GRAPH_ZERO_COPY"] = "1" if zero_copy else "0"
+    with mock.patch.object(checkpoint_graphs, "GRAPH_ZERO_COPY", zero_copy):
+        return _chain(device)
+
+
+def _chain(device):
     torch.manual_seed(0)
     blocks = nn.ModuleList([_TinyBlock(128).to(device=device, dtype=torch.bfloat16) for _ in range(4)])
     register_pinned_parameters(blocks.parameters())

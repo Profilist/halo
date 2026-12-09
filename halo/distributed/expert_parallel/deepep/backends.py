@@ -40,6 +40,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_MXFP8_RECV_CACHE,
     EP_UNPADDED_DISPATCH,
 )
+from halo.env import nccl_timeout
 from halo.hardware import current_device
 from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier, quantize_rows
 from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
@@ -57,23 +58,21 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
-# Lazy CPU Gloo mirror of the world group for zero-GPU-sync 4-int64 forward capacity agreement.
-_cpu_world_gloo: list[object] = []
+# The world's CPU gloo group the forward's agreement runs on (HALO_EP_CPU_AGREE), built at the first agreement.
+_cpu_world_gloo: list[dist.ProcessGroup] = []
 
 
-def _gloo_agree_group(group) -> object | None:
-    """Return a CPU Gloo mirror of ``group`` when ``EP_CPU_AGREE`` is on and ``group`` spans the whole world, else
-    None (falls back to CUDA NCCL all-reduce). Creating a Gloo world group is a world collective, so restricting to
-    full-world EP groups guarantees every rank enters together."""
-    if not (EP_CPU_AGREE and has_process_group()):
+def _gloo_agree_group(group) -> dist.ProcessGroup | None:
+    """COLLECTIVE over the world on first use. A CPU gloo group over the world when ``EP_CPU_AGREE`` is on, gloo is
+    built in and ``group`` spans the world (building one is a world collective, which every rank's first MoE layer
+    reaches together); else None, for the NCCL all-reduce. A build that fails raises: a rank falling back alone would
+    run the other collective than its peers and hang."""
+    if not (EP_CPU_AGREE and has_process_group() and dist.is_gloo_available()):
         return None
     if dist.get_world_size(group) != dist.get_world_size():
         return None
     if not _cpu_world_gloo:
-        try:
-            _cpu_world_gloo.append(dist.new_group(backend="gloo"))
-        except Exception:
-            _cpu_world_gloo.append(None)
+        _cpu_world_gloo.append(dist.new_group(backend="gloo", timeout=nccl_timeout()))
     return _cpu_world_gloo[0]
 
 
@@ -791,3 +790,6 @@ def free_all_ep_buffers() -> None:
     order, which every rank of a group shares whatever its collector reclaimed."""
     for arena in list(_Arena._registry.values()):
         arena._free()
+    for group in _cpu_world_gloo:
+        dist.destroy_process_group(group)
+    _cpu_world_gloo.clear()

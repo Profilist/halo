@@ -531,6 +531,10 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   checkpoint, each reason logged once on rank 0.
 - **Static buffers.** The graphs read static copies of the input, of each keyword tensor and of the parameters, which
   each first pass refreshes, as FSDP2 frees the unsharded parameters after backward and may gather them elsewhere.
+  Under `HALO_GRAPH_ZERO_COPY` (on) a layer without collectives whose input is the previous such layer's static output
+  reads that buffer in place, any layer its output gradient from the next layer's static input gradient, and a replay
+  that would overwrite such a buffer while another forward still reads it runs eagerly. An EP block keeps its own
+  static input, as whether a shared buffer is busy turns on per-rank replays its ranks' agreement does not cover.
   Keyword scalars and every shape belong to the captured key. Outputs are written outside the graphs' one pool per
   device, which then holds only what each graph is done with by its end, since the backward graphs replay in the reverse
   of their capture.
@@ -575,7 +579,7 @@ valid slots, and the combine only the received rows, so the loss and gradients e
 torch's grouped path the elementwise expert kernels run over the whole bound, `ep_size` times a rank's slots, so the
 budget stays at 2,048 there and on any device below 128 GiB; on the quack expert FFN (SM100/SM103) it is the largest of 8,192, 4,096 and 2,048 whose worst-case
 buffers (`sync_free_worst_case_bytes`: every EP layer's receive and slots held for the step, plus one layer's backward
-temporaries) fit 30% of the device, about 24 GB for Lightning at ep8 and 4,096 tokens and 48 GB at 8,192, so B200 and B300 take 8,192. The block's checkpointed calls replay as graphs up to that budget (`CollectiveGraphHooks.tokens`), past `HALO_CHECKPOINT_GRAPH_TOKENS`: at 8192x1 the MoE blocks replay recompute-free while the recompute plan unchecks the Mamba and attention blocks, which then replay as unchecked graphs. The combine's backward opens the expert weight gradients' window only outside a capture: a captured backward runs under `torch.autograd.grad`, where none defers. `HALO_EP_BOUNDED_SYNC_FREE`
+temporaries) fit 30% of the device, about 24 GB for Lightning at ep8 and 4,096 tokens and 48 GB at 8,192, so B200 and B300 take 8,192. The block's checkpointed calls replay as graphs up to that budget (`CollectiveGraphHooks.tokens`), past `HALO_CHECKPOINT_GRAPH_TOKENS`: at 8192x1 the MoE blocks replay recompute-free while the recompute plan unchecks the Mamba and attention blocks, which then replay as unchecked graphs. Under `HALO_EP_GRAPH_OVERLAP` the block's shared expert runs under the combine inside its graphs, and the combine's backward opens the expert weight gradients' window inside the captured backward too: that backward runs under `torch.autograd.grad`, so the deferred gradients collect into the capture's own outputs (`capture_deferred_weight_grads`) rather than accumulate. `HALO_EP_BOUNDED_SYNC_FREE`
 (off) sizes the slots for three times the balanced load instead, and a routing that overruns it raises on the device.
 
 The block then replays as graphs through the layer's `CollectiveGraphHooks` (`HALO_EP_CHECKPOINT_GRAPHS`):
