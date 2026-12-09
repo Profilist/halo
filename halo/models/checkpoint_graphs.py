@@ -1058,7 +1058,7 @@ class _LayerGraphs:
             _log_refusal(
                 layer,
                 "a rank's first two calls differ, and a layer running collectives captures on all",
-                expected=False,
+                expected=True,
                 slug="first-calls-differ",
             )
             return eager()
@@ -1127,7 +1127,7 @@ class _LayerGraphs:
             _log_refusal(
                 layer,
                 "its first two calls differ in shape, and graphs capture only in the warm-up",
-                expected=False,
+                expected=True,
                 slug="first-calls-differ",
             )
         return eager()
