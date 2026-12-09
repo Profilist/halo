@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import ClassVar
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from transformers.activations import ACT2FN
 
@@ -45,7 +46,9 @@ from halo.kernels.moe_route_sort import (
 from halo.kernels.row_sum import warm_row_sum
 from halo.models.gradient_checkpointing import active_recompute_scope, recompute_keep
 from halo.models.moe.expert_layout import ExpertLayoutKind
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.collectives import collective_device
+from halo.runtime.consensus import rank_max
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +100,8 @@ class EPExpertComputeMixin:
     # past HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS takes its MXFP8 operands there.
     _quack_expert_ffn: bool = False
     _quack_expert_mxfp8: bool = False
+    # Whether the dispatch group agreed on those two latches (_agree_expert_kernels).
+    _expert_kernels_agreed: bool = False
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -266,6 +271,40 @@ class EPExpertComputeMixin:
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
         if device.type == "cuda":
             warm_bincount(self.num_experts, device)
+
+    def _agree_expert_kernels(self) -> None:
+        """COLLECTIVE over the dispatch group, once per layer at its first dispatch, which every rank of the group
+        makes: the quack expert FFN and its MXFP8 operands stay on only where every rank kept them, as a rank sending
+        bf16 rows into a dispatch its peers send MXFP8 rows into corrupts it, and the rank-local warm-up can fall back
+        on one rank alone. A disagreement is an unexpected fallback naming the ranks that had the path off."""
+        if self._expert_kernels_agreed or self.ep_size <= 1:
+            return
+        self._expert_kernels_agreed = True
+        if not is_multi_rank_run():
+            return
+        group = self.dispatcher.dispatch_group
+        local = [int(self._quack_expert_ffn), int(self._quack_expert_mxfp8)]
+        reduced = rank_max([*local, *(-verdict for verdict in local)], group=group)
+        most, agreed = reduced[:2], [-least for least in reduced[2:]]
+        if agreed == most:
+            return
+        device = collective_device(group)
+        gathered = torch.empty(2 * dist.get_world_size(group), dtype=torch.int64, device=device)
+        dist.all_gather_into_tensor(gathered, torch.tensor(local, dtype=torch.int64, device=device), group=group)
+        ranks = dist.get_process_group_ranks(group if group is not None else dist.group.WORLD)
+        off = [rank for rank, verdicts in zip(ranks, gathered.view(-1, 2).tolist(), strict=True) if verdicts != most]
+        self._quack_expert_ffn, self._quack_expert_mxfp8 = bool(agreed[0]), bool(agreed[1])
+        record_fallback(
+            "quack-expert-ffn-disagree",
+            "%s: the quack expert FFN or its MXFP8 operands are off on ranks %s alone (a warm-up that fell back, or "
+            "quack off there); every rank of the dispatch group takes quack FFN=%s, MXFP8=%s, as a dispatch's rows take "
+            "one format on every rank",
+            type(self).__name__,
+            off,
+            self._quack_expert_ffn,
+            self._quack_expert_mxfp8,
+            expected=False,
+        )
 
     def _mxfp8_widths(self, hidden: int) -> bool:
         """Whether every axis the MXFP8 GEMMs contract over (the hidden width, the expert width and the combine's

@@ -44,7 +44,7 @@ from halo.hardware import current_device
 from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier, quantize_rows
 from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
 from halo.log import warn_once
-from halo.runtime.consensus import rank_consensus
+from halo.runtime.consensus import rank_consensus, rank_max
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
 
 if TYPE_CHECKING:
@@ -401,7 +401,7 @@ class _ElasticBackend(DeepEPBackend):
             target = arena_capacity(needed, spans_domains=d.spans_domains)
         built = self._arena.ensure(target)
         self._num_topk = num_topk
-        self._resolved_num_sms = self._resolve_num_sms(num_topk)
+        self._resolved_num_sms = self._agree_num_sms(num_topk)
         self._combine_num_sms = self._lone_pass_num_sms(DEEPEP_COMBINE_NUM_SMS)
         self._combine_grad_num_sms = self._lone_pass_num_sms(DEEPEP_COMBINE_GRAD_NUM_SMS)
         self._dispatch_num_sms = self._lone_pass_num_sms(DEEPEP_DISPATCH_NUM_SMS)
@@ -446,11 +446,14 @@ class _ElasticBackend(DeepEPBackend):
             capacity_scope.store(d.dispatch_group, gid, num_topk, agreement)
         return agreement
 
-    def _resolve_num_sms(self, num_topk: int) -> int:
+    def _agree_num_sms(self, num_topk: int) -> int:
+        """``HALO_DEEPEP_NUM_SMS``, else COLLECTIVE over the dispatch group, at a build, grow or first attach every rank
+        of it makes alike: the fewest SMs any rank's DeepEP picks, as a dispatch's ranks launch the same channels and a
+        rank's zero-division fallback is its own."""
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
         try:
-            return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            picked = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             record_fallback(
@@ -460,7 +463,20 @@ class _ElasticBackend(DeepEPBackend):
                 DEEPEP_DEFAULT_INTERNODE_NUM_SMS,
                 expected=False,
             )
-            return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+            picked = DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+        most, negated_fewest = rank_max([picked, -picked], group=self._d.dispatch_group)
+        if most != -negated_fewest:
+            record_fallback(
+                "deepep-num-sms-disagree",
+                "DeepEP picked from %d to %d SMs across the dispatch group's ranks (this rank %d); every rank takes %d, "
+                "as a dispatch's ranks launch the same channels",
+                -negated_fewest,
+                most,
+                picked,
+                -negated_fewest,
+                expected=False,
+            )
+        return -negated_fewest
 
     def _lone_pass_num_sms(self, requested: int) -> int:
         """The SMs of a pass no routed-expert compute runs beside: ``requested`` within one NVLink domain; the

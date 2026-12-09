@@ -18,14 +18,25 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_CHECKPOINT_GRAPHS,
+    EP_GRAPHS_NO_RECOMPUTE,
+    EP_MXFP8_BACKWARD_DISPATCH,
+    EP_MXFP8_DISPATCH,
+    EP_MXFP8_DISPATCH_MIN_TOKENS,
+    EP_OVERLAP_MIN_TOKENS,
+    EP_SYNC_FREE_DISPATCH,
+    EP_SYNC_FREE_TOKENS,
     EP_UNPADDED_DISPATCH,
 )
+from halo.distributed.expert_parallel.moe_layer.layer import EP_FSDP_REPLICATED
 from halo.distributed.expert_parallel.placement import EXPERT_PLACEMENT
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB, GRAD_HOOK_ASYNC, GRAD_HOOK_BUCKETS
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.kernels.moe_expert_ffn import EXPERT_FFN_ENABLED, EXPERT_FFN_MXFP8
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.checkpoint_graphs import uses_recompute_free_graphs
 from halo.models.recompute_plan import resolve_plan_margin, uses_recompute_plan
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import has_process_group
@@ -47,6 +58,21 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_DEEPEP_COMBINE_GRAD_NUM_SMS": DEEPEP_COMBINE_GRAD_NUM_SMS,
         "HALO_DEEPEP_DISPATCH_NUM_SMS": DEEPEP_DISPATCH_NUM_SMS,
         "HALO_EP_UNPADDED_DISPATCH": EP_UNPADDED_DISPATCH,
+        # A dispatch's row format (MXFP8 or bf16, both directions) and mode (sync-free or host-synced, graphed or not).
+        "HALO_EP_MXFP8_DISPATCH": EP_MXFP8_DISPATCH,
+        "HALO_EP_MXFP8_DISPATCH_MIN_TOKENS": EP_MXFP8_DISPATCH_MIN_TOKENS,
+        "HALO_EP_MXFP8_BACKWARD_DISPATCH": EP_MXFP8_BACKWARD_DISPATCH,
+        "HALO_EP_QUACK_EXPERT_FFN": EXPERT_FFN_ENABLED,
+        "HALO_EP_QUACK_EXPERT_FFN_MXFP8": EXPERT_FFN_MXFP8,
+        "HALO_EP_SYNC_FREE_DISPATCH": EP_SYNC_FREE_DISPATCH,
+        "HALO_EP_SYNC_FREE_TOKENS": EP_SYNC_FREE_TOKENS,
+        "HALO_EP_CHECKPOINT_GRAPHS": EP_CHECKPOINT_GRAPHS,
+        # Which collectives a step runs: whether only the recompute-free graphs' first backward agrees on its capture,
+        # which parameters FSDP2 shards, and the order the gradient hooks reduce in.
+        "HALO_EP_GRAPHS_NO_RECOMPUTE": EP_GRAPHS_NO_RECOMPUTE,
+        "HALO_GRAPHS_NO_RECOMPUTE": uses_recompute_free_graphs(),
+        "HALO_EP_FSDP_REPLICATED": EP_FSDP_REPLICATED,
+        "HALO_EP_OVERLAP_MIN_TOKENS": EP_OVERLAP_MIN_TOKENS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,
         "HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK": GIN_MAX_TOKENS_PER_RANK,
         # In the operator's unit, so a divergence message names a value they can grep for.
@@ -93,8 +119,9 @@ def agree_rank_uniform_env() -> None:
         "fallback), HALO_FLEX_SLIDING which one an SDPA run of a sliding-window model loads, "
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
-        "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, and the rest are wire "
-        "parameters shared by both ends of the all-to-all.",
+        "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, the EP dispatch and "
+        "graph knobs every dispatch's row format, mode and agreements, and the rest are wire parameters shared by "
+        "both ends of the all-to-all.",
     )
     # Agreed by now, so a refused count raises on every rank before a save's first gather.
     validate_checkpoint_write_threads(resolve_checkpoint_write_threads())
