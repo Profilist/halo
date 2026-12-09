@@ -250,6 +250,7 @@ changes.
 | `halo/configs/parallelism_arguments.py` | `agent-docs/parallelism/*`, `agent-docs/reference/configuration-reference.md` |
 | `halo/configs/rollout_arguments.py` | `agent-docs/reference/configuration-reference.md`, `agent-docs/training-methods/async-grpo/setup.md` |
 | `halo/log.py` | `agent-docs/reference/debugging.md` |
+| `halo/fallbacks.py` | `agent-docs/reference/debugging.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/cli.py` | `README.md` quick start, `agent-docs/reference/scripts-reference.md` |
 
 ## Entry-script plumbing & clients

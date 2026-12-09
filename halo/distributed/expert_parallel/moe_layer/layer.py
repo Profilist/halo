@@ -33,10 +33,10 @@ from halo.distributed.expert_parallel.moe_layer.placement import EPPlacementMixi
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import GRAD_HOOK_FUSED, SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag, env_optional_flag
+from halo.fallbacks import record_fallback
 from halo.hardware import current_device
 from halo.kernels.hook_casts import warm_hook_casts
 from halo.kernels.moe_expert_ffn import EXPERT_FFN_ACTIVATIONS, EXPERT_FFN_ENABLED
-from halo.log import warn_once
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -66,8 +66,6 @@ _ep_layers: weakref.WeakSet = weakref.WeakSet()
 # The same average in another summation order. 0 keeps them whole on every rank, averaged by the hooks.
 EP_FSDP_REPLICATED = env_flag("HALO_EP_FSDP_REPLICATED", True)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
-# Layer classes whose blocks were kept off their graphs by calls differing across ranks, logged once each.
-_graph_divergence_logged: set[str] = set()
 _sync_free_budget_logged: set[int] = set()
 
 
@@ -76,7 +74,19 @@ def _supports_worst_case_receive() -> bool:
     """Whether this GPU holds a sync-free receive's worst case: SM100/SM103, where the quack expert FFN runs it. Torch's
     grouped path saves four activations at every slot of it, ``ep_size`` times a rank's (1.7 GiB a Lightning layer at
     2,048 tokens), which the recompute-free graphs hold for the step with no recompute plan to see them."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    if major != 10:
+        record_fallback(
+            "sync-free-off:gpu",
+            "This GPU is SM%d%d, which cannot hold a sync-free receive's worst case on torch's grouped path: every EP "
+            "dispatch reads its receive counts on the host, and the MoE blocks run no CUDA graphs",
+            major,
+            minor,
+            expected=True,
+        )
+    return major == 10
 
 
 def _perf_span(name: str) -> contextlib.AbstractContextManager:
@@ -468,6 +478,16 @@ class EPMoELayerBase(
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
         sync_free = self._agree_sync_free(flat.shape[0], experts.shape[1])
+        keep_mxfp8 = self._quack_expert_mxfp8 and self._takes_mxfp8_receive(flat, input_dtype)
+        if self._quack_expert_mxfp8 and not keep_mxfp8:
+            record_fallback(
+                "mxfp8-recv-cache-off:torch-path",
+                "%s widens an MXFP8 receive to bf16 on arrival: this call runs off the quack expert FFN (expert "
+                "adapters, low precision or a %s input)",
+                type(self).__name__,
+                flat.dtype,
+                expected=True,
+            )
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat,
@@ -476,7 +496,7 @@ class EPMoELayerBase(
                 owner=self,
                 sync_free=sync_free,
                 mxfp8=self._quack_expert_mxfp8,
-                keep_mxfp8=self._quack_expert_mxfp8 and self._takes_mxfp8_receive(flat, input_dtype),
+                keep_mxfp8=keep_mxfp8,
             )
 
         with self._perf("ep.expert_compute"):
@@ -593,14 +613,37 @@ class EPMoELayerBase(
             self.expert_load_counter = torch.zeros(self.num_experts, device=self._resident_device())
         agreed = self.dispatcher.agree_dispatch(tokens, self.top_k, call_digest=digest)
         short = agreed.tokens_uniform and agreed.capacity <= resolve_sync_free_tokens(self)
-        if short and agreed.call_digest is None and is_global_main_process():
-            warn_once(
-                logger,
-                _graph_divergence_logged,
+        if not agreed.tokens_uniform:
+            record_fallback(
+                f"graph-eager:{type(self).__name__}:tokens-differ-across-ranks",
+                "%s blocks run their eager checkpoint on a forward whose ranks hold different token counts",
                 type(self).__name__,
-                f"{type(self).__name__} blocks run their eager checkpoint on a forward whose ranks agreed on no call "
-                "(calls that differ across ranks: the same tokens in another shape, a refusal on one rank; or a first "
-                "MoE layer outside the checkpoint, as a recompute plan unchecks it); logged once.",
+                expected=True,
+            )
+        elif not short:
+            record_fallback(
+                f"graph-eager:{type(self).__name__}:over-sync-free-budget",
+                "%s blocks run their eager checkpoint on a forward of %d tokens per rank, past the sync-free budget of %d",
+                type(self).__name__,
+                agreed.capacity,
+                resolve_sync_free_tokens(self),
+                expected=True,
+            )
+        elif digest is None:
+            record_fallback(
+                f"graph-eager:{type(self).__name__}:refused-block",
+                "A %s block every rank refused to graph runs its eager checkpoint on every forward",
+                type(self).__name__,
+                expected=False,
+            )
+        elif agreed.call_digest is None:
+            record_fallback(
+                f"graph-eager:{type(self).__name__}:ranks-disagree",
+                "%s blocks run their eager checkpoint on a forward whose ranks agreed on no call (calls that differ "
+                "across ranks: the same tokens in another shape, a refusal on one rank; or a first MoE layer outside "
+                "the checkpoint, as a recompute plan unchecks it)",
+                type(self).__name__,
+                expected=False,
             )
         replayable = short and digest is not None and agreed.call_digest is not None
         if replayable and agreed.call_digest != digest():
@@ -631,7 +674,16 @@ class EPMoELayerBase(
         first_pass = scope is not None and scope.is_reentrant and not scope.is_recompute
         if not (first_pass or self._in_graph_forward):
             return False
-        return self.dispatcher.agree_dispatch(tokens, top_k).capacity <= resolve_sync_free_tokens(self)
+        capacity, budget = self.dispatcher.agree_dispatch(tokens, top_k).capacity, resolve_sync_free_tokens(self)
+        if capacity > budget:
+            record_fallback(
+                "sync-free-over-budget",
+                "A dispatch of %d tokens per rank, past the sync-free budget of %d, reads its receive counts on the host",
+                capacity,
+                budget,
+                expected=True,
+            )
+        return capacity <= budget
 
     def _dispatch_stays_on_device(self) -> bool:
         """A family whose block replays as CUDA graphs, at a dispatch group within one NVLink domain, on the grouped
@@ -666,9 +718,26 @@ class EPMoELayerBase(
             and self._expert_ffn_activation in EXPERT_FFN_ACTIVATIONS
             and self.down_proj.dtype == torch.bfloat16
         ):
+            record_fallback(
+                "sync-free-budget:no-quack-ffn",
+                "%s dispatches sync-free only up to %d tokens per rank: its experts are not bf16 on an activation the "
+                "quack expert FFN fuses",
+                type(self).__name__,
+                floor,
+                expected=True,
+            )
             return floor
         total = torch.cuda.get_device_properties(device).total_memory
         if total < SYNC_FREE_MIN_DEVICE_BYTES:
+            record_fallback(
+                "sync-free-budget:small-device",
+                "%s dispatches sync-free only up to %d tokens per rank on a device of %.0f GiB, below %d GiB",
+                type(self).__name__,
+                floor,
+                total / 2**30,
+                SYNC_FREE_MIN_DEVICE_BYTES >> 30,
+                expected=True,
+            )
             return floor
         allowed = SYNC_FREE_MEMORY_SHARE * total
         for budget in EP_SYNC_FREE_BUDGETS:
@@ -681,6 +750,16 @@ class EPMoELayerBase(
                 intermediate=self._expert_intermediate_width(),
             )
             if budget <= floor or worst <= allowed:
+                if budget < EP_SYNC_FREE_BUDGETS[0]:
+                    record_fallback(
+                        "sync-free-budget:memory-share",
+                        "%s dispatches sync-free only up to %d tokens per rank: a larger budget's worst-case buffers "
+                        "pass %.0f%% of the device",
+                        type(self).__name__,
+                        budget,
+                        100 * SYNC_FREE_MEMORY_SHARE,
+                        expected=True,
+                    )
                 return budget
         return floor
 

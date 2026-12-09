@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from halo.env import env_flag
+from halo.fallbacks import record_fallback
 from halo.kernels.gpu_fallback import warm_or_fall_back
 from halo.runtime.ranks import is_global_main_process
 
@@ -81,8 +82,17 @@ def warm_registered_kernels(model: nn.Module, share: tuple[int, int, Callable[[]
             for name, warmup in _share_entries()[share[0] :: share[1]]:
                 start = time.perf_counter()
                 # Only to fill the caches: the full pass raises or falls back on every rank alike.
-                with contextlib.suppress(Exception):
+                try:
                     warmup(model)
+                except Exception as error:
+                    record_fallback(
+                        f"kernel-warmup-share:{name}",
+                        "The split warm-up's %s raised %s: %s; the full pass compiles its kernels cold.",
+                        name,
+                        type(error).__name__,
+                        error,
+                        expected=False,
+                    )
                 if torch.cuda.is_initialized():
                     torch.cuda.synchronize()
                 built.append(f"{name} {time.perf_counter() - start:.1f} s")

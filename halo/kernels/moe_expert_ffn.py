@@ -16,6 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag, env_non_negative_int
+from halo.fallbacks import record_fallback
 from halo.kernels.deferred_weight_grads import defer_weight_grad
 from halo.kernels.lowp.blocked_mxfp8 import (
     dequantize_rows,
@@ -105,6 +106,13 @@ def _quack() -> _Quack | None:
     except ModuleNotFoundError as exc:
         if not (exc.name or "").startswith(("quack", "cutlass")):
             raise
+        record_fallback(
+            "quack-missing",
+            "quack-kernels does not import (%s): the EP layers take torch's grouped path, without the quack expert FFN, "
+            "its MXFP8 GEMMs or the MXFP8 dispatch",
+            exc,
+            expected=False,
+        )
         return None
     scope_quack_if_rewrite()
     return _Quack(
@@ -188,7 +196,16 @@ def _mxfp8_up_mod(activation: str):
 def _configs(device: torch.device) -> dict | None:
     """Each GEMM's pinned config on ``device``, None off SM100/SM103. Built once, so the forward reads no capability per
     call and quack, which keys a pinned config's plans by identity, finds them again."""
-    if torch.cuda.get_device_capability(device)[0] != 10:
+    major, minor = torch.cuda.get_device_capability(device)
+    if major != 10:
+        record_fallback(
+            "quack-expert-ffn-off:gpu",
+            "%s is SM%d%d, and the quack expert FFN runs on SM100/SM103 only: the EP layers take torch's grouped path",
+            device,
+            major,
+            minor,
+            expected=True,
+        )
         return None
     config_cls = _quack().config_cls
     return {

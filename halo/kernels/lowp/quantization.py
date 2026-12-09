@@ -4,7 +4,6 @@ the straight-through fake-quant, and the per-step :class:`WeightVersionCache` th
 from __future__ import annotations
 
 import functools
-import logging
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from torch._dynamo.exc import TorchDynamoException
 from triton.runtime.jit import JITFunction
 
 from halo.env import env_flag
+from halo.fallbacks import record_fallback
 from halo.kernels.lowp.fake_quant_triton import (
     fake_quant_triton,
     mxfp4_fake_quant_kernel,
@@ -21,8 +21,6 @@ from halo.kernels.lowp.fake_quant_triton import (
     nvfp4_fake_quant_kernel,
 )
 from halo.kernels.lowp.spec import QuantFormat
-
-logger = logging.getLogger(__name__)
 
 E4M3_MAX = 448.0  # largest finite value of float8_e4m3fn
 E2M1_MAX = 6.0  # largest magnitude of e2m1
@@ -326,11 +324,13 @@ def _block_round_trip(t: torch.Tensor, fmt: QuantFormat, axis: int) -> torch.Ten
 
 
 def _warn_compile_disabled(exc: Exception) -> None:
-    logger.warning(
-        "Low-precision quantization could not run compiled (%s: %s) — falling back to eager "
-        "block-scale quantization for the rest of the run.",
+    record_fallback(
+        "lowp-quantization-eager",
+        "Low-precision quantization could not run compiled (%s: %s) — falling back to eager block-scale quantization "
+        "for the rest of the run.",
         type(exc).__name__,
         exc,
+        expected=False,
     )
 
 

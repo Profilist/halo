@@ -8,6 +8,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.fallbacks import record_fallback
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
 
@@ -60,7 +61,12 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
                 f"parallelism."
             )
         # ep_group_size == 1 wraps only for grouped GEMM; unwrapped keeps stock HF expert compute.
-        logger.warning(f"No MoE layers found. Supported: {sorted(MOE_LAYER_MAP)}")
+        record_fallback(
+            "ep-no-moe-layers",
+            "No MoE layers found, so the experts keep stock HF compute without grouped GEMM. Supported: %s",
+            sorted(MOE_LAYER_MAP),
+            expected=False,
+        )
     else:
         # Registered here so every EP-patch entry point gets it. Idempotent.
         register_forward_generation_hook(model)

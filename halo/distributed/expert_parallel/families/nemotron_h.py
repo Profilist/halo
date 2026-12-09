@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.fallbacks import record_fallback
 from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.moe_gate_scale import gate_scaled
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -52,6 +53,15 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.fc2_latent_proj = original_layer.fc2_latent_proj
         self._relu_squared = is_relu_squared_activation(self.act_fn)
         self._expert_ffn_activation = "relu_sq" if self._relu_squared else None
+        if not self._relu_squared:
+            record_fallback(
+                "nemotron-h-experts-not-relu2",
+                "%s's expert activation %r is not ReLU² bit for bit: its experts take torch's grouped path, without the "
+                "quack expert FFN or the fused gate kernel, and the sync-free budget's floor",
+                type(self).__name__,
+                self.act_fn,
+                expected=False,
+            )
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)

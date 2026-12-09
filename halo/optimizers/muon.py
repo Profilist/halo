@@ -14,6 +14,7 @@ from gram_newton_schulz.muon.muon_utils.muon_matrix_split_utils import get_newto
 from gram_newton_schulz.muon.muon_utils.muon_opt_utils import adjust_lr_rms_norm
 
 from halo.config_validation import differs_from_default
+from halo.fallbacks import record_fallback
 from halo.kernels.quack_if_rewrite import scope_quack_if_rewrite
 from halo.models.introspection.module_tree import embedding_module
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS
@@ -296,10 +297,12 @@ def build_muon_optimizer(
         # A mixed NS backend across ranks is equivalent but not bit-identical, which drifts replicas apart.
         kernels_ok = rank_consensus(_muon_kernels_available()).all_ok
         if not kernels_ok:
-            logger.warning(
-                "Muon Newton-Schulz CUDA kernels (quack/cutlass) are unavailable on at least one "
-                "rank; all ranks fall back to the pure-torch orthogonalization path "
-                "(ns_use_kernels=False) to keep replica updates bitwise identical."
+            record_fallback(
+                "muon-torch-newton-schulz",
+                "Muon Newton-Schulz CUDA kernels (quack/cutlass) are unavailable on at least one rank; all ranks fall "
+                "back to the pure-torch orthogonalization path (ns_use_kernels=False) to keep replica updates bitwise "
+                "identical.",
+                expected=False,
             )
             ns_use_kernels = False
 

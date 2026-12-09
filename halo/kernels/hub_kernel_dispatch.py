@@ -6,7 +6,6 @@ import functools
 import importlib
 import importlib.util
 import inspect
-import logging
 import sys
 import types
 
@@ -14,15 +13,12 @@ import torch
 import transformers.integrations
 from transformers.integrations import hub_kernels
 
-from halo.log import warn_once
-
-logger = logging.getLogger(__name__)
+from halo.fallbacks import record_fallback
 
 _PATCHED_FLAG = "_halo_device_aware_kernel_dispatch"
 # A kernel and package name no install provides: decorated once by upstream's factory, it yields the code object every
 # function that factory returns shares.
 _CAPTURE_PROBE = "_halo_hub_kernel_capture_probe"
-_warned_torch_captures: set[tuple[str, str]] = set()
 
 
 def _segmented_conv1d(torch_function, hidden_states, *args, **kwargs):
@@ -113,13 +109,14 @@ def _warn_if_torch_captured(dispatched, torch_function, func_name: str, package:
     except (ImportError, ValueError):
         installed = False
     if installed and _capture_fell_back(dispatched, torch_function):
-        warn_once(
-            logger,
-            _warned_torch_captures,
-            (func_name, package),
-            f"kernel dispatch for '{func_name}' captured the torch fallback although '{package}' is "
-            f"installed — CUDA forwards will run the slow torch path; the '{package}' kernel failed to "
-            f"resolve (import layout changed?)",
+        record_fallback(
+            f"hub-kernel-torch:{func_name}",
+            "kernel dispatch for '%s' captured the torch fallback although '%s' is installed — CUDA forwards will run "
+            "the slow torch path; the '%s' kernel failed to resolve (import layout changed?)",
+            func_name,
+            package,
+            package,
+            expected=False,
         )
 
 

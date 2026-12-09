@@ -1,6 +1,6 @@
 # Debugging & Profiling Distributed Pipelines
 
-Every helper here is opt-in and costs nothing when disabled.
+Every helper here is opt-in and costs nothing when disabled, except the fallback lines ([§5](#5-fallbacks)).
 
 | Goal | Tool | Enable |
 |------|------|--------|
@@ -14,6 +14,7 @@ Every helper here is opt-in and costs nothing when disabled.
 | Hang stack dump (every rank on the node) | `scripts/profiling/py_spy_diag.py dump` | run standalone; needs ptrace access ([py-spy](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls)) |
 | NVLink lane health (hard errors: Rx, symbol, link recovery, link integrity) | `scripts/profiling/nvlink_health.py` | run standalone; exit 1 = hard lane errors, a down link or a GPU short of links, while a failed `nvidia-smi` or an unrecognized counter layout raises |
 | NCCL watchdog timeout | `init_distributed` | `DIST_NCCL_TIMEOUT_MINUTES` (default 30) |
+| Fallbacks a run took (kernel families off, MXFP8 gates, CUDA graphs refused, the recompute plan off) | `[halo-fallback]` lines and the train-end summary | always on; `scripts/profiling/fallback_scan.py` tables a run's lines, `HALO_FALLBACK_STRICT=1` raises on an unexpected one ([§5](#5-fallbacks)) |
 | Weight-sync hang or slow sync: the transport the trainer↔rollout-server group formed on (EFA, InfiniBand, sockets, CUDA IPC, shared memory), plugin build, GB/s | `scripts/profiling/weight_sync_transport.py` | run standalone against a live server; `--expect efa` exits 1 off the fabric ([Rollout Servers](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)) |
 
 Each `scripts/profiling/` tool also runs by name: `halo run trace-report`, `halo run py-spy-diag dump`,
@@ -266,6 +267,35 @@ For NCCL transport/topology problems (RDMA not engaging, falling back to TCP), s
 `NCCL_DEBUG=INFO` with `NCCL_DEBUG_SUBSYS=INIT,NET`. The NCCL/IB env vars themselves
 (`NCCL_IB_DISABLE`, `NCCL_NET_GDR_LEVEL`, `NCCL_SOCKET_IFNAME`) are documented in
 [Launch Recipes](../parallelism/launch-recipes.md).
+
+## 5. Fallbacks
+
+Each path that takes a slower or different route than its fast one reports through `record_fallback`
+(`halo/fallbacks.py`): its first time in a process logs one line, with its kind, the rank and the reason, and later
+times only count.
+
+```text
+[halo-fallback] expected mxfp8-experts-off:rows on rank 3: A receive of 3072 expert slots, below 4096 per local expert (HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS), runs its expert GEMMs bf16
+[halo-fallback] UNEXPECTED kernel-off:the-quack-expert-FFN on rank 5: Warming the quack expert FFN raised RuntimeError: ... They are off for this run, and their Triton or torch path runs instead.
+```
+
+- **`expected`, at INFO:** a deliberate shape or hardware gate, such as an MXFP8 path below its token or row threshold
+  or on an edge layer, Gluon or the quack expert FFN off SM100/SM103, a sync-free budget below its largest, or a block
+  kept off its CUDA graphs by a call's shape.
+- **`UNEXPECTED`, at WARNING:** a kernel warm-up or build that failed, a CUDA graph capture refused or dropped, the
+  recompute plan turned off, an optional import that failed, or a caught error the run carried on past. Under
+  `FALL_BACK` (`halo/kernels/gpu_fallback.py`) every kernel family a warm-up turns off is one.
+- **Train-end summary:** `run_trainer` gathers every rank's counts in one collective after training, and rank 0 logs
+  `[halo-fallback] summary: <kinds> kinds, <n> unexpected, on <world> ranks`, then one line per kind with its count
+  over all ranks, the ranks that took it and its first reason, or `summary: none on <world> ranks`. Inside a step only
+  the count runs, on the host.
+- **Strict mode:** `HALO_FALLBACK_STRICT=1` raises `FallbackError` at the first unexpected fallback, for test runs.
+- **Scanner:** `python scripts/profiling/fallback_scan.py <log or run dir>` prints a run's table: per kind its verdict,
+  ranks, train-end count and first reason, and whether the summary was found. `--json` prints one object per run and
+  `--fail_on_unexpected` exits 1. It imports no `halo` module, so it runs on the host.
+
+A fallback taken in a dataloader or dataset-map worker logs its line, but the summary gathers only the training
+processes.
 
 ## Related
 

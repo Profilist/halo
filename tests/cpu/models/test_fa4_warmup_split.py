@@ -12,6 +12,7 @@ import pytest
 import torch
 from torch import nn
 
+from halo import fallbacks
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import backend_setup
 from halo.models.attention.layout import AttentionCall
@@ -66,6 +67,7 @@ def test_the_parts_split_the_units_and_cover_them(fa4):
 
 
 def test_a_failing_unit_costs_only_itself(fa4, monkeypatch, caplog):
+    monkeypatch.setattr(fallbacks, "_tallies", {})
     original = backend_setup.flash_kernel
 
     def flaky(name, varlen=True):
@@ -76,7 +78,9 @@ def test_a_failing_unit_costs_only_itself(fa4, monkeypatch, caplog):
     with caplog.at_level("WARNING", logger=backend_setup.__name__):
         backend_setup.warm_fa4_kernels(_model(), dtype=torch.float32, device=torch.device("cpu"))
     assert len(fa4) == 6 and all(call[0] for call in fa4)
-    assert sum("FA4 warm-up unit failed" in record.getMessage() for record in caplog.records) == 4
+    # Each failed unit counts, and the process warns once under the fallback prefix.
+    assert fallbacks.taken_fallbacks()["fa4-warmup-unit-failed"].count == 4
+    assert sum("FA4 warm-up unit failed" in record.getMessage() for record in caplog.records) == 1
 
 
 def _worker(rank: int, out: str, shared: bool, enabled: bool, knob: bool) -> None:

@@ -38,7 +38,7 @@ _TYPE_CHECKING_GUARDS = ("TYPE_CHECKING", "typing.TYPE_CHECKING")
 _LAYERS = (
     ("env",),
     ("log",),
-    ("hardware", "config_validation", "subclass_registry", "cli"),
+    ("hardware", "config_validation", "subclass_registry", "cli", "fallbacks"),
     ("runtime", "kernels", "inference", "checkpoint.model_free"),
     ("models", "diagnostics", "rewards"),
     ("model_loading", "optimizers", "weight_sync"),

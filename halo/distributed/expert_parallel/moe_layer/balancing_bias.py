@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from halo.fallbacks import record_fallback
 from halo.kernels.histogram import accumulate_bincount
 from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.models.moe.balancing import (
@@ -106,12 +107,14 @@ class EPBalancingBiasMixin:
         if target is None and self._native_balancing_attr and self._supports_transient_balancing_bias:
             # Declared but absent and not materializable, typically an upstream rename. Strict ``bias_update`` rejects
             # this fallback at the strategy layer.
-            logger.warning(
-                f"{type(self).__name__}: declares '{self._native_balancing_attr}' as its native "
-                f"balancing slot, but this instance has no such tensor — falling back to the "
-                f"transient side-buffer, so the trained bias will NOT export with checkpoints. If "
-                f"the family did not disable its bias, the upstream slot was renamed: update "
-                f"its spec's balancing_slot."
+            record_fallback(
+                "balancing-bias-side-buffer:no-slot",
+                "%s: declares '%s' as its native balancing slot, but this instance has no such tensor — falling back to "
+                "the transient side-buffer, so the trained bias will NOT export with checkpoints. If the family did not "
+                "disable its bias, the upstream slot was renamed: update its spec's balancing_slot.",
+                type(self).__name__,
+                self._native_balancing_attr,
+                expected=False,
             )
         if target is not None:
             owner, name = target
@@ -125,11 +128,14 @@ class EPBalancingBiasMixin:
                 )
             if isinstance(native, DTensor):
                 if self._supports_transient_balancing_bias:
-                    logger.warning(
-                        f"{type(self).__name__}: native balancing tensor "
-                        f"'{self._native_balancing_attr}' is already FSDP-sharded (DTensor); "
-                        f"falling back to the transient side-buffer — the trained bias will NOT export "
-                        f"with checkpoints. Enable balancing before FSDP sharding to adopt the native slot."
+                    record_fallback(
+                        "balancing-bias-side-buffer:sharded-slot",
+                        "%s: native balancing tensor '%s' is already FSDP-sharded (DTensor); falling back to the "
+                        "transient side-buffer — the trained bias will NOT export with checkpoints. Enable balancing "
+                        "before FSDP sharding to adopt the native slot.",
+                        type(self).__name__,
+                        self._native_balancing_attr,
+                        expected=False,
                     )
             else:
                 if isinstance(native, nn.Parameter):

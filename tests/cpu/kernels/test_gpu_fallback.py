@@ -8,6 +8,7 @@ import logging
 import pytest
 import torch
 
+from halo import fallbacks
 from halo.kernels import gpu_fallback, moe_expert_ffn
 from halo.kernels.gpu_fallback import disable_gluon_kernels, supports_gluon, warm_or_fall_back
 from halo.kernels.moe_expert_ffn import disable_quack_expert_ffn, supports_quack_expert_ffn
@@ -20,6 +21,7 @@ def _fails():
 @pytest.mark.cpu
 def test_a_warm_up_that_raises_turns_its_kernels_off_with_one_warning(monkeypatch, caplog):
     monkeypatch.setattr(gpu_fallback, "FALL_BACK", True)
+    monkeypatch.setattr(fallbacks, "_tallies", {})
     disabled = []
     with caplog.at_level(logging.WARNING, logger=gpu_fallback.__name__):
         assert warm_or_fall_back(lambda: None, lambda: disabled.append(True), "the passing kernels")
@@ -27,6 +29,7 @@ def test_a_warm_up_that_raises_turns_its_kernels_off_with_one_warning(monkeypatc
         assert not warm_or_fall_back(_fails, lambda: disabled.append(True), "the Gluon kernels")
     assert disabled == [True]
     assert len(caplog.records) == 1 and "the Gluon kernels" in caplog.text and "sm_103a" in caplog.text
+    assert caplog.records[0].getMessage().startswith(f"{fallbacks.PREFIX} UNEXPECTED kernel-off:the-Gluon-kernels")
 
 
 @pytest.mark.cpu

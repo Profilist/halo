@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from halo.env import env_int
-from halo.log import warn_once
+from halo.fallbacks import record_fallback
 from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.ranks import has_process_group, is_global_main_process, is_multi_rank_run
 
@@ -21,8 +21,6 @@ NO_FABRIC = -1
 # Kernel-side capability for cross-OS-node NVLink P2P, populated by the nvidia-imex service.
 _MNNVL_IMEX_DIR = "/dev/nvidia-caps-imex-channels"
 
-_warned_domain_sizes: set[int] = set()
-
 
 def requested_nvlink_domain_size() -> int | None:
     """The GPU count ``NVLINK_DOMAIN_SIZE`` declares, or None when unset or non-positive (warned; 0 would divide by
@@ -30,13 +28,12 @@ def requested_nvlink_domain_size() -> int | None:
     hangs where NVML succeeds on only some ranks."""
     domain = env_int("NVLINK_DOMAIN_SIZE", None)
     if domain is not None and domain < 1:
-        warn_once(
-            logger,
-            _warned_domain_sizes,
+        record_fallback(
+            "nvlink-domain-per-node",
+            "NVLINK_DOMAIN_SIZE=%d is not a positive GPU count — ignoring it and falling back to the per-node NVLink "
+            "domain. Set it to the real domain size (e.g. 72 on an NVL72 rack).",
             domain,
-            "NVLINK_DOMAIN_SIZE=%d is not a positive GPU count — ignoring it and falling back to the "
-            "per-node NVLink domain. Set it to the real domain size (e.g. 72 on an NVL72 rack).",
-            domain,
+            expected=False,
         )
         return None
     return domain

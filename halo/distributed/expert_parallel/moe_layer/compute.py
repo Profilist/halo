@@ -15,6 +15,7 @@ from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.deepep.settings import EP_BOUNDED_SYNC_FREE, EP_GATHER_AT_WIRE_WIDTH
 from halo.env import env_flag
+from halo.fallbacks import record_fallback
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.gpu_fallback import warm_or_fall_back
@@ -207,6 +208,17 @@ class EPExpertComputeMixin:
         self._expert_kernels_warmed = True
         self._quack_expert_ffn = self._takes_quack_expert_ffn(device, dtype)
         self._quack_expert_mxfp8 = self._quack_expert_ffn and EXPERT_FFN_MXFP8 and self._mxfp8_widths(hidden)
+        if self._quack_expert_ffn and EXPERT_FFN_MXFP8 and not self._quack_expert_mxfp8:
+            record_fallback(
+                "mxfp8-experts-off:widths",
+                "%s keeps its expert GEMMs bf16: a width they contract over (hidden %d, expert %d, combine %s) is not a "
+                "multiple of 32",
+                type(self).__name__,
+                hidden,
+                self._expert_intermediate_width(),
+                self._combine_width(),
+                expected=True,
+            )
         width = 2 * self._expert_intermediate_width()
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
@@ -496,9 +508,18 @@ class EPExpertComputeMixin:
         the precision its first pass took."""
         if not self._quack_expert_mxfp8:
             return False
-        return (
-            self._expert_slots(experts, recv_counts, valid_rows) >= EXPERT_FFN_MXFP8_MIN_ROWS * self.experts_per_rank
-        )
+        slots = self._expert_slots(experts, recv_counts, valid_rows)
+        if slots < EXPERT_FFN_MXFP8_MIN_ROWS * self.experts_per_rank:
+            record_fallback(
+                "mxfp8-experts-off:rows",
+                "A receive of %d expert slots, below %d per local expert (HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS), runs "
+                "its expert GEMMs bf16",
+                slots,
+                EXPERT_FFN_MXFP8_MIN_ROWS,
+                expected=True,
+            )
+            return False
+        return True
 
     def _compute_experts_quack(
         self,

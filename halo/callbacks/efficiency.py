@@ -14,6 +14,7 @@ from halo.diagnostics.profiling import read_cuda_memory
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
+from halo.fallbacks import record_fallback
 from halo.hardware import PEAK_KEY_BY_DTYPE, detect_gpu_model, get_gpu_peak_flops, peak_precision_key
 from halo.kernels.lowp.spec import LOWP_RECIPES
 from halo.model_loading.dtype import resolve_training_dtype
@@ -371,7 +372,13 @@ class EfficiencyCallback(transformers.TrainerCallback):
             except Exception as exc:
                 # An observability failure must not abort a run; unset estimates disable MFU only.
                 self.flops_model = None
-                logger.warning(f"MFU reporting disabled — could not estimate model FLOPS/token: {exc}")
+                record_fallback(
+                    "mfu-disabled",
+                    "MFU reporting disabled — could not estimate model FLOPS/token: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                    expected=False,
+                )
         if is_global_main_process():
             self._log_setup_summary()
 

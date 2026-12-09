@@ -2,12 +2,11 @@
 turns a family off when one of its kernels fails to build, so its Triton or torch path runs instead."""
 
 import functools
-import logging
 from collections.abc import Callable
 
 import torch
 
-logger = logging.getLogger(__name__)
+from halo.fallbacks import record_fallback
 
 # Off while the kernels are tuned, so a fallback never hides a regression in a measurement: a warm-up or block capture
 # that raises then fails the run. On for the submission.
@@ -19,7 +18,17 @@ _gluon_disabled: list[bool] = []
 
 @functools.cache
 def _is_sm100_family(device: torch.device) -> bool:
-    return torch.cuda.get_device_capability(device)[0] == 10
+    major, minor = torch.cuda.get_device_capability(device)
+    if major != 10:
+        record_fallback(
+            "gluon-off:gpu",
+            "%s is SM%d%d, and Halo's Gluon kernels run on SM100/SM103 only: their Triton kernels run",
+            device,
+            major,
+            minor,
+            expected=True,
+        )
+    return major == 10
 
 
 def supports_gluon(device: torch.device) -> bool:
@@ -34,8 +43,9 @@ def disable_gluon_kernels() -> None:
 
 def warm_or_fall_back(warm: Callable[[], None], disable: Callable[[], None], kernels: str) -> bool:
     """Run ``warm``; whether it passed. One that raises, as a kernel this GPU cannot build or launch does, re-raises
-    unless :data:`FALL_BACK`; with it, logs once, calls ``disable`` to turn ``kernels`` off for the process and returns
-    False. A launch that faulted poisons the CUDA context, so the probe below raises instead of falling back."""
+    unless :data:`FALL_BACK`; with it, reports an unexpected fallback, calls ``disable`` to turn ``kernels`` off for the
+    process and returns False. A launch that faulted poisons the CUDA context, so the probe below raises instead of
+    falling back."""
     try:
         warm()
     except Exception as error:  # any compiler stack's build error; a faulted launch raises in the probe
@@ -43,9 +53,13 @@ def warm_or_fall_back(warm: Callable[[], None], disable: Callable[[], None], ker
             raise
         if torch.cuda.is_initialized():
             torch.cuda.synchronize()
-        logger.warning(
-            f"Warming {kernels} raised {type(error).__name__}: {error}. They are off for this run, and their Triton or "
-            "torch path runs instead."
+        record_fallback(
+            "kernel-off:" + "-".join(kernels.split()),
+            "Warming %s raised %s: %s. They are off for this run, and their Triton or torch path runs instead.",
+            kernels,
+            type(error).__name__,
+            error,
+            expected=False,
         )
         disable()
         return False

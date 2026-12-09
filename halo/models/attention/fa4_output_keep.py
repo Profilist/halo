@@ -7,17 +7,14 @@ from __future__ import annotations
 import functools
 import importlib.metadata
 import inspect
-import logging
 from collections.abc import Callable
 from types import SimpleNamespace
 
 import torch
 
+from halo.fallbacks import record_fallback
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.gradient_checkpointing import recompute_keep
-from halo.runtime.ranks import is_global_main_process
-
-logger = logging.getLogger(__name__)
 
 _OUTPUT_KEEP_ATTR = "_halo_fa4_output_keep"
 # The flash-attn-4 releases whose ``FlashAttnFunc`` saves and reads the context :class:`_ReplayedAttention` lays out.
@@ -111,11 +108,14 @@ def _with_output_keep(original: Callable, varlen: bool) -> Callable:
     except importlib.metadata.PackageNotFoundError:
         release = "of no recorded release"
     if release not in REPLAYED_FA4_RELEASES:
-        if is_global_main_process():
-            logger.warning(
-                f"flash-attn-4 {release} is not a release FA4's output keep lays out its backward context for "
-                f"({', '.join(REPLAYED_FA4_RELEASES)}): its recompute runs the forward kernel again."
-            )
+        record_fallback(
+            "fa4-output-keep-off:release",
+            "flash-attn-4 %s is not a release FA4's output keep lays out its backward context for (%s): its recompute "
+            "runs the forward kernel again.",
+            release,
+            ", ".join(REPLAYED_FA4_RELEASES),
+            expected=False,
+        )
         return original
     signature = inspect.signature(original)
 

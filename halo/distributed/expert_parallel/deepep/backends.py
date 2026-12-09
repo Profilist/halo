@@ -39,6 +39,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_MXFP8_RECV_CACHE,
     EP_UNPADDED_DISPATCH,
 )
+from halo.fallbacks import record_fallback
 from halo.hardware import current_device
 from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier, quantize_rows
 from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
@@ -79,7 +80,13 @@ def _destroy(buffers: list) -> None:
         try:
             buffer.destroy()
         except Exception as e:
-            logger.warning(f"Failed to destroy DeepEP buffer: {e}")
+            record_fallback(
+                "deepep-destroy-failed",
+                "Failed to destroy DeepEP buffer (%s: %s); its memory and its peers' barrier may outlive it",
+                type(e).__name__,
+                e,
+                expected=False,
+            )
 
 
 class _Arena:
@@ -446,9 +453,12 @@ class _ElasticBackend(DeepEPBackend):
             return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
-            logger.warning(
-                "DeepEP get_theoretical_num_sms hit a zero-division on this inter-node topology; "
-                f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
+            record_fallback(
+                "deepep-num-sms-default",
+                "DeepEP get_theoretical_num_sms hit a zero-division on this inter-node topology; falling back to "
+                "num_sms=%d (override with HALO_DEEPEP_NUM_SMS).",
+                DEEPEP_DEFAULT_INTERNODE_NUM_SMS,
+                expected=False,
             )
             return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
 

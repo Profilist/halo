@@ -20,8 +20,8 @@ import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag, env_non_negative_int
+from halo.fallbacks import record_fallback
 from halo.kernels import gpu_fallback
-from halo.log import warn_once
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,6 @@ _MEMCPY_NUMEL = 1 << 20
 
 _graph_safe_layers: dict[type, tuple[Callable, Callable, Callable]] = {}
 _capture_resources: dict[torch.device, tuple[torch.cuda.Stream, tuple, tuple]] = {}
-_refusals_logged: set[tuple[str, str]] = set()
 _shapes_logged: set[tuple] = set()
 # Parameters whose storage stays put for the run (``register_pinned_parameters``), by id, each with a weak reference so
 # a freed parameter's reused id never matches.
@@ -280,14 +279,21 @@ def _copy_into(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
         torch._foreach_copy_(*map(list, zip(*group, strict=True)))
 
 
-def _log_refusal(layer: nn.Module, reason: str) -> None:
-    if is_global_main_process():
-        warn_once(
-            logger,
-            _refusals_logged,
-            (type(layer).__name__, reason),
-            f"{type(layer).__name__} runs eagerly, not as CUDA graphs: {reason}.",
-        )
+@functools.cache
+def _refusal_slug(reason: str) -> str:
+    return "-".join("".join(c if c.isalnum() else " " for c in reason.lower()).split())
+
+
+def _log_refusal(layer: nn.Module, reason: str, *, expected: bool, slug: str | None = None) -> None:
+    """On every rank, as a refusal may be one rank's alone: ``expected`` where the call's shape or the layer's setup
+    keeps it off the graphs, unexpected where a capture failed or graphs were dropped."""
+    record_fallback(
+        f"graph-eager:{type(layer).__name__}:{slug or _refusal_slug(reason)}",
+        "%s runs eagerly, not as CUDA graphs: %s.",
+        type(layer).__name__,
+        reason,
+        expected=expected,
+    )
 
 
 def _submodule_refusal(layer: nn.Module) -> str | None:
@@ -372,7 +378,12 @@ class _Call:
 
 
 class _Refused(Exception):
-    """A layer whose warm-up showed it cannot replay; it keeps its eager checkpoint."""
+    """A layer whose warm-up showed it cannot replay; it keeps its eager checkpoint. ``slug`` names the refusal, which
+    is ``expected`` where the layer's forward, not a failure, rules the graphs out."""
+
+    def __init__(self, reason: str, slug: str, *, expected: bool = False):
+        super().__init__(reason)
+        self.slug, self.expected = slug, expected
 
 
 class _CapturedLayer:
@@ -468,7 +479,7 @@ class _CapturedLayer:
         # A capture runs no collective, so a rank whose capture raised leaves its peers' captures whole: every rank
         # drops its graphs together and keeps the eager checkpoint.
         if hooks is not None and not hooks.agree(captured):
-            raise _Refused("a rank's capture of a layer running collectives raised")
+            raise _Refused("a rank's capture of a layer running collectives raised", "rank-capture-raised")
 
     def _warm_up(self, *, collective: bool) -> tuple[torch.Tensor, tuple]:
         """Each function's passes on the capture stream, host syncs raising; the output and the last gradients."""
@@ -476,7 +487,11 @@ class _CapturedLayer:
             with torch.cuda.stream(self.stream), _syncs_raise():
                 output = self._first_pass() if self.recomputes else self._forward()
                 if not isinstance(output, torch.Tensor):
-                    raise _Refused(f"its forward returns a {type(output).__name__}, not one tensor")
+                    raise _Refused(
+                        f"its forward returns a {type(output).__name__}, not one tensor",
+                        "not-one-tensor",
+                        expected=True,
+                    )
                 self.output_gradient = torch.zeros_like(output)
                 # Without recompute, dropping its graph frees the warm-up's saved activations before the next pass.
                 output = output.detach()
@@ -488,7 +503,7 @@ class _CapturedLayer:
                         gradients = self._backward(self._forward(), retain_graph=False)
         except RuntimeError as error:
             if not collective:
-                raise _Refused(f"its warm-up raised {error}") from error
+                raise _Refused(f"its warm-up raised {error}", "warmup-raised") from error
             # Its peers wait inside the warm-up's collectives, so no rank can fall back alone.
             raise RuntimeError(
                 f"The CUDA graph warm-up of a layer running collectives raised {error}. Set "
@@ -529,8 +544,13 @@ class _CapturedLayer:
             if not collective:
                 if not gpu_fallback.FALL_BACK:
                     raise
-                raise _Refused(f"its capture raised {error}") from error
-            logger.warning(f"Capturing a layer that runs collectives raised {error}; every rank keeps it eager.")
+                raise _Refused(f"its capture raised {error}", "capture-raised") from error
+            record_fallback(
+                "graph-capture-raised",
+                "Capturing a layer that runs collectives raised %s; every rank keeps it eager.",
+                error,
+                expected=False,
+            )
             return False
         return True
 
@@ -550,7 +570,12 @@ class _CapturedLayer:
         except RuntimeError as error:
             if self.agree is None and not gpu_fallback.FALL_BACK:
                 raise
-            logger.warning(f"Capturing a layer's backward graph raised {error}; it runs this backward eagerly.")
+            record_fallback(
+                "graph-backward-capture-raised",
+                "Capturing a layer's backward graph raised %s; it runs this backward eagerly.",
+                error,
+                expected=False,
+            )
             captured = False
         finally:
             torch.cuda.current_stream().wait_stream(self.stream)
@@ -707,7 +732,7 @@ class _LayerGraphs:
         reason = self._refusal(layer, function, args, kwargs, limit)
         if reason is not None:
             if reason:
-                _log_refusal(layer, reason)
+                _log_refusal(layer, reason, expected=True)
             return None
         hidden = args[0]
         distinct: dict[int, tuple[list[str], torch.Tensor]] = {}
@@ -735,7 +760,18 @@ class _LayerGraphs:
         if len(args) != 1 or not isinstance(args[0], torch.Tensor) or kwargs:
             return "its checkpoint takes more than the hidden state"
         hidden = args[0]
-        if not hidden.is_cuda or hidden.numel() // max(hidden.shape[-1], 1) > limit:
+        if not hidden.is_cuda:
+            return ""
+        tokens = hidden.numel() // max(hidden.shape[-1], 1)
+        if tokens > limit:
+            record_fallback(
+                f"graph-eager:{type(layer).__name__}:over-token-limit",
+                "%s runs eagerly, not as CUDA graphs: a forward of %d tokens, past its limit of %d",
+                type(layer).__name__,
+                tokens,
+                limit,
+                expected=True,
+            )
             return ""
         if not (isinstance(function, functools.partial) and function.args == (layer,)):
             return "its checkpointed function is not a partial of the layer's forward"
@@ -778,7 +814,12 @@ class _LayerGraphs:
         self.prepared, self.replayable = self.hooks.prepare(hidden.numel() // max(hidden.shape[-1], 1), digest)
         if self.captured is not None and not _same_key(self.baked, self.prepared):
             self.captured, self.refused = None, True
-            _log_refusal(layer, "its transport buffer or expert-load counter changed after the capture")
+            _log_refusal(
+                layer,
+                "its transport buffer or expert-load counter changed after the capture",
+                expected=False,
+                slug="transport-changed",
+            )
         return self.hooks
 
     def _call_digest(self, call: _Call | None, hidden: torch.Tensor, keywords: dict) -> int:
@@ -807,11 +848,20 @@ class _LayerGraphs:
             if captured.key == call.key and not captured.pending and captured.reads_parameters_of(call):
                 return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
             if captured.pending:
-                _log_refusal(layer, "a second forward before the first's backward")
+                _log_refusal(
+                    layer, "a second forward before the first's backward", expected=False, slug="second-forward"
+                )
             elif captured.key != call.key:
-                _log_refusal(layer, f"a call off the captured shapes (hidden state {list(call.hidden.shape)})")
+                _log_refusal(
+                    layer,
+                    f"a call off the captured shapes (hidden state {list(call.hidden.shape)})",
+                    expected=True,
+                    slug="shape-change",
+                )
             else:
-                _log_refusal(layer, "a parameter it reads in place was replaced")
+                _log_refusal(
+                    layer, "a parameter it reads in place was replaced", expected=False, slug="parameter-replaced"
+                )
             return eager()
         if self.refused or self.calls > CAPTURE_CALL:
             return eager()
@@ -820,14 +870,19 @@ class _LayerGraphs:
             return eager()
         if not hooks.agree(call is not None and call.key == self.first_key):
             self.refused = True
-            _log_refusal(layer, "a rank's first two calls differ, and a layer running collectives captures on all")
+            _log_refusal(
+                layer,
+                "a rank's first two calls differ, and a layer running collectives captures on all",
+                expected=False,
+                slug="first-calls-differ",
+            )
             return eager()
         try:
             recomputes = hooks.forward is None or not uses_recompute_free_graphs()
             self.captured = _CapturedLayer(call, self.slots, hooks, recomputes=recomputes)
         except _Refused as refused:
             self.refused = True
-            _log_refusal(layer, str(refused))
+            _log_refusal(layer, str(refused), expected=refused.expected, slug=refused.slug)
             return eager()
         self.baked = self.prepared
         self._log_capture(layer, call)
@@ -843,11 +898,23 @@ class _LayerGraphs:
             if captured.key == call.key and not captured.pending and captured.reads_parameters_of(call):
                 return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
             if captured.pending:
-                _log_refusal(layer, "a second forward before the first's backward")
+                _log_refusal(
+                    layer, "a second forward before the first's backward", expected=False, slug="second-forward"
+                )
             elif captured.key != call.key:
-                _log_refusal(layer, f"a call off the captured shapes (hidden state {list(call.hidden.shape)})")
+                _log_refusal(
+                    layer,
+                    f"a call off the captured shapes (hidden state {list(call.hidden.shape)})",
+                    expected=True,
+                    slug="shape-change",
+                )
             else:
-                _log_refusal(layer, "a parameter it reads in place was replaced or moved")
+                _log_refusal(
+                    layer,
+                    "a parameter it reads in place was replaced or moved",
+                    expected=False,
+                    slug="parameter-replaced",
+                )
         elif self.calls == 1:
             self.first_key = call.key
         elif self.calls == CAPTURE_CALL and call.key == self.first_key:
@@ -855,12 +922,17 @@ class _LayerGraphs:
                 self.captured = _CapturedLayer(call, self.slots, None, recomputes=not uses_recompute_free_graphs())
             except _Refused as refused:
                 self.refused = True
-                _log_refusal(layer, str(refused))
+                _log_refusal(layer, str(refused), expected=refused.expected, slug=refused.slug)
             else:
                 self._log_capture(layer, call)
                 return _GraphedCheckpoint.apply(self.captured, call, call.hidden, *call.parameters)
         elif self.calls == CAPTURE_CALL:
-            _log_refusal(layer, "its first two calls differ in shape, and graphs capture only in the warm-up")
+            _log_refusal(
+                layer,
+                "its first two calls differ in shape, and graphs capture only in the warm-up",
+                expected=False,
+                slug="first-calls-differ",
+            )
         return eager()
 
     def run_unchecked(self, function: Callable, args: tuple) -> torch.Tensor:
@@ -888,7 +960,10 @@ class _LayerGraphs:
             return
         self.captured, self.refused = None, True
         _log_refusal(
-            self.layer(), "checkpointed again past the checkpoint's budget, it drops its recompute-free graphs"
+            self.layer(),
+            "checkpointed again past the checkpoint's budget, it drops its recompute-free graphs",
+            expected=False,
+            slug="dropped-past-budget",
         )
 
     def checkpoint_tokens(self) -> int:
@@ -903,7 +978,7 @@ class _LayerGraphs:
         collectives alike."""
         if self.captured is not None and self.captured.dropped:
             self.captured, self.refused = None, True
-            _log_refusal(layer, "its backward graph failed to capture")
+            _log_refusal(layer, "its backward graph failed to capture", expected=False, slug="backward-capture-failed")
         return self.captured
 
     def _collective_hooks(self) -> CollectiveGraphHooks | None:
