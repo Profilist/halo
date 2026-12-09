@@ -482,8 +482,8 @@ class EPMoELayerBase(
         if self._quack_expert_mxfp8 and not keep_mxfp8:
             record_fallback(
                 "mxfp8-recv-cache-off:torch-path",
-                "%s widens an MXFP8 receive to bf16 on arrival: this call runs off the quack expert FFN (expert "
-                "adapters, low precision or a %s input)",
+                "%s runs this call off the quack expert FFN (expert adapters, low precision or a %s input), so a "
+                "receive the dispatch sends as MXFP8 widens to bf16 on arrival",
                 type(self).__name__,
                 flat.dtype,
                 expected=True,
@@ -623,7 +623,8 @@ class EPMoELayerBase(
         elif not short:
             record_fallback(
                 f"graph-eager:{type(self).__name__}:over-sync-free-budget",
-                "%s blocks run their eager checkpoint on a forward of %d tokens per rank, past the sync-free budget of %d",
+                "%s blocks run their eager checkpoint on a forward of %d tokens per rank, past the sync-free budget "
+                "of %d",
                 type(self).__name__,
                 agreed.capacity,
                 resolve_sync_free_tokens(self),
@@ -632,18 +633,19 @@ class EPMoELayerBase(
         elif digest is None:
             record_fallback(
                 f"graph-eager:{type(self).__name__}:refused-block",
-                "A %s block every rank refused to graph runs its eager checkpoint on every forward",
+                "A %s block every rank refused to graph runs its eager checkpoint on every forward (its refusal logs "
+                "under its own graph-eager kind)",
                 type(self).__name__,
-                expected=False,
+                expected=True,
             )
         elif agreed.call_digest is None:
             record_fallback(
                 f"graph-eager:{type(self).__name__}:ranks-disagree",
-                "%s blocks run their eager checkpoint on a forward whose ranks agreed on no call (calls that differ "
-                "across ranks: the same tokens in another shape, a refusal on one rank; or a first MoE layer outside "
-                "the checkpoint, as a recompute plan unchecks it)",
+                "%s blocks run their eager checkpoint on a forward whose ranks agreed on no call: its first MoE layer "
+                "ran outside a graphed checkpoint (unchecked by the recompute plan, or refused), or calls differ "
+                "across ranks",
                 type(self).__name__,
-                expected=False,
+                expected=True,
             )
         replayable = short and digest is not None and agreed.call_digest is not None
         if replayable and agreed.call_digest != digest():
@@ -678,7 +680,8 @@ class EPMoELayerBase(
         if capacity > budget:
             record_fallback(
                 "sync-free-over-budget",
-                "A dispatch of %d tokens per rank, past the sync-free budget of %d, reads its receive counts on the host",
+                "A dispatch of %d tokens per rank, past the sync-free budget of %d, reads its receive counts on the "
+                "host",
                 capacity,
                 budget,
                 expected=True,

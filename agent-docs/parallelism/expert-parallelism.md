@@ -528,7 +528,7 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   capture that raises refuses the layer, which keeps the scoped checkpoint. Python's cyclic collector is paused during the captures: a
   collection there that frees another graph (a dropped model's) destroys it mid-capture, which invalidates the capture.
   A shape first seen later, a second forward before the first's backward, and every refused call run the scoped
-  checkpoint, each reason logged once on rank 0.
+  checkpoint, each reason a `[halo-fallback]` line once per rank ([Debugging → Fallbacks](../reference/debugging.md#5-fallbacks)).
 - **Static buffers.** The graphs read static copies of the input, of each keyword tensor and of the parameters, which
   each first pass refreshes, as FSDP2 frees the unsharded parameters after backward and may gather them elsewhere.
   Keyword scalars and every shape belong to the captured key. Outputs are written outside the graphs' one pool per

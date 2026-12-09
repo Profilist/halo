@@ -108,7 +108,8 @@ def _quack() -> _Quack | None:
             raise
         record_fallback(
             "quack-missing",
-            "quack-kernels does not import (%s): the EP layers take torch's grouped path, without the quack expert FFN, "
+            "quack-kernels does not import (%s): the EP layers take torch's grouped path, without the quack expert "
+            "FFN, "
             "its MXFP8 GEMMs or the MXFP8 dispatch",
             exc,
             expected=False,

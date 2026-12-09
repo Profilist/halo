@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 import torch.nn as nn
 
+from halo import fallbacks
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 
@@ -35,7 +36,8 @@ def test_distributed_ep_with_zero_patched_layers_raises(ep_size, expert_tp_size)
         apply_ep_layers(_model_without_moe(), cfg)
 
 
-def test_grouped_gemm_only_with_zero_patched_layers_warns_and_returns(caplog):
+def test_grouped_gemm_only_with_zero_patched_layers_warns_and_returns(caplog, monkeypatch):
+    monkeypatch.setattr(fallbacks, "_tallies", {})
     cfg = _ep_config(ep_size=1)
     assert cfg.ep_group_size == 1
     model = _model_without_moe()

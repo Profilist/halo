@@ -281,15 +281,18 @@ times only count.
 
 - **`expected`, at INFO:** a deliberate shape or hardware gate, such as an MXFP8 path below its token or row threshold
   or on an edge layer, Gluon or the quack expert FFN off SM100/SM103, a sync-free budget below its largest, or a block
-  kept off its CUDA graphs by a call's shape.
+  kept off its CUDA graphs by a call's shape, setup or a refusal logged under its own kind. An absent FA4 or FA3
+  build is one too, where FlashAttention-2 runs.
 - **`UNEXPECTED`, at WARNING:** a kernel warm-up or build that failed, a CUDA graph capture refused or dropped, the
-  recompute plan turned off, an optional import that failed, or a caught error the run carried on past. Under
+  recompute plan turned off, quack-kernels failing to import, or a caught error the run carried on past. Under
   `FALL_BACK` (`halo/kernels/gpu_fallback.py`) every kernel family a warm-up turns off is one.
-- **Train-end summary:** `run_trainer` gathers every rank's counts in one collective after training, and rank 0 logs
-  `[halo-fallback] summary: <kinds> kinds, <n> unexpected, on <world> ranks`, then one line per kind with its count
-  over all ranks, the ranks that took it and its first reason, or `summary: none on <world> ranks`. Inside a step only
-  the count runs, on the host.
+- **Train-end summary:** `run_trainer` gathers every rank's counts in one collective after training and its EP
+  teardown, and rank 0 logs `[halo-fallback] summary: <kinds> kinds, <n> unexpected, on <world> ranks`, then one line
+  per kind with its count over all ranks, the ranks that took it and its first reason, or
+  `summary: none on <world> ranks`. Inside a step only the count runs, on the host.
 - **Strict mode:** `HALO_FALLBACK_STRICT=1` raises `FallbackError` at the first unexpected fallback, for test runs.
+  A fallback one rank takes alone raises on that rank only, and its peers stop when the launcher tears the group
+  down (torchrun does at a worker's failure).
 - **Scanner:** `python scripts/profiling/fallback_scan.py <log or run dir>` prints a run's table: per kind its verdict,
   ranks, train-end count and first reason, and whether the summary was found. `--json` prints one object per run and
   `--fail_on_unexpected` exits 1. It imports no `halo` module, so it runs on the host.

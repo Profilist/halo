@@ -56,7 +56,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         if not self._relu_squared:
             record_fallback(
                 "nemotron-h-experts-not-relu2",
-                "%s's expert activation %r is not ReLU² bit for bit: its experts take torch's grouped path, without the "
+                "%s's expert activation %r is not ReLU² bit for bit: its experts take torch's grouped path, without "
+                "the "
                 "quack expert FFN or the fused gate kernel, and the sync-free budget's floor",
                 type(self).__name__,
                 self.act_fn,

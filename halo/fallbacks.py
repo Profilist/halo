@@ -27,7 +27,7 @@ class FallbackTally:
     reason: str
 
 
-class FallbackError(RuntimeError):
+class FallbackError(Exception):
     """An unexpected fallback under ``HALO_FALLBACK_STRICT``."""
 
 

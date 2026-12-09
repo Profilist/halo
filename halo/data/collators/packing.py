@@ -2,6 +2,7 @@
 padding-free batches for a varlen flash kernel. TRL forces ``padding_free`` for "bfd" and rejects custom collators, so
 these run with ``padding_free=False`` and ``skip_prepare_dataset``."""
 
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -126,14 +127,14 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
 
         if not has_packing and not self._warned_no_seq_lengths:
             self._warned_no_seq_lengths = True
-            record_fallback(
-                "packing-without-seq-lengths",
-                "DataCollatorWithPacking received rows without `seq_lengths`: each row collates as ONE document, so "
-                "any concatenated documents inside it attend across each other. Pack with `bfd`, `bfd_split` or "
-                "`wrapped`, which all emit the document lengths, or ignore this if cross-document attention is "
-                "intended.",
-                expected=False,
+            message = (
+                "DataCollatorWithPacking received rows without `seq_lengths`: each row collates as "
+                "ONE document, so any concatenated documents inside it attend across each other. "
+                "Pack with `bfd`, `bfd_split` or `wrapped`, which all emit the document lengths, "
+                "or ignore this if cross-document attention is intended."
             )
+            warnings.warn(message, stacklevel=2)
+            record_fallback("packing-without-seq-lengths", message, expected=False)
 
         # Popped before the parent tensorizes, one entry per example so the zip below stays row-aligned.
         seq_lengths_list = []

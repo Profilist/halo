@@ -760,7 +760,8 @@ class DistributedTrainerMixin(
             except Exception as e:
                 record_fallback(
                     "deepep-destroy-failed",
-                    "Failed to destroy DeepEP buffer for %s (%s: %s); its memory and its peers' barrier may outlive it",
+                    "Failed to destroy DeepEP buffer for %s (%s: %s); its memory and its peers' barrier may outlive "
+                    "it",
                     type(module).__name__,
                     type(e).__name__,
                     e,

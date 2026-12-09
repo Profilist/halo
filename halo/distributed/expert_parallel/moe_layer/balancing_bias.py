@@ -109,8 +109,10 @@ class EPBalancingBiasMixin:
             # this fallback at the strategy layer.
             record_fallback(
                 "balancing-bias-side-buffer:no-slot",
-                "%s: declares '%s' as its native balancing slot, but this instance has no such tensor — falling back to "
-                "the transient side-buffer, so the trained bias will NOT export with checkpoints. If the family did not "
+                "%s: declares '%s' as its native balancing slot, but this instance has no such tensor — falling back "
+                "to "
+                "the transient side-buffer, so the trained bias will NOT export with checkpoints. If the family did "
+                "not "
                 "disable its bias, the upstream slot was renamed: update its spec's balancing_slot.",
                 type(self).__name__,
                 self._native_balancing_attr,

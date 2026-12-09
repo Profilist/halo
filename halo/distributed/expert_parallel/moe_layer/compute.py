@@ -211,7 +211,8 @@ class EPExpertComputeMixin:
         if self._quack_expert_ffn and EXPERT_FFN_MXFP8 and not self._quack_expert_mxfp8:
             record_fallback(
                 "mxfp8-experts-off:widths",
-                "%s keeps its expert GEMMs bf16: a width they contract over (hidden %d, expert %d, combine %s) is not a "
+                "%s keeps its expert GEMMs bf16: a width they contract over (hidden %d, expert %d, combine %s) is not "
+                "a "
                 "multiple of 32",
                 type(self).__name__,
                 hidden,
@@ -512,7 +513,8 @@ class EPExpertComputeMixin:
         if slots < EXPERT_FFN_MXFP8_MIN_ROWS * self.experts_per_rank:
             record_fallback(
                 "mxfp8-experts-off:rows",
-                "A receive of %d expert slots, below %d per local expert (HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS), runs "
+                "A receive of %d expert slots, below %d per local expert (HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS), "
+                "runs "
                 "its expert GEMMs bf16",
                 slots,
                 EXPERT_FFN_MXFP8_MIN_ROWS,

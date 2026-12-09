@@ -129,7 +129,8 @@ def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> P
     if not getattr(tokenizer, "is_fast", True):
         record_fallback(
             "tokenizer-python-backend",
-            "%s (%s) runs on transformers' Python backend, not the Rust tokenizers one: dataset tokenization is slower",
+            "%s (%s) runs on transformers' Python backend, not the Rust tokenizers one: dataset tokenization is "
+            "slower",
             type(tokenizer).__name__,
             getattr(tokenizer, "name_or_path", "?"),
             expected=False,

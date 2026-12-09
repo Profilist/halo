@@ -143,12 +143,13 @@ def _detect_attention_impl() -> str:
                 build,
                 e,
                 preferred,
-                expected=False,
+                expected=True,
             )
         except Exception as e:
             record_fallback(
                 f"attention-fa2:{preferred}-broken",
-                "%s IS present but unusable (%s: %s); falling back to FlashAttention-2, which is correct but slower on "
+                "%s IS present but unusable (%s: %s); falling back to FlashAttention-2, which is correct but slower "
+                "on "
                 "attention. Repair the %s install to regain %s.",
                 build,
                 type(e).__name__,

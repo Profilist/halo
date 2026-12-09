@@ -43,9 +43,9 @@ def disable_gluon_kernels() -> None:
 
 def warm_or_fall_back(warm: Callable[[], None], disable: Callable[[], None], kernels: str) -> bool:
     """Run ``warm``; whether it passed. One that raises, as a kernel this GPU cannot build or launch does, re-raises
-    unless :data:`FALL_BACK`; with it, reports an unexpected fallback, calls ``disable`` to turn ``kernels`` off for the
-    process and returns False. A launch that faulted poisons the CUDA context, so the probe below raises instead of
-    falling back."""
+    unless :data:`FALL_BACK`; with it, reports an unexpected fallback, calls ``disable`` to turn ``kernels`` off for
+    the process and returns False. A launch that faulted poisons the CUDA context, so the probe below raises instead
+    of falling back."""
     try:
         warm()
     except Exception as error:  # any compiler stack's build error; a faulted launch raises in the probe

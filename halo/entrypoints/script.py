@@ -291,9 +291,9 @@ def run_trainer(
     method_name: str,
     extra_start_log: Sequence[str] | None = None,
 ) -> None:
-    """COLLECTIVE. Train between the start log and EP cleanup, rank 0 then logging every rank's fallbacks in one
-    summary; an early-stopped run raises :class:`EarlyStopExit` on every rank. Under pipeline parallelism a row holding a media placeholder the composite's forward would replace is refused
-    first, once every method has tokenized."""
+    """COLLECTIVE. Train between the start log and EP cleanup, then rank 0 logs every rank's fallbacks in one summary;
+    an early-stopped run raises :class:`EarlyStopExit` on every rank. Under pipeline parallelism a row holding a media
+    placeholder the composite's forward would replace is refused first, once every method has tokenized."""
     # Integrations add themselves at the HEAD and would consume `logs` before our callbacks' on_log.
     reorder_integration_callbacks_last(trainer)
     carry_image_refusal_above_adapters(trainer.model)
@@ -325,12 +325,12 @@ def run_trainer(
             logger.info(f"  {line}")
 
     trainer.train(resume_from_checkpoint=context.resume_checkpoint)
-    # One gather at the train end, outside every step: rank 0 logs each fallback kind any rank took.
+
+    trainer.cleanup_ep()
+    # One gather once training and its EP teardown are done: rank 0 logs each fallback kind any rank took.
     per_rank_fallbacks = gather_on_rank0(taken_fallbacks())
     if per_rank_fallbacks is not None:
         log_fallback_summary(per_rank_fallbacks)
-
-    trainer.cleanup_ep()
 
     state = trainer.state
     # An early stop fails the run, so a scheduler or chained stage does not take its output for a finished one.

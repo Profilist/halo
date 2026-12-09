@@ -363,24 +363,31 @@ class DeepEPDispatcher:
         agreed = self.agree_dispatch(x.shape[0], topk_idx.shape[1])
         sends_mxfp8 = mxfp8 and self.dispatches_mxfp8(agreed, sync_free=sync_free)
         if mxfp8 and not sends_mxfp8:
-            if sync_free:
+            # In dispatches_mxfp8's order, so the kind names the first gate that fell.
+            if not (EP_MXFP8_DISPATCH and self.backend.SUPPORTS_MXFP8_DISPATCH):
+                record_fallback(
+                    "mxfp8-dispatch-off:setup",
+                    "Dispatches send bf16 rows: HALO_EP_MXFP8_DISPATCH is off or the backend carries no MXFP8 rows",
+                    expected=True,
+                )
+            elif sync_free:
                 record_fallback(
                     "mxfp8-dispatch-off:sync-free", "A sync-free dispatch sends bf16 rows, not MXFP8", expected=True
                 )
-            elif agreed.capacity < EP_MXFP8_DISPATCH_MIN_TOKENS:
+            elif self.hidden_dim % PACKED_SCALE_COLUMNS != 0:
+                record_fallback(
+                    "mxfp8-dispatch-off:width",
+                    "Dispatches send bf16 rows: a hidden width of %d is off whole packed scale words (%d columns)",
+                    self.hidden_dim,
+                    PACKED_SCALE_COLUMNS,
+                    expected=True,
+                )
+            else:
                 record_fallback(
                     "mxfp8-dispatch-off:tokens",
                     "A dispatch of %d tokens per rank, below HALO_EP_MXFP8_DISPATCH_MIN_TOKENS=%d, sends bf16 rows",
                     agreed.capacity,
                     EP_MXFP8_DISPATCH_MIN_TOKENS,
-                    expected=True,
-                )
-            else:
-                record_fallback(
-                    "mxfp8-dispatch-off:setup",
-                    "Dispatches send bf16 rows: HALO_EP_MXFP8_DISPATCH off, a backend without MXFP8 rows, or a hidden "
-                    "width of %d off whole packed scale words",
-                    self.hidden_dim,
                     expected=True,
                 )
         mxfp8 = sends_mxfp8

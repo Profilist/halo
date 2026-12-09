@@ -381,7 +381,7 @@ class _Refused(Exception):
     """A layer whose warm-up showed it cannot replay; it keeps its eager checkpoint. ``slug`` names the refusal, which
     is ``expected`` where the layer's forward, not a failure, rules the graphs out."""
 
-    def __init__(self, reason: str, slug: str, *, expected: bool = False):
+    def __init__(self, reason: str, slug: str = "refused", *, expected: bool = False):
         super().__init__(reason)
         self.slug, self.expected = slug, expected
 

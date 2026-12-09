@@ -65,7 +65,9 @@ def test_detect_attn_impl_warns_when_present_fa4_is_broken(monkeypatch):
     assert "RuntimeError" in message
 
 
-def test_detect_attn_impl_stays_quiet_when_fa4_is_merely_absent():
+def test_detect_attn_impl_stays_quiet_when_fa4_is_merely_absent(monkeypatch):
+    """An absent build is an expected gate: one INFO fallback line, no warning."""
+    monkeypatch.setattr(fallbacks, "_tallies", {})
     is_avail, capability = _blackwell()
     with (
         is_avail,
@@ -73,9 +75,13 @@ def test_detect_attn_impl_stays_quiet_when_fa4_is_merely_absent():
         patch.object(attention_mod, "ensure_fa4_kernel_cache_env", lambda: None),
         patch.dict(sys.modules, {"flash_attn": None, "flash_attn.cute": None}),
         patch.object(attention_mod.logger, "warning") as warn,
+        patch.object(fallbacks.logger, "warning") as fallback_warn,
+        patch.object(fallbacks.logger, "info") as fallback_info,
     ):
         assert attention_mod._detect_attention_impl() == "flash_attention_2"
     warn.assert_not_called()
+    fallback_warn.assert_not_called()
+    assert fallback_info.call_args.args[0].startswith(f"{fallbacks.PREFIX} expected attention-fa2:flash_attention_4")
 
 
 @pytest.mark.parametrize(
