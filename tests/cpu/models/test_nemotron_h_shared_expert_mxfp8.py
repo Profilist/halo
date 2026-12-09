@@ -218,6 +218,7 @@ def _warm_mlp(layer_idx, out_features=2688, intermediate=3712):
 )
 def test_the_warm_up_takes_the_shared_experts_a_forward_reaches(monkeypatch, kernels, declared, products, fused):
     warmed, warmed_fused = [], []
+    monkeypatch.setattr(nemotron_h, "supports_mxfp8_gemms", lambda device: True)
     monkeypatch.setattr(nemotron_h, "SHARED_EXPERT_MXFP8", kernels)
     monkeypatch.setattr(nemotron_h, "SHARED_EXPERT_MXFP8_MIN_TOKENS", 16384)
     monkeypatch.setattr(nemotron_h, "MLP_MXFP8_PROJECTIONS", None)
@@ -236,6 +237,7 @@ def test_the_mlp_knob_warms_the_fused_down_product_at_any_declared_tokens(monkey
     """Under HALO_MLP_MXFP8_PROJECTIONS alone a shared expert follows the dense threshold, so no declared budget skips
     it, and its relu² down product warms."""
     warmed_fused = []
+    monkeypatch.setattr(nemotron_h, "supports_mxfp8_gemms", lambda device: True)
     monkeypatch.setattr(nemotron_h, "SHARED_EXPERT_MXFP8", None)
     monkeypatch.setattr(nemotron_h, "MLP_MXFP8_PROJECTIONS", _MX)
     monkeypatch.setattr(nemotron_h, "uses_mlp_relu_squared_kernel", lambda: True)
