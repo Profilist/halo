@@ -310,13 +310,14 @@ def _log_refusal(layer: nn.Module, reason: str) -> None:
         )
 
 
-def _submodule_refusal(layer: nn.Module) -> str | None:
+def _submodule_refusal(layer: nn.Module, modules: list[nn.Module] | None = None) -> str | None:
     """A replay runs no module hook, so one on a submodule (a profiler's, accelerate's, a nested FSDP2 group's) would be
     skipped; the layer's own run outside the checkpoint, as FSDP2's unit hooks do. A dropout would draw other values in
-    the recompute than in the first pass, where the eager checkpoint restores the generator."""
+    the recompute than in the first pass, where the eager checkpoint restores the generator. ``modules``, the layer's
+    modules listed once, spares the walk."""
     if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
         return "a global module hook"
-    for module in layer.modules():
+    for module in layer.modules() if modules is None else modules:
         if module is layer:
             continue
         if (
@@ -761,6 +762,8 @@ class _LayerGraphs:
     def __init__(self, layer: nn.Module):
         self.layer = weakref.ref(layer)
         self.slots: list[tuple[nn.Module, str]] | None = None
+        # The layer's modules, listed with the slots, which the fast path checks for hooks without walking the layer.
+        self.modules: list[nn.Module] | None = None
         self.calls = 0
         self.first_key: _CallKey | None = None
         self.captured: _CapturedLayer | None = None
@@ -775,8 +778,9 @@ class _LayerGraphs:
 
     def _fast_call(self, function: Callable, args: tuple, kwargs: dict, limit: int) -> _Call | None:
         """Under ``HALO_GRAPH_ZERO_COPY``, the call of a live, idle capture taken without :meth:`call`'s walk of the
-        layer's submodules and its hashing: a call matching the capture's key, so a hook added to a submodule after the
-        capture goes unseen; any other call returns ``None`` and takes the slow path."""
+        layer and its hashing: a call matching the capture's key, its modules checked from the list the slow path made
+        (a module added to the layer after the capture goes unseen); any other call returns ``None`` and takes the slow
+        path."""
         captured = self.captured
         if (
             captured is None
@@ -797,8 +801,8 @@ class _LayerGraphs:
             or (tuple(hidden.shape), hidden.dtype, hidden.device, hidden.requires_grad) != captured.key.hidden
             or not isinstance(function, functools.partial)
             or function.args != (self.layer(),)
-            or nn.modules.module._global_forward_hooks
-            or nn.modules.module._global_forward_pre_hooks
+            or self.modules is None
+            or _submodule_refusal(self.layer(), self.modules) is not None
             or torch.is_autocast_enabled(hidden.device.type)
             or not captured.reads_live_parameters()
             or len(function.keywords) != len(captured.key.keywords)
@@ -834,9 +838,10 @@ class _LayerGraphs:
             return fast
         layer = self.layer()
         if self.slots is None:
+            self.modules = list(layer.modules())
             self.slots = [
                 (module, name)
-                for module in layer.modules()
+                for module in self.modules
                 for name, parameter in module._parameters.items()
                 if parameter is not None
             ]

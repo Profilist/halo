@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """``HALO_GRAPH_ZERO_COPY`` and ``HALO_EP_CPU_AGREE`` on the CPU: the replay fast path refuses what the slow path
-refuses (a call past its token limit, off the GPU, a parameter unfrozen), a static buffer is aliased only while its
-capture lives and whole, two forwards in flight never overwrite a buffer the other still reads, and the
-forward's agreement builds its gloo group with the run's timeout and never falls back on one rank alone."""
+refuses (a call past its token limit, off the GPU, a parameter unfrozen, a hook on a submodule), a static buffer is
+aliased only while its capture lives and whole, two forwards in flight never overwrite a buffer the other still reads,
+and the forward's agreement builds its gloo group with the run's timeout and never falls back on one rank alone."""
 
 import functools
 import weakref
@@ -42,6 +42,7 @@ def _graphs(tokens: int) -> tuple[_Block, _LayerGraphs, torch.Tensor]:
     block = _Block()
     graphs = _LayerGraphs(block)
     graphs.slots = [(block.proj, "weight")]
+    graphs.modules = list(block.modules())
     hidden = torch.zeros(1, tokens, _HIDDEN).as_subclass(CudaLike).requires_grad_(True)
     weight = block.proj.weight
     key = _CallKey(
@@ -63,6 +64,10 @@ def test_the_fast_path_refuses_what_the_slow_path_refuses():
     block.proj.weight.requires_grad_(False)
     assert graphs._fast_call(forward, (hidden,), {}, limit=16) is None, "an unfrozen or frozen parameter replayed"
     block.proj.weight.requires_grad_(True)
+    handle = block.proj.register_forward_hook(lambda *_: None)
+    assert graphs._fast_call(forward, (hidden,), {}, limit=16) is None, "replayed past a submodule hook"
+    handle.remove()
+    assert graphs._fast_call(forward, (hidden,), {}, limit=16) is not None
     graphs.captured.pending = True
     assert graphs._fast_call(forward, (hidden,), {}, limit=16) is None
 

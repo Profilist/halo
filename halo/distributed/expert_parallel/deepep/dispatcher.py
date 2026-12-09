@@ -121,14 +121,10 @@ def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTrans
         torch.autograd.Variable._execution_engine.queue_callback(pending.finish)
     # A graphed block's backward (its capture and the eager passes before it) runs under ``torch.autograd.grad``, where
     # the weight gradients defer only into the graphs' collecting scope, and only under HALO_EP_GRAPH_OVERLAP.
-    capturing = torch.cuda.is_current_stream_capturing()
-    collecting = is_capturing_deferred_weight_grads()
-    if (
-        EP_WGRAD_OVERLAP
-        and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS
-        and (not (capturing or collecting) or (EP_GRAPH_OVERLAP and collecting))
-    ):
-        open_weight_grad_window(queue_callback=not capturing)
+    if EP_WGRAD_OVERLAP and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS:
+        capturing, collecting = torch.cuda.is_current_stream_capturing(), is_capturing_deferred_weight_grads()
+        if not (capturing or collecting) or (EP_GRAPH_OVERLAP and collecting):
+            open_weight_grad_window(queue_callback=not capturing)
     if grad_x.dtype != ctx.input_dtype:
         if pending is not None:
             pending.finish()  # the cast reads the received rows
