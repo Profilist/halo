@@ -845,6 +845,9 @@ def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None)
             layer._warm_expert_kernels(param.device, param.dtype, layer.hidden_dim, layer.top_k)
         else:
             layer._warm_expert_kernel_family(param.device, param.dtype, layer.hidden_dim, layer.top_k, part[0])
+    if layers and part is None and EP_SYNC_FREE_DISPATCH:
+        # Read at load, so a GPU that cannot hold the sync-free receive reports it before the first step.
+        layers[0][0]._dispatch_stays_on_device()
     if layers and (part is None or part[0] == 2) and GRAD_HOOK_FUSED and torch.cuda.is_available():
         warm_hook_casts(current_device())
 

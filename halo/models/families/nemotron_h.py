@@ -26,6 +26,7 @@ from halo.kernels.lowp.mxfp8_linear import (
     MXFP8_INPUT_GRAD_LINEAR,
     MXFP8_LINEAR,
     LinearKernels,
+    supports_mxfp8_gemms,
     supports_mxfp8_linear,
     warm_mxfp8_linear,
 )
@@ -689,11 +690,14 @@ def warm_mxfp8_projections(model: nn.Module) -> None:
     shapes: dict[torch.device, set[tuple[int, int]]] = {}
     unreachable = 0 < forward_token_budget() < MAMBA_MXFP8_MIN_TOKENS
     for module in model.modules():
-        if unreachable and isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
-            continue
         for linears in _mxfp8_products(module):
             weight = linears[0].weight
-            if weight.is_cuda and weight.dtype == torch.bfloat16:
+            # Read before the token skip, so a GPU without the GEMMs says so at load whatever the run's length.
+            if not (weight.is_cuda and supports_mxfp8_gemms(weight.device)):
+                continue
+            if unreachable and isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+                continue
+            if weight.dtype == torch.bfloat16:
                 rows = sum(linear.weight.shape[0] for linear in linears)
                 shapes.setdefault(weight.device, set()).add((rows, weight.shape[1]))
     for device, device_shapes in shapes.items():

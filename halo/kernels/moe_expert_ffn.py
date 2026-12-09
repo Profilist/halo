@@ -201,7 +201,8 @@ def _configs(device: torch.device) -> dict | None:
     if major != 10:
         record_fallback(
             "quack-expert-ffn-off:gpu",
-            "%s is SM%d%d, and the quack expert FFN runs on SM100/SM103 only: the EP layers take torch's grouped path",
+            "%s is SM%d%d, and the quack expert FFN runs on SM100/SM103 only: the EP layers take torch's grouped "
+            "path, without its MXFP8 GEMMs or the MXFP8 dispatch",
             device,
             major,
             minor,

@@ -27,7 +27,7 @@ from halo.entrypoints.script import run_trainer
 from halo.fallbacks import PREFIX, FallbackError, FallbackTally, log_fallback_summary, record_fallback
 from halo.kernels import gpu_fallback, moe_expert_ffn
 from halo.kernels.fused_glu import is_relu_squared_activation
-from halo.kernels.lowp import quantization
+from halo.kernels.lowp import mxfp8_linear, quantization
 from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
 from halo.models import checkpoint_graphs, kernel_warmups
 from halo.models.attention import selection
@@ -204,6 +204,11 @@ def _split_warm_up_raises(monkeypatch):
 def _quack_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "quack", None)
     assert moe_expert_ffn._quack.__wrapped__() is None
+
+
+def _mxfp8_off_hopper(monkeypatch):
+    _hopper(monkeypatch)
+    assert not mxfp8_linear.supports_mxfp8_gemms.__wrapped__(torch.device("cuda", 0))
 
 
 def _quack_off_hopper(monkeypatch):
@@ -473,6 +478,7 @@ _PATHS = {
     "kernel-warmup-share:warm_failing_once": (False, _split_warm_up_raises),
     "quack-missing": (False, _quack_missing),
     "quack-expert-ffn-off:gpu": (True, _quack_off_hopper),
+    "mxfp8-off:gpu": (True, _mxfp8_off_hopper),
     "activation-probe-raised": (False, _activation_probe_raises),
     "nemotron-h-experts-not-relu2": (False, _nemotron_h_experts_not_relu2),
     "lowp-quantization-eager": (False, _lowp_compile_raises),

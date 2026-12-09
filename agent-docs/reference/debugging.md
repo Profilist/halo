@@ -282,7 +282,9 @@ times only count.
 - **`expected`, at INFO:** a deliberate shape or hardware gate, such as an MXFP8 path below its token or row threshold
   or on an edge layer, Gluon or the quack expert FFN off SM100/SM103, a sync-free budget below its largest, or a block
   kept off its CUDA graphs by a call's shape, setup or a refusal logged under its own kind. An absent FA4 or FA3
-  build is one too, where FlashAttention-2 runs.
+  build is one too, where FlashAttention-2 runs. Off SM100/SM103 (H100) the load-time warm-up logs one line per
+  family the GPU skips: `gluon-off:gpu`, `quack-expert-ffn-off:gpu`, `mxfp8-off:gpu` and, where the run would
+  otherwise dispatch sync-free, `sync-free-off:gpu`.
 - **`UNEXPECTED`, at WARNING:** a kernel warm-up or build that failed, a CUDA graph capture refused or dropped, the
   recompute plan turned off, quack-kernels failing to import, or a caught error the run carried on past. Under
   `FALL_BACK` (`halo/kernels/gpu_fallback.py`) every kernel family a warm-up turns off is one.

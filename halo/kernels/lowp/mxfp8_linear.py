@@ -5,12 +5,14 @@ bf16 copy at each use. The input-gradient-only variant keeps the product bf16.""
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
+from halo.fallbacks import record_fallback
 from halo.kernels.lowp.blocked_mxfp8 import MX_BLOCK, quantize_rows, quantize_weights
 
 # cuBLASLt's FP8 GEMMs take operand extents in multiples of 16; MX blocks take the contraction axes in 32.
@@ -97,6 +99,24 @@ MXFP8_LINEAR = LinearKernels(mxfp8_linear, mxfp8_input_grad)
 MXFP8_INPUT_GRAD_LINEAR = LinearKernels(_MXFP8InputGradLinear.apply, mxfp8_input_grad)
 
 
+@functools.cache
+def supports_mxfp8_gemms(device: torch.device) -> bool:
+    """Whether ``device``, a CUDA GPU, runs Halo's MXFP8 GEMMs: SM100/SM103, where cuBLASLt and quack hold the
+    block-scaled kernels. Cached, so the projections' per-call gate reads no capability."""
+    major, minor = torch.cuda.get_device_capability(device)
+    if major != 10:
+        record_fallback(
+            "mxfp8-off:gpu",
+            "%s is SM%d%d, and Halo's MXFP8 GEMMs run on SM100/SM103 only: the MXFP8 projections, the fused loss's "
+            "and the quack expert FFN's MXFP8 operands and the MXFP8 dispatch stay bf16",
+            device,
+            major,
+            minor,
+            expected=True,
+        )
+    return major == 10
+
+
 def supports_mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether :data:`MXFP8_LINEAR` takes ``x @ weight.T`` here: bf16 operands on an SM100/SM103 GPU, every extent a
     multiple of cuBLASLt's 16 and both contraction axes (``K``, and ``N`` for the input gradient) of the MX block's 32."""
@@ -104,7 +124,7 @@ def supports_mxfp8_linear(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         x.is_cuda
         and x.dtype == weight.dtype == torch.bfloat16
-        and torch.cuda.get_device_capability(x.device)[0] == 10
+        and supports_mxfp8_gemms(x.device)
         and rows % _ROW_MULTIPLE == 0
         and weight.shape[0] % MX_BLOCK == 0
         and weight.shape[1] % MX_BLOCK == 0

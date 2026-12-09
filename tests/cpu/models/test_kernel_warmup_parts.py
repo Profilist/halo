@@ -94,6 +94,9 @@ class _Layer:
     def _warm_expert_kernel_family(self, *args):
         self.calls.append(("family", *args))
 
+    def _dispatch_stays_on_device(self):
+        return False
+
 
 def test_an_ep_part_warms_one_family_of_the_first_cuda_layer(monkeypatch):
     layers = [_Layer(cuda=False), _Layer(cuda=True), _Layer(cuda=True)]
