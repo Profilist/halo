@@ -25,6 +25,7 @@ from halo.data.turn_markers import (
     tokenize_response_template,
     warn_if_pad_equals_eos,
 )
+from halo.fallbacks import record_fallback
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.segment_markers import (
     SegmentMarkers,
@@ -126,13 +127,14 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
 
         if not has_packing and not self._warned_no_seq_lengths:
             self._warned_no_seq_lengths = True
-            warnings.warn(
+            message = (
                 "DataCollatorWithPacking received rows without `seq_lengths`: each row collates as "
                 "ONE document, so any concatenated documents inside it attend across each other. "
                 "Pack with `bfd`, `bfd_split` or `wrapped`, which all emit the document lengths, "
-                "or ignore this if cross-document attention is intended.",
-                stacklevel=2,
+                "or ignore this if cross-document attention is intended."
             )
+            warnings.warn(message, stacklevel=2)
+            record_fallback("packing-without-seq-lengths", message, expected=False)
 
         # Popped before the parent tensorizes, one entry per example so the zip below stays row-aligned.
         seq_lengths_list = []

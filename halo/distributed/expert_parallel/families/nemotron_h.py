@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import env_flag, env_non_negative_int
+from halo.fallbacks import record_fallback
 from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.gpu_fallback import warm_or_fall_back
 from halo.kernels.moe_gate_scale import gate_scaled, relu_squared, warm_relu_squared
@@ -72,6 +73,16 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.fc2_latent_proj = original_layer.fc2_latent_proj
         self._relu_squared = is_relu_squared_activation(self.act_fn)
         self._expert_ffn_activation = "relu_sq" if self._relu_squared else None
+        if not self._relu_squared:
+            record_fallback(
+                "nemotron-h-experts-not-relu2",
+                "%s's expert activation %r is not ReLU² bit for bit: its experts take torch's grouped path, without "
+                "the "
+                "quack expert FFN or the fused gate kernel, and the sync-free budget's floor",
+                type(self).__name__,
+                self.act_fn,
+                expected=False,
+            )
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -102,15 +113,20 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _supports_routed_relu2_kernel(self, device: torch.device, dtype: torch.dtype) -> bool:
         """Whether HALO_HOPPER_PLAIN_RELU2 applies: a bf16 relu2 layer on a Hopper (SM90) GPU, the one whose routed
-        experts stay on torch's grouped GEMMs; elsewhere it logs once that the activation stays eager."""
+        experts stay on torch's grouped GEMMs; elsewhere the activation staying eager is an expected fallback."""
         if not (ROUTED_RELU2_KERNEL and self._relu_squared and device.type == "cuda"):
             return False
         major, minor = torch.cuda.get_device_capability(device)
         if major == 9 and dtype == torch.bfloat16:
             return True
-        _log_routed_relu2(
-            f"HALO_HOPPER_PLAIN_RELU2 is on, but the routed relu2 stays eager on SM{major}{minor} at {dtype}: the kernel "
-            "path is offered on Hopper (SM90) at bf16 only."
+        record_fallback(
+            "hopper-relu2-off:gpu",
+            "HALO_HOPPER_PLAIN_RELU2 is on, but the routed relu2 stays eager on SM%d%d at %s: the kernel path is offered "
+            "on Hopper (SM90) at bf16 only.",
+            major,
+            minor,
+            dtype,
+            expected=True,
         )
         return False
 

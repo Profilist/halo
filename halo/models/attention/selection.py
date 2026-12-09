@@ -13,6 +13,7 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
 from transformers.utils import is_flash_attn_2_available
 
+from halo.fallbacks import record_fallback
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.models.attention.gpt_oss_sinks import (
@@ -118,6 +119,9 @@ def _detect_attention_impl() -> str:
         return "flash_attention_2"  # CPU host; the choice is re-validated against the model downstream
     preferred = preferred_flash_impl()
     if preferred == "flash_attention_2" and not supports_flash_attention():
+        record_fallback(
+            "attention-sdpa:gpu", "This GPU is below SM80, which no FlashAttention build runs: sdpa", expected=True
+        )
         if is_global_main_process():
             logger.info(
                 "sdpa is this GPU's attention backend (FlashAttention needs SM80 or newer); model-level checks may "
@@ -130,15 +134,30 @@ def _detect_attention_impl() -> str:
         try:
             flash_kernel(preferred)
             build_note = f" ({build} installed)"
-        except ImportError:
+        except ImportError as e:
             detected, build_note = "flash_attention_2", f" ({build} not installed)"
+            record_fallback(
+                f"attention-fa2:{preferred}-missing",
+                "%s does not import (%s), so this GPU's flash backend is FlashAttention-2, correct but slower on "
+                "attention than %s",
+                build,
+                e,
+                preferred,
+                expected=True,
+            )
         except Exception as e:
-            if is_global_main_process():
-                logger.warning(
-                    f"{build} IS present but unusable ({type(e).__name__}: {e}); falling back to "
-                    f"FlashAttention-2, which is correct but slower on attention. Repair the {build} install "
-                    f"to regain {preferred}."
-                )
+            record_fallback(
+                f"attention-fa2:{preferred}-broken",
+                "%s IS present but unusable (%s: %s); falling back to FlashAttention-2, which is correct but slower "
+                "on "
+                "attention. Repair the %s install to regain %s.",
+                build,
+                type(e).__name__,
+                e,
+                build,
+                preferred,
+                expected=False,
+            )
             return "flash_attention_2"
     if is_global_main_process():
         logger.info(f"{detected} is this GPU's flash backend{build_note}; model-level checks may move a model off it.")

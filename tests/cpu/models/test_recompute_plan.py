@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
+from halo import fallbacks
 from halo.callbacks import recompute_plan as plan_callback
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader
 from halo.callbacks.recompute_plan import RecomputePlanCallback, resolve_recompute_plan_refusal
@@ -400,8 +401,11 @@ def _callback_worker(rank: int, out_dir: str, case: str):
         callback.on_step_end(None, state, None)
         held.append(any(layer_recompute(layer).keeps for layer in layers))
     after = [layer.gradient_checkpointing for layer in layers]
+    taken = {kind: [tally.expected, tally.count] for kind, tally in fallbacks.taken_fallbacks().items()}
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
-        json.dump({"planned": planned, "checkpointed": checkpointed, "held": held, "after": after}, handle)
+        json.dump(
+            {"planned": planned, "checkpointed": checkpointed, "held": held, "after": after, "taken": taken}, handle
+        )
 
 
 def _units_worker(rank: int, out_dir: str, case: str):
@@ -527,6 +531,13 @@ def test_the_callback_plans_one_set_for_the_world_and_a_later_step_can_turn_it_o
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
     assert results[0] == results[1]
     planned, checkpointed = results[0]["planned"], results[0]["checkpointed"]
+    # Each rank reports the world's verdict as its own unexpected fallback, once.
+    turned_off = {
+        "off_shape": "recompute-plan-off:off-shape",
+        "check": "recompute-plan-over",
+        "unchecked": "recompute-plan-over",
+    }.get(case)
+    assert results[0]["taken"] == ({turned_off: [False, 1]} if turned_off else {})
     if case == "off_shape":
         assert planned == [False] * LAYERS and checkpointed == [True] * LAYERS
         return

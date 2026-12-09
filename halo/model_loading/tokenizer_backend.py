@@ -6,6 +6,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+from halo.fallbacks import record_fallback
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
 
@@ -96,7 +98,12 @@ def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
                 )
             )
         except Exception as exc:  # a template needing extra kwargs is not a backend defect
-            logger.debug("Skipping chat-template equivalence probe (render failed: %s)", exc)
+            record_fallback(
+                "tokenizer-probe-skip:chat-template",
+                "The gigatoken equivalence check skips its chat-template probe (render failed: %s)",
+                exc,
+                expected=True,
+            )
     return probes
 
 
@@ -119,6 +126,15 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:
     """Return the tokenizer to encode with under ``backend`` ("hf" passes through)."""
+    if not getattr(tokenizer, "is_fast", True):
+        record_fallback(
+            "tokenizer-python-backend",
+            "%s (%s) runs on transformers' Python backend, not the Rust tokenizers one: dataset tokenization is "
+            "slower",
+            type(tokenizer).__name__,
+            getattr(tokenizer, "name_or_path", "?"),
+            expected=False,
+        )
     if backend == "hf":
         return tokenizer
     if backend != "gigatoken":

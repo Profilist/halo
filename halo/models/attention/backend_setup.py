@@ -16,6 +16,7 @@ from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
 
 from halo.env import env_pinned
+from halo.fallbacks import record_fallback
 from halo.hardware import is_hopper_gpu
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -330,7 +331,15 @@ def warm_fa4_kernels(
                 unit()
             except Exception as e:  # noqa: BLE001 — best-effort, as the whole warm-up
                 failed += 1
-                logger.warning(f"FA4 warm-up unit failed (non-fatal): {type(e).__name__}: {e}", exc_info=failed == 1)
+                if failed == 1:
+                    logger.info("The first failed FA4 warm-up unit's traceback:", exc_info=True)
+                record_fallback(
+                    "fa4-warmup-unit-failed",
+                    "FA4 warm-up unit failed (non-fatal): %s: %s; its kernels compile mid-run, on this rank alone",
+                    type(e).__name__,
+                    e,
+                    expected=False,
+                )
         torch.cuda.synchronize()
         if part is None and is_global_main_process():
             logger.info(
@@ -340,6 +349,12 @@ def warm_fa4_kernels(
             )
     except Exception as e:
         # On every rank, as the skip is rank-local and a rank without the warm-up desyncs later.
-        logger.warning(
-            f"FA4 kernel warmup skipped (non-fatal): {type(e).__name__}: {e}", exc_info=is_global_main_process()
+        if is_global_main_process():
+            logger.info("The FA4 kernel warm-up's traceback:", exc_info=True)
+        record_fallback(
+            "fa4-warmup-skipped",
+            "FA4 kernel warmup skipped (non-fatal): %s: %s; its kernels compile mid-run, on this rank alone",
+            type(e).__name__,
+            e,
+            expected=False,
         )

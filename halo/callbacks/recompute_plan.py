@@ -16,6 +16,7 @@ from halo.callbacks.gradient_checkpointing_plan import CUDA_MEMORY, MEASURE_STEP
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_positive_int
+from halo.fallbacks import record_fallback
 from halo.models.attention.fa4_output_keep import install_fa4_output_keep
 from halo.models.gradient_checkpointing import LayerRecompute, RecomputeReading, layer_recompute
 from halo.models.gradient_checkpointing_plan import plan_layers
@@ -164,13 +165,18 @@ class RecomputePlanCallback(TrainerCallback):
         world = rank_max(local)
         peak, backward_peak, ratio, non_torch, off_shape, unread, reserved = world[:7]
         if unread or off_shape:
-            if is_global_main_process():
-                why = (
-                    "no checkpointed layer ran a recompute scope (CUDA graphs replay every layer, or no EP layer)"
-                    if unread
-                    else f"a first pass took other than {self.expected_tokens} tokens, the largest micro-batch"
-                )
-                logger.info(f"Recompute plan at step {step}: every layer recomputes in full, as {why}.")
+            why = (
+                "no checkpointed layer ran a recompute scope (CUDA graphs replay every layer, or no EP layer)"
+                if unread
+                else f"a first pass took other than {self.expected_tokens} tokens, the largest micro-batch"
+            )
+            record_fallback(
+                "recompute-plan-off:unread" if unread else "recompute-plan-off:off-shape",
+                "Recompute plan at step %d: every layer recomputes in full, as %s.",
+                step,
+                why,
+                expected=False,
+            )
             return
         peaks = StepMemoryPeaks(
             total=self.total_device_bytes,
@@ -187,6 +193,14 @@ class RecomputePlanCallback(TrainerCallback):
             if name == str(layer)
         ]
         budget = resolve_keep_budget_bytes(peaks, self.margin)
+        if budget == 0:
+            record_fallback(
+                "recompute-plan-limited:no-room",
+                "Recompute plan at step %d: the measured step leaves no room under the margin, so nothing is kept and "
+                "no layer is unchecked",
+                step,
+                expected=True,
+            )
         self._choose(keeps, recomputes, budget)
         self._checkpointed = [layer.gradient_checkpointing for layer in self._layers]
         self._apply(self.kept, self.unchecked)
@@ -295,6 +309,18 @@ class RecomputePlanCallback(TrainerCallback):
             )
         self._checked = True
         if over:
+            record_fallback(
+                "recompute-plan-over",
+                "Recompute plan check at step %d: %.2f GiB reserved and %.2f GiB outside the allocator reach the "
+                "margin's last half on a %.2f GiB device, so every keep goes off and every unchecked layer is "
+                "checkpointed again for the rest of the run (its recompute-free CUDA graphs drop at their next "
+                "checkpointed call)",
+                step,
+                reserved / _GIB,
+                non_torch / _GIB,
+                self.total_device_bytes / _GIB,
+                expected=False,
+            )
             self.kept, self.unchecked, self._first_round = [], [], None
             self._apply(self.kept, self.unchecked)
         elif self._first_round is not None:
@@ -339,8 +365,7 @@ def build_recompute_plan_callback(
     not. Raises on every rank where any rank's install raised."""
     refusal = resolve_recompute_plan_refusal(training_config, model, parallelism_config, trainer_cls)
     if refusal is not None:
-        if is_global_main_process():
-            logger.info(f"No recompute plan: {refusal}.")
+        record_fallback("recompute-plan-none", "No recompute plan: %s.", refusal, expected=True)
         return None
     guard = DeferredRankFailure("Installing FA4's output keep for the recompute plan")
     guard.run(install_fa4_output_keep)

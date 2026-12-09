@@ -41,6 +41,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_UNPADDED_DISPATCH,
 )
 from halo.env import nccl_timeout
+from halo.fallbacks import record_fallback
 from halo.hardware import current_device
 from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier, quantize_rows
 from halo.kernels.row_pad import pad_rows, warm_row_pad_kernel
@@ -66,13 +67,41 @@ def _gloo_agree_group(group) -> dist.ProcessGroup | None:
     """COLLECTIVE over the world on first use. A CPU gloo group over the world when ``EP_CPU_AGREE`` is on, gloo is
     built in and ``group`` spans the world (building one is a world collective, which every rank's first MoE layer
     reaches together); else None, for the NCCL all-reduce. A build that fails raises: a rank falling back alone would
-    run the other collective than its peers and hang."""
-    if not (EP_CPU_AGREE and has_process_group() and dist.is_gloo_available()):
+    run the other collective than its peers and hang. Either NCCL route is an expected fallback, the failed build an
+    unexpected one."""
+    if not (EP_CPU_AGREE and has_process_group()):
+        return None
+    if not dist.is_gloo_available():
+        record_fallback(
+            "ep-cpu-agree-off:no-gloo",
+            "HALO_EP_CPU_AGREE is on, but this torch has no gloo: the forward's agreement all-reduces on NCCL, behind "
+            "the GPU's queue",
+            expected=True,
+        )
         return None
     if dist.get_world_size(group) != dist.get_world_size():
+        record_fallback(
+            "ep-cpu-agree-off:subgroup",
+            "The EP group spans %d of %d ranks: the forward's agreement all-reduces on NCCL over it, not on the "
+            "world's CPU gloo group",
+            dist.get_world_size(group),
+            dist.get_world_size(),
+            expected=True,
+        )
         return None
     if not _cpu_world_gloo:
-        _cpu_world_gloo.append(dist.new_group(backend="gloo", timeout=nccl_timeout()))
+        try:
+            _cpu_world_gloo.append(dist.new_group(backend="gloo", timeout=nccl_timeout()))
+        except Exception as error:
+            record_fallback(
+                "ep-cpu-agree-failed",
+                "Building the world's CPU gloo group for the forward's agreement raised %s: %s; the run stops, as a "
+                "rank that fell back alone would hang its peers (HALO_EP_CPU_AGREE=0 keeps the NCCL all-reduce)",
+                type(error).__name__,
+                error,
+                expected=False,
+            )
+            raise
     return _cpu_world_gloo[0]
 
 
@@ -97,7 +126,13 @@ def _destroy(buffers: list) -> None:
         try:
             buffer.destroy()
         except Exception as e:
-            logger.warning(f"Failed to destroy DeepEP buffer: {e}")
+            record_fallback(
+                "deepep-destroy-failed",
+                "Failed to destroy DeepEP buffer (%s: %s); its memory and its peers' barrier may outlive it",
+                type(e).__name__,
+                e,
+                expected=False,
+            )
 
 
 class _Arena:
@@ -470,9 +505,12 @@ class _ElasticBackend(DeepEPBackend):
             return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
-            logger.warning(
-                "DeepEP get_theoretical_num_sms hit a zero-division on this inter-node topology; "
-                f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
+            record_fallback(
+                "deepep-num-sms-default",
+                "DeepEP get_theoretical_num_sms hit a zero-division on this inter-node topology; falling back to "
+                "num_sms=%d (override with HALO_DEEPEP_NUM_SMS).",
+                DEEPEP_DEFAULT_INTERNODE_NUM_SMS,
+                expected=False,
             )
             return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
 

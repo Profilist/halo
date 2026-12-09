@@ -10,7 +10,7 @@ import pytest
 import torch.distributed as dist
 
 import halo.distributed.mesh as mesh_mod
-import halo.distributed.nvlink as nvlink_mod
+from halo import fallbacks
 from halo.distributed.nvlink import requested_nvlink_domain_size
 
 
@@ -24,8 +24,8 @@ def test_unusable_nvlink_domain_size_reads_as_unset(monkeypatch, bad):
 def test_a_non_positive_domain_warns_once(monkeypatch):
     """The reader runs on every ParallelismConfig construction, tens of thousands in a sweep."""
     monkeypatch.setenv("NVLINK_DOMAIN_SIZE", "0")
-    monkeypatch.setattr(nvlink_mod, "_warned_domain_sizes", set())
-    with patch.object(nvlink_mod, "logger") as logger:
+    monkeypatch.setattr(fallbacks, "_tallies", {})
+    with patch.object(fallbacks, "logger") as logger:
         requested_nvlink_domain_size()
         requested_nvlink_domain_size()
     assert logger.warning.call_count == 1

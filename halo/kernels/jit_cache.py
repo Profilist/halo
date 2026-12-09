@@ -3,12 +3,11 @@ Liger implementations pinned because of the CuTe DSL calling convention the tool
 
 from __future__ import annotations
 
-import logging
 import os
 import tempfile
 import warnings
 
-logger = logging.getLogger(__name__)
+from halo.fallbacks import record_fallback
 
 # Liger's CuTe DSL RoPE, auto-selected at production shapes, caches one TMA handle per shape and swaps its data pointer
 # per call; under CUTE_DSL_ENABLE_TVM_FFI the launch passes the tensor the handle was built from, so from the second
@@ -45,13 +44,24 @@ def anchor_jit_cache_dir(var: str, subdir: str) -> None:
         fallback = None
     if fallback is not None and _accepts_writes(fallback):
         if anchor is not None:
-            logger.warning("%s is not writable, so %s falls back to %s.", anchor, var, fallback)
+            record_fallback(
+                f"jit-cache-temp:{var}",
+                "%s is not writable, so %s falls back to %s, which a --rm container loses.",
+                anchor,
+                var,
+                fallback,
+                expected=False,
+            )
         os.environ[var] = fallback
         return
     tried = [anchor] if anchor is not None else []
     tried.append(fallback if fallback is not None else "no usable temp dir")
-    logger.warning(
-        "No writable location for %s (tried %s), so it is left to the library default.", var, ", ".join(tried)
+    record_fallback(
+        f"jit-cache-default:{var}",
+        "No writable location for %s (tried %s), so it is left to the library default.",
+        var,
+        ", ".join(tried),
+        expected=False,
     )
 
 

@@ -15,6 +15,7 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.env import env_flag
+from halo.fallbacks import record_fallback
 from halo.kernels.pinned_staging import stage_to_device as _stage_to_device
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
@@ -531,8 +532,17 @@ def _launch_fused(
 
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
-    if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
+    capability = torch.cuda.get_device_capability(device)
+    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
+    record_fallback(
+        "adamw-bf16-per-tensor",
+        "AdamWBF16 steps one tensor per launch on %s (SM%d%d): its multi-tensor kernel runs on %s only",
+        device,
+        *capability,
+        sorted(_MULTI_TENSOR_LAUNCH_CAPABILITIES),
+        expected=True,
+    )
     return 1
 
 

@@ -33,13 +33,14 @@ from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
 from halo.env import env_flag, nccl_timeout
+from halo.fallbacks import log_fallback_summary, taken_fallbacks
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
 from halo.models.recompute_plan import uses_recompute_plan
-from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.collectives import broadcast_from_rank0, gather_on_rank0
 from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
 from halo.runtime.process_group import init_distributed
@@ -290,9 +291,9 @@ def run_trainer(
     method_name: str,
     extra_start_log: Sequence[str] | None = None,
 ) -> None:
-    """Train between the start log and EP cleanup; an early-stopped run raises :class:`EarlyStopExit` on every rank.
-    Under pipeline parallelism a row holding a media placeholder the composite's forward would replace is refused
-    first, once every method has tokenized."""
+    """COLLECTIVE. Train between the start log and EP cleanup, then rank 0 logs every rank's fallbacks in one summary;
+    an early-stopped run raises :class:`EarlyStopExit` on every rank. Under pipeline parallelism a row holding a media
+    placeholder the composite's forward would replace is refused first, once every method has tokenized."""
     # Integrations add themselves at the HEAD and would consume `logs` before our callbacks' on_log.
     reorder_integration_callbacks_last(trainer)
     carry_image_refusal_above_adapters(trainer.model)
@@ -326,6 +327,10 @@ def run_trainer(
     trainer.train(resume_from_checkpoint=context.resume_checkpoint)
 
     trainer.cleanup_ep()
+    # One gather once training and its EP teardown are done: rank 0 logs each fallback kind any rank took.
+    per_rank_fallbacks = gather_on_rank0(taken_fallbacks())
+    if per_rank_fallbacks is not None:
+        log_fallback_summary(per_rank_fallbacks)
 
     state = trainer.state
     # An early stop fails the run, so a scheduler or chained stage does not take its output for a finished one.

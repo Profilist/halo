@@ -9,7 +9,7 @@ import pytest
 import torch
 from transformers.integrations import hub_kernels
 
-from halo.kernels import hub_kernel_dispatch
+from halo import fallbacks
 from halo.kernels.hub_kernel_dispatch import ensure_device_aware_kernel_dispatch
 from tests.common.repo import REPO_ROOT, probe_findings
 
@@ -130,7 +130,7 @@ def test_torch_capture_with_the_package_installed_warns(caplog, monkeypatch):
     """A capture landing on torch with the package importable is a silent 10x."""
     ensure_device_aware_kernel_dispatch()
     monkeypatch.setitem(hub_kernels._KERNELS_INTERNAL_PATH_MAPPINGS, "chunk_gated_delta_rule", "ops.no_such_submodule")
-    monkeypatch.setattr(hub_kernel_dispatch, "_warned_torch_captures", set())
+    monkeypatch.setattr(fallbacks, "_tallies", {})
 
     with caplog.at_level("WARNING"):
 

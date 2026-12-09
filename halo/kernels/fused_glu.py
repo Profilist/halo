@@ -4,7 +4,6 @@ one buffer, so the expert path copies on neither side of the activation."""
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -14,8 +13,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
-
-logger = logging.getLogger(__name__)
+from halo.fallbacks import record_fallback
 
 # ``HALO_FUSED_GLU=0`` runs every combine eagerly on CUDA too, for a GPU where a GLU kernel fails to build.
 _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
@@ -49,8 +47,17 @@ def _computes_exactly(act_fn: object, reference_fn: Callable[[torch.Tensor], tor
             and out.dtype == expected.dtype
             and torch.equal(out, expected)
         )
-    except Exception:
-        logger.warning(f"Activation {act_fn!r} could not be probed against {name}; treating it as non-{name}.")
+    except Exception as error:
+        record_fallback(
+            "activation-probe-raised",
+            "Activation %r could not be probed against %s (%s: %s); treating it as non-%s.",
+            act_fn,
+            name,
+            type(error).__name__,
+            error,
+            name,
+            expected=False,
+        )
         return False
 
 

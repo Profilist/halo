@@ -19,7 +19,7 @@ from transformers.models.laguna.configuration_laguna import LagunaConfig
 from transformers.models.laguna.modeling_laguna import LagunaForCausalLM
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeAttention
 
-from halo import hardware
+from halo import fallbacks, hardware
 from halo.distributed.context_parallel import ulysses_attention as cp_base_layer
 from halo.distributed.context_parallel.families import Glm4MoeLiteUlyssesAttention, Qwen3_5MoeUlyssesAttention
 from halo.entrypoints.model_setup import default_padded_attn_implementation
@@ -47,23 +47,27 @@ def _blackwell():
     )
 
 
-def test_detect_attn_impl_warns_when_present_fa4_is_broken():
+def test_detect_attn_impl_warns_when_present_fa4_is_broken(monkeypatch):
     """A broken FA4 install would otherwise train every job on FA2, 2-3x slower attention, with nothing in the log."""
+    monkeypatch.setattr(fallbacks, "_tallies", {})
     is_avail, capability = _blackwell()
     with (
         is_avail,
         capability,
         patch.object(attention_mod, "ensure_fa4_kernel_cache_env", side_effect=RuntimeError("cutlass dsl broken")),
-        patch.object(attention_mod.logger, "warning") as warn,
+        patch.object(fallbacks.logger, "warning") as warn,
     ):
         assert attention_mod._detect_attention_impl() == "flash_attention_2"
     assert warn.call_count == 1, "a broken-but-present FA4 must warn, not degrade silently"
     message = warn.call_args.args[0]
+    assert message.startswith(f"{fallbacks.PREFIX} UNEXPECTED attention-fa2:flash_attention_4-broken")
     assert "flash_attn.cute" in message
     assert "RuntimeError" in message
 
 
-def test_detect_attn_impl_stays_quiet_when_fa4_is_merely_absent():
+def test_detect_attn_impl_stays_quiet_when_fa4_is_merely_absent(monkeypatch):
+    """An absent build is an expected gate: one INFO fallback line, no warning."""
+    monkeypatch.setattr(fallbacks, "_tallies", {})
     is_avail, capability = _blackwell()
     with (
         is_avail,
@@ -71,9 +75,13 @@ def test_detect_attn_impl_stays_quiet_when_fa4_is_merely_absent():
         patch.object(attention_mod, "ensure_fa4_kernel_cache_env", lambda: None),
         patch.dict(sys.modules, {"flash_attn": None, "flash_attn.cute": None}),
         patch.object(attention_mod.logger, "warning") as warn,
+        patch.object(fallbacks.logger, "warning") as fallback_warn,
+        patch.object(fallbacks.logger, "info") as fallback_info,
     ):
         assert attention_mod._detect_attention_impl() == "flash_attention_2"
     warn.assert_not_called()
+    fallback_warn.assert_not_called()
+    assert fallback_info.call_args.args[0].startswith(f"{fallbacks.PREFIX} expected attention-fa2:flash_attention_4")
 
 
 @pytest.mark.parametrize(
@@ -94,12 +102,13 @@ def test_detect_attn_impl_stays_quiet_when_fa4_is_merely_absent():
             "flash_attention_2",
             "flash_attention_2 is this GPU's flash backend (flash_attn.cute not installed)",
         ),
-        ((10, 0), RuntimeError("broken"), "flash_attention_2", "flash_attn.cute IS present but unusable"),
+        ((10, 0), RuntimeError("broken"), "flash_attention_2", None),
     ],
     ids=["pre_ampere", "ampere", "ada", "fa4_installed", "fa4_absent", "fa4_broken"],
 )
 def test_one_detection_logs_one_line_naming_the_gpu_default(caplog, capability, probe, detected, line):
-    """Worded as the GPU's default, because later model checks may move a model off it."""
+    """Worded as the GPU's default, because later model checks may move a model off it; a broken FA4 reports only its
+    fallback line."""
     with (
         patch.object(attention_mod.torch.cuda, "is_available", lambda: True),
         patch.object(attention_mod.torch.cuda, "get_device_capability", lambda *a, **k: capability),
@@ -108,7 +117,10 @@ def test_one_detection_logs_one_line_naming_the_gpu_default(caplog, capability, 
     ):
         assert attention_mod._detect_attention_impl() == detected
     messages = [record.getMessage() for record in caplog.records if record.name == attention_mod.logger.name]
-    assert len(messages) == 1 and messages[0].startswith(line), messages
+    if line is None:
+        assert messages == [], messages
+    else:
+        assert len(messages) == 1 and messages[0].startswith(line), messages
 
 
 @pytest.mark.parametrize(

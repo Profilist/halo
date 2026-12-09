@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
+from halo.fallbacks import record_fallback
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan, stranded_on_meta
@@ -370,6 +371,13 @@ def _load_ep_model(
                 f"frozen_quantized_experts needs the lazy safetensors loader, which {source.local_dir} cannot take "
                 f"({fallback_reason})."
             )
+        record_fallback(
+            f"ep-load-from-pretrained:{fallback_reason}",
+            "The EP load takes HuggingFace from_pretrained + EP patch, every rank holding the whole checkpoint in CPU "
+            "RAM, not the lazy safetensors loader (reason=%s)",
+            fallback_reason,
+            expected=fallback_reason != "no_safetensors",
+        )
         if main:
             log(f"[Rank 0] Using HuggingFace from_pretrained + EP patch (reason={fallback_reason})")
         method = f"huggingface_ep_fallback_{fallback_reason}"

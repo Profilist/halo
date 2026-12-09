@@ -12,6 +12,7 @@ import tempfile
 
 import pytest
 
+from halo import fallbacks
 from halo.entrypoints.run_setup import configure_training_run
 from halo.kernels import jit_cache
 from halo.kernels.jit_cache import anchor_jit_cache_dir
@@ -22,7 +23,9 @@ _TRITON_SUBDIR = "triton_cache"
 
 @pytest.fixture
 def temp_root(monkeypatch, tmp_path):
-    """``tempfile.gettempdir`` caches, so force a re-read."""
+    """``tempfile.gettempdir`` caches, so force a re-read; the fallback tallies start empty, so a fallback an earlier
+    test took still logs."""
+    monkeypatch.setattr(fallbacks, "_tallies", {})
     root = tmp_path / "tmp"
     root.mkdir()
     monkeypatch.setenv("TMPDIR", str(root))

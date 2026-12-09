@@ -27,6 +27,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import env_flag
+from halo.fallbacks import record_fallback
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -757,8 +758,15 @@ class DistributedTrainerMixin(
                 module.dispatcher.destroy()
                 count += 1
             except Exception as e:
-                if is_global_main_process():
-                    logger.warning(f"Failed to destroy DeepEP buffer for {type(module).__name__}: {e}")
+                record_fallback(
+                    "deepep-destroy-failed",
+                    "Failed to destroy DeepEP buffer for %s (%s: %s); its memory and its peers' barrier may outlive "
+                    "it",
+                    type(module).__name__,
+                    type(e).__name__,
+                    e,
+                    expected=False,
+                )
         # Layers already collected freed nothing (a finalizer must not run a collective); swept here instead.
         freed = free_unclaimed_ep_buffers()
         if (count > 0 or freed > 0) and is_global_main_process():

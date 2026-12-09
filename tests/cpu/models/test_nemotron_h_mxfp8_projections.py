@@ -16,6 +16,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
+from halo import fallbacks
 from halo.kernels.lowp import mxfp8_linear
 from halo.kernels.lowp.mxfp8_linear import LinearKernels
 from halo.model_loading.parallel import ep
@@ -140,6 +141,7 @@ def test_the_warm_up_skips_the_mamba_products_no_forward_reaches(monkeypatch, de
     monkeypatch.setattr(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", nemotron_h.MXFP8_LINEAR)
     monkeypatch.setattr(nemotron_h, "MAMBA_MXFP8_MIN_TOKENS", 32768)
     monkeypatch.setattr(nemotron_h, "warm_mxfp8_linear", lambda device, shapes: warmed.extend(sorted(shapes)))
+    monkeypatch.setattr(nemotron_h, "supports_mxfp8_gemms", lambda device: True)
     mixer = object.__new__(nemotron_h.nemotron_modeling.NemotronHMamba2Mixer)
     weight = functools.partial(SimpleNamespace, is_cuda=True, dtype=torch.bfloat16, device="cuda:0")
     mixer.__dict__.update(
@@ -149,6 +151,26 @@ def test_the_warm_up_skips_the_mamba_products_no_forward_reaches(monkeypatch, de
     with declared_forward_tokens(declared):
         nemotron_h.warm_mxfp8_projections(SimpleNamespace(modules=lambda: [mixer]))
     assert warmed == ([(2688, 4096), (10304, 2688)] if warms else [])
+
+
+def test_a_gpu_without_the_gemms_reports_it_at_load_whatever_the_runs_length(monkeypatch):
+    """An H100 warms no Mamba product and logs mxfp8-off:gpu once, also where a short run would skip them anyway."""
+    warmed = []
+    monkeypatch.setattr(fallbacks, "_tallies", {})
+    monkeypatch.setattr(nemotron_h, "MAMBA_MXFP8_PROJECTIONS", nemotron_h.MXFP8_LINEAR)
+    monkeypatch.setattr(nemotron_h, "warm_mxfp8_linear", lambda device, shapes: warmed.extend(sorted(shapes)))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (9, 0))
+    monkeypatch.setattr(nemotron_h, "supports_mxfp8_gemms", mxfp8_linear.supports_mxfp8_gemms.__wrapped__)
+    mixer = object.__new__(nemotron_h.nemotron_modeling.NemotronHMamba2Mixer)
+    weight = functools.partial(SimpleNamespace, is_cuda=True, dtype=torch.bfloat16, device="cuda:0")
+    mixer.__dict__.update(
+        in_proj=SimpleNamespace(weight=weight(shape=(10304, 2688))),
+        out_proj=SimpleNamespace(weight=weight(shape=(2688, 4096))),
+    )
+    with declared_forward_tokens(8192):
+        nemotron_h.warm_mxfp8_projections(SimpleNamespace(modules=lambda: [mixer]))
+    assert warmed == []
+    assert fallbacks.taken_fallbacks()["mxfp8-off:gpu"].expected
 
 
 def test_the_ep_load_declares_the_runs_tokens_per_forward(monkeypatch):

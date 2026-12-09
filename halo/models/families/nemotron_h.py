@@ -17,6 +17,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.env import env_flag, env_non_negative_int, env_str, parse_flag
+from halo.fallbacks import record_fallback
 from halo.kernels.fp32_matmul import warm_replayed_linear_fp32_columns
 from halo.kernels.fused_glu import is_relu_squared_activation
 from halo.kernels.gated_rms_norm import gated_rms_norm
@@ -25,6 +26,7 @@ from halo.kernels.lowp.mxfp8_linear import (
     MXFP8_INPUT_GRAD_LINEAR,
     MXFP8_LINEAR,
     LinearKernels,
+    supports_mxfp8_gemms,
     supports_mxfp8_linear,
     warm_mxfp8_linear,
 )
@@ -261,8 +263,19 @@ def _triton_scan(*arguments):
 def _chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
     """The Triton scan where it takes the layer, returning the input's dtype; the fp32 body otherwise, with autocast
     off, as it would run that body's state contractions in bf16."""
-    if uses_mamba2_kernels() and supports_triton_chunk_scan(hidden_states, B, chunk_size):
-        return _triton_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit)
+    if uses_mamba2_kernels():
+        if supports_triton_chunk_scan(hidden_states, B, chunk_size):
+            return _triton_scan(
+                hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
+            )
+        record_fallback(
+            "mamba-scan-torch",
+            "The Mamba scan runs its fp32 torch body: the Triton scan does not take %s %s with chunk %d on this GPU",
+            tuple(hidden_states.shape),
+            hidden_states.dtype,
+            chunk_size,
+            expected=True,
+        )
     with torch.autocast(hidden_states.device.type, enabled=False):
         return _grouped_chunk_scan(
             hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
@@ -405,12 +418,30 @@ def _mxfp8_kernels(
     """``kernels``, a knob's MXFP8 kernels, on a forward of at least ``min_tokens`` tokens where every one of ``linears``
     is a plain projection of ``hidden_states``'s dtype they take; None keeps them bf16. It reads only the layer and the
     input's shape, so a recompute multiplies as its first pass did."""
-    if kernels is None or hidden_states.numel() < min_tokens * hidden_states.shape[-1]:
+    if kernels is None:
+        return None
+    if hidden_states.numel() < min_tokens * hidden_states.shape[-1]:
+        record_fallback(
+            "mxfp8-projections-off:tokens",
+            "A forward of %d tokens, below %d, keeps its MXFP8 projections bf16",
+            hidden_states.numel() // max(hidden_states.shape[-1], 1),
+            min_tokens,
+            expected=True,
+        )
         return None
     takes = all(
         is_plain_projection(linear, hidden_states) and supports_mxfp8_linear(hidden_states, linear.weight)
         for linear in linears
     )
+    if not takes:
+        record_fallback(
+            "mxfp8-projections-off:shape",
+            "A projection keeps bf16: not a plain projection of the input's dtype, or a shape or GPU the MXFP8 GEMM "
+            "does not take (hidden state %s on %s)",
+            tuple(hidden_states.shape),
+            hidden_states.device,
+            expected=True,
+        )
     return kernels if takes else None
 
 
@@ -423,6 +454,12 @@ def _projection_kernels(mixer: nn.Module, hidden_states: torch.Tensor) -> Linear
     positions = [index for index, block in enumerate(types) if block == types[own]]
     rank = positions.index(own)
     if rank < MAMBA_MXFP8_EDGE_LAYERS or rank >= len(positions) - MAMBA_MXFP8_EDGE_LAYERS:
+        record_fallback(
+            "mxfp8-mamba-off:edge-layer",
+            "The first and last %d Mamba layers keep their projections bf16 (HALO_MAMBA_MXFP8_EDGE_LAYERS)",
+            MAMBA_MXFP8_EDGE_LAYERS,
+            expected=True,
+        )
         return None
     return _mxfp8_kernels(
         MAMBA_MXFP8_PROJECTIONS, hidden_states, MAMBA_MXFP8_MIN_TOKENS, mixer.in_proj, mixer.out_proj
@@ -653,11 +690,14 @@ def warm_mxfp8_projections(model: nn.Module) -> None:
     shapes: dict[torch.device, set[tuple[int, int]]] = {}
     unreachable = 0 < forward_token_budget() < MAMBA_MXFP8_MIN_TOKENS
     for module in model.modules():
-        if unreachable and isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
-            continue
         for linears in _mxfp8_products(module):
             weight = linears[0].weight
-            if weight.is_cuda and weight.dtype == torch.bfloat16:
+            # Read before the token skip, so a GPU without the GEMMs says so at load whatever the run's length.
+            if not (weight.is_cuda and supports_mxfp8_gemms(weight.device)):
+                continue
+            if unreachable and isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+                continue
+            if weight.dtype == torch.bfloat16:
                 rows = sum(linear.weight.shape[0] for linear in linears)
                 shapes.setdefault(weight.device, set()).add((rows, weight.shape[1]))
     for device, device_shapes in shapes.items():

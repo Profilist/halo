@@ -103,7 +103,7 @@ enforces it and asserts this block equals its `_LAYERS`.
 ```text
 L0  env
 L1  log
-L2  hardware, config_validation, subclass_registry, cli
+L2  hardware, config_validation, subclass_registry, cli, fallbacks
 L3  runtime, kernels, inference, checkpoint.model_free
 L4  models, diagnostics, rewards
 L5  model_loading, optimizers, weight_sync
