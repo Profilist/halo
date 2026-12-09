@@ -833,9 +833,9 @@ class _LayerGraphs:
         self._log_capture(layer, call)
         return _GraphedCheckpoint.apply(self.captured, call, call.hidden, *call.parameters)
 
-    def run(self, call: _Call, eager: Callable[[], torch.Tensor]) -> torch.Tensor:
-        """A layer without collectives: replay the call, or capture at its :data:`CAPTURE_CALL`-th one, else ``eager()``
-        (its checkpoint, or its plain forward where unchecked). Without recompute, one capture serves both."""
+    def run(self, call: _Call, eager: Callable[[], torch.Tensor], *, capture_at: int = CAPTURE_CALL) -> torch.Tensor:
+        """A layer without collectives: replay the call, or capture at its ``capture_at``-th one, else ``eager()`` (its
+        checkpoint, or its plain forward where unchecked). Without recompute, one capture serves both."""
         self.calls += 1
         layer = self.layer()
         captured = self._live_capture(layer)
@@ -848,9 +848,9 @@ class _LayerGraphs:
                 _log_refusal(layer, f"a call off the captured shapes (hidden state {list(call.hidden.shape)})")
             else:
                 _log_refusal(layer, "a parameter it reads in place was replaced or moved")
-        elif self.calls == 1:
+        elif self.calls == 1 and capture_at > 1:
             self.first_key = call.key
-        elif self.calls == CAPTURE_CALL and call.key == self.first_key:
+        elif self.calls == capture_at and (capture_at == 1 or call.key == self.first_key):
             try:
                 self.captured = _CapturedLayer(call, self.slots, None, recomputes=not uses_recompute_free_graphs())
             except _Refused as refused:
@@ -859,20 +859,22 @@ class _LayerGraphs:
             else:
                 self._log_capture(layer, call)
                 return _GraphedCheckpoint.apply(self.captured, call, call.hidden, *call.parameters)
-        elif self.calls == CAPTURE_CALL:
+        elif self.calls == capture_at:
             _log_refusal(layer, "its first two calls differ in shape, and graphs capture only in the warm-up")
         return eager()
 
     def run_unchecked(self, function: Callable, args: tuple) -> torch.Tensor:
         """An unchecked call of ``function``, a partial of the layer's forward: replayed without recompute on a forward
         of at most :func:`unchecked_graph_tokens` tokens. A layer running collectives runs it as is, as its graphs
-        exist only inside its checkpoint."""
+        exist only inside its checkpoint. The recompute plan unchecks only a layer whose checkpoint already ran, which
+        warmed its kernels at the run's shapes, so it captures at its first unchecked call: in the step the plan's
+        change takes effect, which that step's check then prices, rather than a step later."""
         call = (
             None if self._collective_hooks() is not None else self.call(function, args, {}, unchecked_graph_tokens())
         )
         if call is None:
             return function(*args)
-        return self.run(call, functools.partial(function, *args))
+        return self.run(call, functools.partial(function, *args), capture_at=1)
 
     def drop_recompute_free_capture(self, hidden: torch.Tensor) -> None:
         """A checkpointed training call past the checkpoint's budget, of a layer holding a recompute-free capture made

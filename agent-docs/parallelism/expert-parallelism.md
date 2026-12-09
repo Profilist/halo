@@ -538,7 +538,9 @@ device ([MoE blocks](#moe-blocks-as-cuda-graphs)).
   whose saved activations stay in the pool, and its backward, so nothing is recomputed: where it is checkpointed within
   `HALO_CHECKPOINT_GRAPH_TOKENS`, and where the recompute plan left it unchecked within `HALO_UNCHECKED_GRAPH_TOKENS`
   (8,192), which a Nemotron-H block's forward reaches through `unchecked_graphs_forward`. One capture serves both, as
-  neither recomputes; an unchecked call it refuses runs the plain forward. The activations stay allocated between
+  neither recomputes; an unchecked call it refuses runs the plain forward. An unchecked layer captures at its first
+  unchecked call, as its checkpoint already warmed its kernels at the run's shapes: in the step the plan's change takes
+  effect, which that step's memory check then sees, so the plan's rounds and their captures settle by step 4. The activations stay allocated between
   steps, and a layer the plan checkpoints again past the checkpoint's budget drops its graphs to free them. The
   captures of one forward share a pool; a capture in a later step takes a new one, as its activations could sit in an
   earlier graph's temporaries. The forward graph's output is the layer's own, held with its activations, and the
