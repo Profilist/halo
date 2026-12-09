@@ -36,6 +36,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_CPU_AGREE,
     EP_MXFP8_RECV_CACHE,
     EP_UNPADDED_DISPATCH,
 )
@@ -56,6 +57,24 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+# Lazy CPU Gloo mirror of the world group for zero-GPU-sync 4-int64 forward capacity agreement.
+_cpu_world_gloo: list[object] = []
+
+
+def _gloo_agree_group(group) -> object | None:
+    """Return a CPU Gloo mirror of ``group`` when ``EP_CPU_AGREE`` is on and ``group`` spans the whole world, else
+    None (falls back to CUDA NCCL all-reduce). Creating a Gloo world group is a world collective, so restricting to
+    full-world EP groups guarantees every rank enters together."""
+    if not (EP_CPU_AGREE and has_process_group()):
+        return None
+    if dist.get_world_size(group) != dist.get_world_size():
+        return None
+    if not _cpu_world_gloo:
+        try:
+            _cpu_world_gloo.append(dist.new_group(backend="gloo"))
+        except Exception:
+            _cpu_world_gloo.append(None)
+    return _cpu_world_gloo[0]
 
 
 @lru_cache(maxsize=1)
@@ -428,9 +447,15 @@ class _ElasticBackend(DeepEPBackend):
             return cached
         # The largest and the negated smallest count and digest in one all-reduce.
         digest = call_digest() if call_digest is not None else 0
-        cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], device="cuda", dtype=torch.int64)
-        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        most, fewest, digest_most, digest_fewest = cap.tolist()
+        gloo = _gloo_agree_group(d.dispatch_group)
+        if gloo is not None:
+            cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], dtype=torch.int64)
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=gloo)
+            most, fewest, digest_most, digest_fewest = cap.tolist()
+        else:
+            cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], device="cuda", dtype=torch.int64)
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+            most, fewest, digest_most, digest_fewest = cap.tolist()
         # 0 is what an ask without a digest sends: a forward whose first MoE layer runs outside a graphed checkpoint (a
         # layer the recompute plan unchecks) agrees on no call, so none of its blocks replays.
         agreed_digest = digest_most if digest_most == -digest_fewest and digest_most != 0 else None

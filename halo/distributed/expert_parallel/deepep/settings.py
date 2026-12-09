@@ -10,6 +10,9 @@ logger = logging.getLogger(__name__)
 # 0 restores the per-layer capacity all-reduce, for a model whose later MoE layers dispatch more
 # tokens than its first.
 EP_CAPACITY_DEDUP = env_flag("HALO_EP_CAPACITY_DEDUP", True)
+# Run the 4-int64 forward capacity/digest agreement on a CPU Gloo sibling group instead of a CUDA all-reduce +
+# .tolist(), eliminating a mid-forward GPU synchronization stall at the first MoE layer of every step (on).
+EP_CPU_AGREE = env_flag("HALO_EP_CPU_AGREE", True)
 # Device-side spin budget for the dispatch/combine NVLink barrier, in seconds (DeepEP's own default is 100). The clock
 # starts when a rank enters the barrier, so it bounds rank skew, not idle time; save paths and teardown first align
 # ranks on host-blocking collectives. Raise it only for a legitimately skewed phase that can outlast it.
