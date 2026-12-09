@@ -18,6 +18,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.deepep.settings import (
     EP_CHECKPOINT_GRAPHS,
+    EP_GRAPH_OVERLAP,
     EP_GRAPHS_NO_RECOMPUTE,
     EP_OVERLAP_MIN_TOKENS,
     EP_SYNC_FREE_BUDGETS,
@@ -407,7 +408,12 @@ class EPMoELayerBase(
         if self.ep_size <= 1:
             return False
         cap = self.dispatcher.agree_dispatch(tokens, top_k).capacity
-        if EP_SYNC_FREE_DISPATCH and self._dispatch_stays_on_device() and cap <= resolve_sync_free_tokens(self):
+        if (
+            EP_SYNC_FREE_DISPATCH
+            and self._dispatch_stays_on_device()
+            and cap <= resolve_sync_free_tokens(self)
+            and not (EP_GRAPH_OVERLAP and _SHARED_UNDER_COMBINE)
+        ):
             return False
         return cap >= EP_OVERLAP_MIN_TOKENS
 

@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
+    EP_GRAPH_OVERLAP,
     EP_MXFP8_BACKWARD_DISPATCH,
     EP_MXFP8_DISPATCH,
     EP_MXFP8_DISPATCH_MIN_TOKENS,
@@ -30,7 +31,11 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_WGRAD_OVERLAP,
 )
 from halo.env import env_flag
-from halo.kernels.deferred_weight_grads import open_weight_grad_window, take_deferred_weight_grads
+from halo.kernels.deferred_weight_grads import (
+    is_capturing_deferred_weight_grads,
+    open_weight_grad_window,
+    take_deferred_weight_grads,
+)
 from halo.kernels.lowp.blocked_mxfp8 import PACKED_SCALE_COLUMNS
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
@@ -113,14 +118,14 @@ def _combine_backward(ctx, grad_combined_x: torch.Tensor, pending: _PendingTrans
         # The wait runs by this backward's end even where nothing reads the gradient: the transfer's tensors (held on
         # its event, EP_AVOID_RECORD_STREAM) must not return to the allocator while it runs.
         torch.autograd.Variable._execution_engine.queue_callback(pending.finish)
-    # Not in a captured backward (a sync-free block's CUDA graphs): it runs under torch.autograd.grad, where no weight
-    # gradient defers, so the window would only queue a callback into the capture.
+    # Open the deferred wgrad window eagerly, or inside a CUDA graph backward when EP_GRAPH_OVERLAP captures them.
+    capturing = torch.cuda.is_current_stream_capturing()
     if (
         EP_WGRAD_OVERLAP
         and grad_combined_x.shape[0] >= EP_OVERLAP_MIN_TOKENS
-        and not torch.cuda.is_current_stream_capturing()
+        and (not capturing or (EP_GRAPH_OVERLAP and is_capturing_deferred_weight_grads()))
     ):
-        open_weight_grad_window()
+        open_weight_grad_window(queue_callback=not capturing)
     if grad_x.dtype != ctx.input_dtype:
         if pending is not None:
             pending.finish()  # the cast reads the received rows

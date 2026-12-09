@@ -41,6 +41,9 @@ DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
 EP_OVERLAP_MIN_TOKENS = env_non_negative_int("HALO_EP_OVERLAP_MIN_TOKENS", 4096)
 # The expert weight-gradient GEMMs computed while the dispatch's backward combine transfers, not before it.
 EP_WGRAD_OVERLAP = env_flag("HALO_EP_WGRAD_OVERLAP", True)
+# Allow shared-expert-under-combine and deferred expert weight-gradient overlap inside sync-free MoE CUDA graphs
+# (4,096 and 8,192 tokens per rank), where DeepEP async stream events capture directly into the graph (on).
+EP_GRAPH_OVERLAP = env_flag("HALO_EP_GRAPH_OVERLAP", True)
 # A forward whose agreed capacity is at most the sync-free budget in tokens per rank dispatches with its receive counts
 # kept on the device, the receive sized for the most every rank can send: no host wait per layer, and the block can
 # replay as CUDA graphs. Its buffers are sized for that worst case, ep_size times the tokens a rank holds; the quack
