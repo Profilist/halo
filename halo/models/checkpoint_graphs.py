@@ -926,6 +926,18 @@ class _LayerGraphs:
             )
 
 
+def may_replay_graphs(layer: nn.Module, tokens: int) -> bool:
+    """Whether a training call of ``layer`` on ``tokens`` per forward may capture or replay graphs, which read its input
+    into their static buffer: within its checkpoint's budget while checkpointed, else within the unchecked budget for a
+    layer without collectives. False only where the call surely runs its forward eagerly."""
+    graphs = getattr(layer, "_checkpoint_graphs", None)
+    if graphs is None:
+        return False
+    if getattr(layer, "gradient_checkpointing", False):
+        return tokens <= graphs.checkpoint_tokens()
+    return uses_recompute_free_graphs() and graphs._collective_hooks() is None and tokens <= unchecked_graph_tokens()
+
+
 def graphed_checkpoint_func(layer: nn.Module, inner: Callable) -> Callable:
     """``inner``, the reentrant checkpoint function of an admitted ``layer``, replaying the layer as CUDA graphs where a
     call allows. The capture state stays on the layer, so a re-enable keeps it."""

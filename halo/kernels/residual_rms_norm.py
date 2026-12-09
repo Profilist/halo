@@ -142,6 +142,59 @@ def _gluon_rms_norm_fwd_kernel(
     async_copy.wait_group(0)
 
 
+@gluon.jit(do_not_specialize=["rows"])
+def _gluon_add_rms_norm_fwd_kernel(
+    first_ptr, second_ptr, third_ptr, x_ptr, weight_ptr, out_ptr, rstd_ptr, rows, stride_first, stride_second,
+    stride_third, eps, HIDDEN: gl.constexpr, BLOCK: gl.constexpr, RING: gl.constexpr, THIRD: gl.constexpr,
+    THIRD_RING: gl.constexpr, num_warps: gl.constexpr,
+):  # fmt: skip
+    """:func:`_gluon_rms_norm_fwd_kernel` on ``x = first + second``, or ``first + (second + third)`` with ``THIRD``,
+    each add taken in fp32 and rounded to x's dtype as torch's adds and the row-sum kernel round: it writes those bits
+    to ``x``'s contiguous rows and norms them in the norm kernel's layout and order, so ``x``, ``out`` and ``rstd`` hold
+    what the sum followed by the norm writes, without reading ``x`` back."""
+    layout: gl.constexpr = gl.BlockedLayout([8], [32], [num_warps], [0])
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    program, programs = gl.program_id(0), gl.num_programs(0)
+    col = gl.arange(0, BLOCK, layout)
+    in_col = col < HIDDEN
+    weight = gl.load(weight_ptr + col, mask=in_col, other=0.0).to(gl.float32)
+    first_ring = gl.allocate_shared_memory(first_ptr.dtype.element_ty, [RING, BLOCK], shared)
+    second_ring = gl.allocate_shared_memory(second_ptr.dtype.element_ty, [RING, BLOCK], shared)
+    third_ring = gl.allocate_shared_memory(third_ptr.dtype.element_ty, [THIRD_RING, BLOCK], shared)
+    items = gl.cdiv(rows - program, programs)
+    for prefetched in gl.static_range(RING - 1):
+        row = (program + prefetched * programs).to(gl.int64)
+        live = prefetched < items
+        _gluon_row_copy(first_ring, prefetched, first_ptr, stride_first, row, live, col, in_col)
+        _gluon_row_copy(second_ring, prefetched, second_ptr, stride_second, row, live, col, in_col)
+        if THIRD:
+            _gluon_row_copy(third_ring, prefetched, third_ptr, stride_third, row, live, col, in_col)
+        async_copy.commit_group()
+    for item in range(items):
+        ahead = item + RING - 1
+        ahead_row = (program + ahead * programs).to(gl.int64)
+        live = ahead < items
+        _gluon_row_copy(first_ring, ahead % RING, first_ptr, stride_first, ahead_row, live, col, in_col)
+        _gluon_row_copy(second_ring, ahead % RING, second_ptr, stride_second, ahead_row, live, col, in_col)
+        if THIRD:
+            _gluon_row_copy(third_ring, ahead % RING, third_ptr, stride_third, ahead_row, live, col, in_col)
+        async_copy.commit_group()
+        async_copy.wait_group(RING - 1)
+        row = (program + item * programs).to(gl.int64)
+        first = first_ring.index(item % RING).load(layout).to(gl.float32)
+        second = second_ring.index(item % RING).load(layout).to(gl.float32)
+        if THIRD:
+            third = third_ring.index(item % RING).load(layout).to(gl.float32)
+            second = (second + third).to(x_ptr.dtype.element_ty).to(gl.float32)
+        total = (first + second).to(x_ptr.dtype.element_ty)
+        gl.store(x_ptr + row * HIDDEN + col, total, mask=in_col)
+        x = total.to(gl.float32)
+        rstd = gl.rsqrt(gl.sum(x * x, axis=0) / HIDDEN + eps)
+        gl.store(out_ptr + row * HIDDEN + col, (x * rstd * weight).to(out_ptr.dtype.element_ty), mask=in_col)
+        gl.store(rstd_ptr + row, rstd)
+    async_copy.wait_group(0)
+
+
 @gluon.jit(do_not_specialize=["rows", "steps"])
 def _gluon_rms_norm_bwd_kernel(
     dout_ptr,
@@ -325,3 +378,74 @@ def warm_residual_rms_norm(device: torch.device, dtype: torch.dtype, hidden: int
     for outputs in ((0, 1), (0,), (1,)):
         pair = residual_rms_norm(x, weight, 1e-5)
         torch.autograd.grad([pair[index].float().sum() for index in outputs], (x, weight), allow_unused=True)
+
+
+class _AddResidualRMSNorm(_ResidualRMSNorm):
+    """:class:`_ResidualRMSNorm` of ``x``, an unwritten sum of ``terms``, which its forward writes as it norms it: the
+    same saved tensors and backward, whose ``dx`` reaches the terms through ``x``'s own sum node."""
+
+    @staticmethod
+    def forward(ctx, x, weight, eps_and_terms):
+        eps, terms = eps_and_terms
+        hidden = x.shape[-1]
+        x_rows, rows_of_terms = x.view(-1, hidden), [_unit_rows(t) for t in terms]
+        rows = x_rows.shape[0]
+        out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+        rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
+        if rows:
+            first, second, *third = rows_of_terms
+            third = third[0] if third else second
+            block = triton.next_power_of_2(hidden)
+            _gluon_add_rms_norm_fwd_kernel[(min(rows, _GLUON_FWD_PROGRAMS_PER_SM * multiprocessor_count(x.device)),)](
+                first, second, third, x_rows, weight, out, rstd, rows, first.stride(0), second.stride(0),
+                third.stride(0), eps, HIDDEN=hidden, BLOCK=block, RING=_GLUON_FWD_RING, THIRD=len(terms) == 3,
+                THIRD_RING=_GLUON_FWD_RING if len(terms) == 3 else 1, num_warps=_warps(block),
+            )  # fmt: skip
+        ctx.save_for_backward(x_rows, weight, rstd)
+        ctx.x_shape = x.shape
+        ctx.set_materialize_grads(False)
+        return out, x
+
+
+def _unit_rows(t: torch.Tensor) -> torch.Tensor | None:
+    """``t`` as a ``[rows, hidden]`` view with unit-strided columns, None where that would take a copy."""
+    if t.dim() == 0 or t.stride(-1) != 1:
+        return None
+    try:
+        return t.view(-1, t.shape[-1])
+    except RuntimeError:
+        return None
+
+
+def supports_add_residual_rms_norm(terms: tuple[torch.Tensor, ...], weight: torch.Tensor) -> bool:
+    """Two or three terms of one shape, dtype and device that :func:`residual_rms_norm` takes, each a run of rows the
+    Gluon kernel reads in place (SM100/SM103): the fused path only runs where the plain one would run that kernel."""
+    first = terms[0]
+    rows = [_unit_rows(t) for t in terms]
+    return (
+        len(terms) in (2, 3)
+        and supports_residual_rms_norm(first, weight)
+        and all(t.shape == first.shape and t.dtype == first.dtype and t.device == first.device for t in terms)
+        and all(r is not None for r in rows)
+        and _uses_gluon(*rows)
+    )
+
+
+def add_residual_rms_norm(
+    x: torch.Tensor, terms: tuple[torch.Tensor, ...], weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`residual_rms_norm` of ``x``, a contiguous unwritten tensor standing for ``terms[0] + terms[1]`` (or
+    ``terms[0] + (terms[1] + terms[2])``), which it writes with the bits of those adds while norming it in one pass:
+    the sum is read from its terms, never back from ``x``. Bit for bit the adds followed by :func:`residual_rms_norm`
+    on SM100/SM103, where :func:`supports_add_residual_rms_norm` holds."""
+    return _AddResidualRMSNorm.apply(x, weight.contiguous(), (eps, tuple(t.detach() for t in terms)))
+
+
+def warm_add_residual_rms_norm(device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+    """Compile the fused forward for two and three terms, so no step does: strides are runtime arguments, so a
+    row-strided term whose stride is a multiple of 16 takes the same binary. Rank-local."""
+    terms = tuple(torch.zeros(3, hidden, device=device, dtype=dtype) for _ in range(3))
+    weight = torch.ones(hidden, device=device, dtype=dtype)
+    for count in (2, 3):
+        if supports_add_residual_rms_norm(terms[:count], weight):
+            add_residual_rms_norm(torch.empty(3, hidden, device=device, dtype=dtype), terms[:count], weight, 1e-5)

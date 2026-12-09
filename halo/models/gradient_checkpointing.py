@@ -22,6 +22,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.kernels.lowp.mxfp8_linear import LinearKernels
 from halo.kernels.row_sum import row_sum, uses_row_sum
 from halo.models.checkpoint_graphs import admits_checkpoint_graphs, graphed_checkpoint_func
+from halo.models.residual_handoff import hand_off
 
 logger = logging.getLogger(__name__)
 
@@ -452,6 +453,10 @@ def output_sum(first: torch.Tensor, second: torch.Tensor, third: torch.Tensor | 
     terms = (first, second) if third is None else (first, second, third)
     if _in_reentrant_recompute() and all(t.shape == first.shape and t.dtype == first.dtype for t in terms):
         return _GraphOnlySum.apply(*terms)
+    # A block handing its sum to the next block's fused norm (``hand_over``) returns it unwritten.
+    handed = hand_off(first, terms)
+    if handed is not None:
+        return handed
     if third is not None:
         # One pass with the bits of the two adds, which would write the inner sum and read it back.
         if uses_row_sum(second, third, first):
