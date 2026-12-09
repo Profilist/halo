@@ -626,6 +626,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_row_sum.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_moe_gate_scale.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
+    "kernels/test_hopper_routed_relu2.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=900
+    ),
     "kernels/test_moe_topk_select.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_moe_route_sort_replay.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_row_pad.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "ep", "moe"), timeout=600),
