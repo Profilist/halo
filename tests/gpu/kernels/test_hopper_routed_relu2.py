@@ -19,8 +19,9 @@ from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMi
 from halo.kernels.moe_gate_scale import relu_squared
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.grouped_gemm_layers import routed_receive
-from tests.common.harness import gpu_test_main, log, record_check
+from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
+from tests.common.rank_log import log
 
 # Lightning at ep8: 16 local experts, hidden 2688, expert width 1856, top-6.
 EXPERTS, HIDDEN, WIDTH, TOP_K = 16, 2688, 1856, 6
