@@ -93,6 +93,13 @@ run:
 - `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_COMBINE_NUM_SMS`,
   `HALO_DEEPEP_COMBINE_GRAD_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`, `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK` and
   `EP_DISABLE_GIN` are wire parameters both ends of the all-to-all share.
+- `HALO_EP_MXFP8_DISPATCH`, `HALO_EP_MXFP8_DISPATCH_MIN_TOKENS`, `HALO_EP_MXFP8_BACKWARD_DISPATCH`,
+  `HALO_EP_QUACK_EXPERT_FFN` and `HALO_EP_QUACK_EXPERT_FFN_MXFP8` decide a dispatch's row format, MXFP8 or bf16;
+  `HALO_EP_SYNC_FREE_DISPATCH`, `HALO_EP_SYNC_FREE_TOKENS` and `HALO_EP_CHECKPOINT_GRAPHS` whether it reads its
+  receive counts on the host and whether its block replays as CUDA graphs. `HALO_EP_GRAPHS_NO_RECOMPUTE` and
+  `HALO_GRAPHS_NO_RECOMPUTE` decide whether the graphs' first backward agrees on its capture,
+  `HALO_EP_FSDP_REPLICATED` which parameters FSDP2 shards, and `HALO_EP_OVERLAP_MIN_TOKENS` the order the gradient
+  hooks reduce in.
 
 `agree_rank_uniform_env` (`halo/distributed/rank_uniform_env.py`) gathers them after the device bind and
 before the weight load, and `load_distributed_model` repeats it as a latched backstop; a mismatch
@@ -234,7 +241,9 @@ Under `full_determinism` the `elastic` buffer is built with
 
 `ElasticBuffer` computes the SM count from the MoE shape (`get_theoretical_num_sms(num_experts,
 num_topk)`); when that divides by zero on an inter-node Blackwell topology the dispatcher warns and
-uses 24. `HALO_DEEPEP_NUM_SMS=<n>` pins it on every pass to A/B the communication/compute split; sweep per shape.
+uses 24. A dispatch's ranks launch the same channels, so at each build, grow or first attach to an arena the dispatch
+group takes the fewest any rank picked, and a rank that picked another count is an unexpected fallback.
+`HALO_DEEPEP_NUM_SMS=<n>` pins it on every pass to A/B the communication/compute split; sweep per shape.
 
 Within one NVLink domain the elastic backend gives the forward combine and its backward, the dispatch of the output
 gradient, counts of their own: `HALO_DEEPEP_COMBINE_NUM_SMS` and `HALO_DEEPEP_COMBINE_GRAD_NUM_SMS` (64 each). No

@@ -467,6 +467,7 @@ class EPMoELayerBase(
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        self._agree_expert_kernels()
 
         self._record_expert_load(experts)
 

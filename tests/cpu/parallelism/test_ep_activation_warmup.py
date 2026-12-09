@@ -99,6 +99,18 @@ def _run_forward(layer: _RecordingLayer, tokens: int = 3) -> None:
     layer._dispatch_compute_combine(flat, experts, torch.ones(tokens, 1), torch.float32)
 
 
+def test_the_dispatch_group_agrees_the_expert_kernels_after_the_warm_up_and_before_the_dispatch(monkeypatch):
+    """The dispatch reads the quack expert FFN's latches, which a rank-local warm-up sets: the agreement sits between."""
+    layer = _RecordingLayer()
+    agree = layer._agree_expert_kernels
+    monkeypatch.setattr(layer, "_agree_expert_kernels", lambda: (layer.events.append(("agree",)), agree()))
+    _run_forward(layer)
+    names = [event[0] for event in layer.events]
+    warms = [index for index, name in enumerate(names) if name.startswith("warm")]
+    assert names.count("agree") == 1 and max(warms) < names.index("agree") < names.index("dispatch")
+    assert layer._expert_kernels_agreed
+
+
 def test_activation_is_warmed_before_the_first_dispatch():
     """A trace after the dispatch stalls peers in the barrier."""
     layer = _RecordingLayer()

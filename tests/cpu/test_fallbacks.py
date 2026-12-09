@@ -445,9 +445,9 @@ def _deepep_sm_count_divides_by_zero(monkeypatch):
     monkeypatch.setattr(ep_backends, "DEEPEP_NUM_SMS", 0)
     backend = SimpleNamespace(
         buffer=SimpleNamespace(get_theoretical_num_sms=lambda *args: _raise(ZeroDivisionError())),
-        _d=SimpleNamespace(num_experts=128),
+        _d=SimpleNamespace(num_experts=128, dispatch_group=None),
     )
-    sms = ep_backends._ElasticBackend._resolve_num_sms(backend, 6)
+    sms = ep_backends._ElasticBackend._agree_num_sms(backend, 6)
     assert sms == ep_backends.DEEPEP_DEFAULT_INTERNODE_NUM_SMS
 
 
