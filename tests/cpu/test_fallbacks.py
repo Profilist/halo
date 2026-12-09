@@ -543,7 +543,7 @@ _PATHS = {
     "nemotron-h-experts-not-relu2": (False, _nemotron_h_experts_not_relu2),
     "lowp-quantization-eager": (False, _lowp_compile_raises),
     "graph-eager:_Block:warmup-raised": (False, _capture_warm_up_raises),
-    "graph-eager:_Block:first-calls-differ": (False, _first_two_calls_differ),
+    "graph-eager:_Block:first-calls-differ": (True, _first_two_calls_differ),
     "graph-eager:_Block:dropped-past-budget": (False, _recompute_free_capture_dropped),
     "graph-eager:_Block:backward-capture-failed": (False, _backward_capture_failed),
     "graph-eager:_Block:zero-copy-busy": (False, _zero_copy_buffer_busy),
