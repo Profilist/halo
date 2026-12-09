@@ -157,7 +157,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--expert-path", choices=("torch", "quack"), default="torch")
 parser.add_argument("--graphs-recompute", action="store_true")
 # Tokens per row: at 2,048 a step holds 4,096 per rank, from which the expert weight gradients overlap the dispatch's
-# backward eagerly (HALO_EP_OVERLAP_MIN_TOKENS) and stay inline in a captured backward.
+# backward (HALO_EP_OVERLAP_MIN_TOKENS), in a captured backward too under HALO_EP_GRAPH_OVERLAP.
 parser.add_argument("--seq", type=int, default=128)
 ARGS = parser.parse_args()
 SEQ = ARGS.seq

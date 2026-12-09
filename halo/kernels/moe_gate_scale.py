@@ -86,8 +86,11 @@ def _gate_scale_bwd_kernel(
         if RELU_SQUARED:
             r = tl.where(h < 0, 0.0, h)
             activated = r * r
-            # Unweighted, zero where torch's ReLU backward masks, a NaN kept: torch's bits, signed zeros included.
-            grad_h = g * w[:, None] * (2.0 * r) if HAS_WEIGHTS else tl.where(h <= 0, 0.0, g * (2.0 * r))
+            # Unweighted, torch's bits, signed zeros included: its square's backward rounds 2 * relu(h) to the input's
+            # dtype (infinite past half its max) before the product, and its ReLU backward zeroes h <= 0 last, so a NaN
+            # or infinite gradient there never leaks while a NaN h is kept.
+            factor = (2.0 * r).to(hidden_ptr.dtype.element_ty).to(tl.float32)
+            grad_h = g * w[:, None] * (2.0 * r) if HAS_WEIGHTS else tl.where(h <= 0, 0.0, g * factor)
         else:
             activated = h
             grad_h = g

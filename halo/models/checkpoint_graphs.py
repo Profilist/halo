@@ -22,6 +22,7 @@ from torch.autograd.function import once_differentiable
 from halo.env import env_flag, env_non_negative_int
 from halo.fallbacks import record_fallback
 from halo.kernels import gpu_fallback
+from halo.kernels.deferred_weight_grads import capture_deferred_weight_grads
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,25 @@ _shapes_logged: set[tuple] = set()
 _pinned_parameters: dict[int, weakref.ref] = {}
 # Per device, the pool the recompute-free captures of one forward share (see ``_recompute_free_pool``).
 _recompute_free_pools: dict[torch.device, _PoolGeneration] = {}
+# HALO_GRAPH_ZERO_COPY: a capture whose input is the previous capture's static output reads that buffer in place, and
+# one whose output gradient is the next capture's static input gradient likewise, instead of copying in each replay.
+GRAPH_ZERO_COPY = env_flag("HALO_GRAPH_ZERO_COPY", True)
+# Live captures' static outputs and static input gradients by address: (the buffer, its capture), both weak.
+_static_outputs: dict[int, tuple[weakref.ref, weakref.ref]] = {}
+_static_grad_inputs: dict[int, tuple[weakref.ref, weakref.ref]] = {}
+
+
+def _live_static_owner(registry: dict[int, tuple[weakref.ref, weakref.ref]], tensor: torch.Tensor):
+    """The live capture whose static buffer ``tensor`` is, the whole buffer in its layout; None otherwise."""
+    entry = registry.get(tensor.data_ptr())
+    if entry is None:
+        return None
+    buffer, owner = entry[0](), entry[1]()
+    if buffer is None or owner is None or buffer.data_ptr() != tensor.data_ptr():
+        registry.pop(tensor.data_ptr(), None)
+        return None
+    same = buffer.shape == tensor.shape and buffer.dtype == tensor.dtype and buffer.stride() == tensor.stride()
+    return owner if same and tensor.is_contiguous() else None
 
 
 @dataclass(frozen=True)
@@ -296,13 +316,14 @@ def _log_refusal(layer: nn.Module, reason: str, *, expected: bool, slug: str | N
     )
 
 
-def _submodule_refusal(layer: nn.Module) -> str | None:
+def _submodule_refusal(layer: nn.Module, modules: list[nn.Module] | None = None) -> str | None:
     """A replay runs no module hook, so one on a submodule (a profiler's, accelerate's, a nested FSDP2 group's) would be
     skipped; the layer's own run outside the checkpoint, as FSDP2's unit hooks do. A dropout would draw other values in
-    the recompute than in the first pass, where the eager checkpoint restores the generator."""
+    the recompute than in the first pass, where the eager checkpoint restores the generator. ``modules``, the layer's
+    modules listed once, spares the walk."""
     if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
         return "a global module hook"
-    for module in layer.modules():
+    for module in layer.modules() if modules is None else modules:
         if module is layer:
             continue
         if (
@@ -408,7 +429,21 @@ class _CapturedLayer:
         # A recompute-free backward graph that failed to capture: the layer's graphs go.
         self.dropped = False
         self.live_parameters: list[torch.Tensor] = []
-        self.hidden = torch.empty_like(call.hidden, memory_format=torch.contiguous_format)
+        # Zero-copy: the capture whose static output this static input is (it then writes it on each replay), and the
+        # captures whose static input is this one's static output. Never a layer running collectives: whether a shared
+        # buffer is busy turns on its neighbours' per-rank replays, which its ranks' agreement would have to cover. One
+        # owner feeds one consumer: the decoder stack hands each layer's output to the next layer alone.
+        self.shares_buffers = GRAPH_ZERO_COPY and hooks is None
+        owner = _live_static_owner(_static_outputs, call.hidden) if self.shares_buffers else None
+        self.hidden_owner = None if owner is None else weakref.ref(owner)
+        self.aliased_by: list[weakref.ref] = []
+        if owner is not None:
+            owner.aliased_by.append(weakref.ref(self))
+        self.hidden = (
+            call.hidden.detach()
+            if owner is not None
+            else torch.empty_like(call.hidden, memory_format=torch.contiguous_format)
+        )
         self.keyword_buffers = [torch.empty_like(tensor) for _, tensor in call.keyword_tensors]
         layer_pinned = hooks.pinned if hooks is not None else frozenset()
         registered = _pinned_ids(call.parameters)
@@ -418,6 +453,10 @@ class _CapturedLayer:
         # Each pinned parameter, and where its storage was at capture: a replay reads it there.
         self.pinned_sources = [call.parameters[index] for index in self.pinned]
         self.pinned_storage = [call.parameters[index].data_ptr() for index in self.pinned]
+        self.pinned_checks = [
+            (slots[index][0], slots[index][1], call.parameters[index], call.parameters[index].data_ptr())
+            for index in self.pinned
+        ]
         # A layer's own pinned parameter is read in place. A registered one (FSDP2's kept storage) is read through a
         # leaf of its own over the same storage: the live parameter's gradient node, made on the step's stream, would
         # sync that stream inside the backward capture. Every other parameter goes through a static copy the first pass
@@ -583,17 +622,22 @@ class _CapturedLayer:
             captured = self.agree(captured)
         if captured:
             self.backward_graph, self.gradients = graph, gradients
+            if GRAPH_ZERO_COPY and gradients[0] is not None and gradients[0].is_contiguous():
+                _static_grad_inputs[gradients[0].data_ptr()] = (weakref.ref(gradients[0]), weakref.ref(self))
         return captured
 
     def _load(self, call: _Call) -> None:
         with torch.no_grad():
-            pairs = [(self.hidden, call.hidden)]
+            pairs = []
+            if call.hidden.data_ptr() != self.hidden.data_ptr():
+                pairs.append((self.hidden, call.hidden))
             pairs += [(self.parameters[index], call.parameters[index]) for index in self.copied]
             pairs += [
                 (buffer, tensor)
                 for buffer, (_, tensor) in zip(self.keyword_buffers, call.keyword_tensors, strict=True)
             ]
-            _copy_into(pairs)
+            if pairs:
+                _copy_into(pairs)
 
     def _first_pass(self) -> torch.Tensor:
         # Opened under the call's grad mode, which the scope reads to tell the reentrant passes apart.
@@ -617,11 +661,21 @@ class _CapturedLayer:
 
     def _gradients(self, output: torch.Tensor, hidden: torch.Tensor, *, retain_graph: bool) -> tuple:
         """The gradients of ``hidden`` (``None`` where it takes none) and of the trainable parameters."""
-        inputs = ([hidden] if self.input_needs_grad else []) + [self.parameters[index] for index in self.trainable]
-        gradients = torch.autograd.grad(
-            output, inputs, self.output_gradient, allow_unused=True, retain_graph=retain_graph
-        )
-        return gradients if self.input_needs_grad else (None, *gradients)
+        trainable_params = [self.parameters[index] for index in self.trainable]
+        inputs = ([hidden] if self.input_needs_grad else []) + trainable_params
+        with capture_deferred_weight_grads(trainable_params) as deferred:
+            gradients = torch.autograd.grad(
+                output, inputs, self.output_gradient, allow_unused=True, retain_graph=retain_graph
+            )
+        offset = 1 if self.input_needs_grad else 0
+        merged = list(gradients)
+        for i, param in enumerate(trainable_params):
+            captured = deferred.get(id(param))
+            if captured is not None:
+                prev = merged[offset + i]
+                merged[offset + i] = captured if prev is None else prev + captured
+        result = tuple(merged)
+        return result if self.input_needs_grad else (None, *result)
 
     def reads_parameters_of(self, call: _Call) -> bool:
         """Whether the pinned parameters the graphs read in place are still the call's, where they were at capture."""
@@ -630,11 +684,29 @@ class _CapturedLayer:
             for index, source, storage in zip(self.pinned, self.pinned_sources, self.pinned_storage, strict=True)
         )
 
+    def reads_live_parameters(self) -> bool:
+        """Fast pointer check directly against each module's ``_parameters`` slot without rebuilding a parameter list."""
+        return all(
+            (param := module._parameters.get(name)) is source and param.data_ptr() == storage
+            for module, name, source, storage in self.pinned_checks
+        )
+
+    def shares_live_buffer(self, call: _Call) -> bool:
+        """Whether a replay of ``call`` would overwrite a static buffer another forward still reads (zero-copy, with two
+        forwards in flight): this static input is a waiting capture's output the call does not bring, so loading it would
+        overwrite that output, or a waiting capture's static input is this static output."""
+        owner = None if self.hidden_owner is None else self.hidden_owner()
+        if owner is not None and owner.pending and call.hidden.data_ptr() != self.hidden.data_ptr():
+            return True
+        return any((consumer := ref()) is not None and consumer.pending for ref in self.aliased_by)
+
     def replay_first_pass(self, call: _Call) -> torch.Tensor:
         self._load(call)
         self.live_parameters = call.parameters
         self.first_graph.replay()
         self.pending = True
+        if self.shares_buffers and self.output.is_contiguous():
+            _static_outputs[self.output.data_ptr()] = (weakref.ref(self.output), weakref.ref(self))
         return self.output.detach()
 
     def replay_backward(self, output_gradient: torch.Tensor) -> tuple[torch.Tensor | None, list[torch.Tensor | None]]:
@@ -643,7 +715,15 @@ class _CapturedLayer:
                 "A graphed layer ran backward with no first pass waiting on it, so its static input holds another "
                 "call's. Set HALO_CHECKPOINT_GRAPH_TOKENS=0 and HALO_GRAPHS_NO_RECOMPUTE=0 to run the layer eagerly."
             )
-        self.output_gradient.copy_(output_gradient)
+        if (
+            not self.recomputes
+            and self.backward_graph is None
+            and GRAPH_ZERO_COPY
+            and _live_static_owner(_static_grad_inputs, output_gradient) is not None
+        ):
+            self.output_gradient = output_gradient.detach()
+        if output_gradient.data_ptr() != self.output_gradient.data_ptr():
+            self.output_gradient.copy_(output_gradient)
         if self.recomputes:
             for index, gradient in zip(self.trainable, self.gradients[1:], strict=True):
                 live = self.live_parameters[index]
@@ -707,6 +787,8 @@ class _LayerGraphs:
     def __init__(self, layer: nn.Module):
         self.layer = weakref.ref(layer)
         self.slots: list[tuple[nn.Module, str]] | None = None
+        # The layer's modules, listed with the slots, which the fast path checks for hooks without walking the layer.
+        self.modules: list[nn.Module] | None = None
         self.calls = 0
         self.first_key: _CallKey | None = None
         self.captured: _CapturedLayer | None = None
@@ -717,15 +799,74 @@ class _LayerGraphs:
         self.baked: tuple | None = None
         self.prepared: tuple | None = None
         self.replayable = False
+        self._cached_digest: tuple[tuple, bool, int] | None = None
+
+    def _fast_call(self, function: Callable, args: tuple, kwargs: dict, limit: int) -> _Call | None:
+        """Under ``HALO_GRAPH_ZERO_COPY``, the call of a live, idle capture taken without :meth:`call`'s walk of the
+        layer and its hashing: a call matching the capture's key, its modules checked from the list the slow path made
+        (a module added to the layer after the capture goes unseen); any other call returns ``None`` and takes the slow
+        path."""
+        captured = self.captured
+        if (
+            captured is None
+            or captured.dropped
+            or captured.pending
+            or self.refused
+            or not GRAPH_ZERO_COPY
+            or not torch.is_grad_enabled()
+            or len(args) != 1
+            or kwargs
+        ):
+            return None
+        hidden = args[0]
+        if (
+            not isinstance(hidden, torch.Tensor)
+            or not hidden.is_cuda
+            or hidden.numel() // max(hidden.shape[-1], 1) > limit
+            or (tuple(hidden.shape), hidden.dtype, hidden.device, hidden.requires_grad) != captured.key.hidden
+            or not isinstance(function, functools.partial)
+            or function.args != (self.layer(),)
+            or self.modules is None
+            or _submodule_refusal(self.layer(), self.modules) is not None
+            or torch.is_autocast_enabled(hidden.device.type)
+            or not captured.reads_live_parameters()
+            or len(function.keywords) != len(captured.key.keywords)
+        ):
+            return None
+        distinct: dict[int, tuple[list[str], torch.Tensor]] = {}
+        for (name, value), expected in zip(function.keywords.items(), captured.key.keywords, strict=True):
+            if isinstance(value, torch.Tensor):
+                names, _ = distinct.setdefault(id(value), ([], value))
+                names.append(name)
+                key = (name, tuple(value.shape), value.dtype, list(distinct).index(id(value)))
+                if value.device != hidden.device or key != expected:
+                    return None
+            elif expected != (name, value):
+                return None
+        if _registration(self.layer())[1](self.layer(), function.keywords) is not None:
+            return None
+        parameters = [module._parameters[name] for module, name in self.slots]
+        if (
+            any(type(parameter) not in (nn.Parameter, torch.Tensor) for parameter in parameters)
+            or tuple((tuple(parameter.shape), parameter.dtype, parameter.requires_grad) for parameter in parameters)
+            != captured.key.parameters
+        ):
+            return None
+        keyword_tensors = [(tuple(names), tensor) for names, tensor in distinct.values()]
+        return _Call(function, hidden, keyword_tensors, parameters, captured.key)
 
     def call(self, function: Callable, args: tuple, kwargs: dict, limit: int) -> _Call | None:
         """The call as a graph takes it, or ``None`` for the eager path, logged unless graphs are off for it: past
         ``limit`` tokens per forward among them."""
+        fast = self._fast_call(function, args, kwargs, limit)
+        if fast is not None:
+            return fast
         layer = self.layer()
         if self.slots is None:
+            self.modules = list(layer.modules())
             self.slots = [
                 (module, name)
-                for module in layer.modules()
+                for module in self.modules
                 for name, parameter in module._parameters.items()
                 if parameter is not None
             ]
@@ -751,7 +892,24 @@ class _LayerGraphs:
             tuple((tuple(parameter.shape), parameter.dtype, parameter.requires_grad) for parameter in parameters),
         )
         keyword_tensors = [(tuple(names), tensor) for names, tensor in distinct.values()]
-        return _Call(function, hidden, keyword_tensors, parameters, key)
+        call = _Call(function, hidden, keyword_tensors, parameters, key)
+        captured = self.captured
+        if (
+            GRAPH_ZERO_COPY
+            and captured is not None
+            and not (captured.pending or captured.dropped)
+            and key == captured.key
+            and captured.reads_parameters_of(call)
+            and not captured.shares_live_buffer(call)
+        ):
+            record_fallback(
+                f"graph-fastpath-miss:{type(layer).__name__}",
+                "%s: a call its live capture replays missed the replay fast path and took the slow path's walk of the "
+                "layer (host time only)",
+                type(layer).__name__,
+                expected=True,
+            )
+        return call
 
     def _refusal(self, layer: nn.Module, function: Callable, args: tuple, kwargs: dict, limit: int) -> str | None:
         """``""`` where graphs are off for the call (past ``limit``, no grad, a layer refused before)."""
@@ -827,10 +985,25 @@ class _LayerGraphs:
         its parameters' geometry, and whether the capture waits on a backward or reads other parameters."""
         captured = self.captured
         busy = (
-            captured is not None and call is not None and (captured.pending or not captured.reads_parameters_of(call))
+            captured is not None
+            and call is not None
+            and (captured.pending or not captured.reads_parameters_of(call) or captured.shares_live_buffer(call))
         )
+        if (
+            GRAPH_ZERO_COPY
+            and call is not None
+            and captured is not None
+            and call.key == captured.key
+            and self._cached_digest is not None
+            and self._cached_digest[0] == (call.key.hidden, call.key.keywords, call.key.parameters)
+            and self._cached_digest[1] == busy
+        ):
+            return self._cached_digest[2]
         parameters = None if call is None else call.key.parameters
-        return _stable_digest((call_geometry_digest(hidden, keywords), call is None, parameters, busy))
+        digest = _stable_digest((call_geometry_digest(hidden, keywords), call is None, parameters, busy))
+        if GRAPH_ZERO_COPY and call is not None and captured is not None and call.key == captured.key:
+            self._cached_digest = ((call.key.hidden, call.key.keywords, call.key.parameters), busy, digest)
+        return digest
 
     def run_collective(self, call: _Call | None, hooks: CollectiveGraphHooks, eager: Callable[[], torch.Tensor]):
         """:meth:`run` for a layer running collectives, on a call every rank may replay (a call none may, with no grad
@@ -845,11 +1018,23 @@ class _LayerGraphs:
         if captured is not None:
             if call is None:
                 return eager()
-            if captured.key == call.key and not captured.pending and captured.reads_parameters_of(call):
+            if (
+                captured.key == call.key
+                and not captured.pending
+                and captured.reads_parameters_of(call)
+                and not captured.shares_live_buffer(call)
+            ):
                 return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
             if captured.pending:
                 _log_refusal(
                     layer, "a second forward before the first's backward", expected=False, slug="second-forward"
+                )
+            elif captured.shares_live_buffer(call):
+                _log_refusal(
+                    layer,
+                    "a replay would overwrite a zero-copy buffer another forward in flight still reads",
+                    expected=False,
+                    slug="zero-copy-busy",
                 )
             elif captured.key != call.key:
                 _log_refusal(
@@ -888,18 +1073,30 @@ class _LayerGraphs:
         self._log_capture(layer, call)
         return _GraphedCheckpoint.apply(self.captured, call, call.hidden, *call.parameters)
 
-    def run(self, call: _Call, eager: Callable[[], torch.Tensor]) -> torch.Tensor:
-        """A layer without collectives: replay the call, or capture at its :data:`CAPTURE_CALL`-th one, else ``eager()``
-        (its checkpoint, or its plain forward where unchecked). Without recompute, one capture serves both."""
+    def run(self, call: _Call, eager: Callable[[], torch.Tensor], *, capture_at: int = CAPTURE_CALL) -> torch.Tensor:
+        """A layer without collectives: replay the call, or capture at its ``capture_at``-th one, else ``eager()`` (its
+        checkpoint, or its plain forward where unchecked). Without recompute, one capture serves both."""
         self.calls += 1
         layer = self.layer()
         captured = self._live_capture(layer)
         if captured is not None:
-            if captured.key == call.key and not captured.pending and captured.reads_parameters_of(call):
+            if (
+                captured.key == call.key
+                and not captured.pending
+                and captured.reads_parameters_of(call)
+                and not captured.shares_live_buffer(call)
+            ):
                 return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
             if captured.pending:
                 _log_refusal(
                     layer, "a second forward before the first's backward", expected=False, slug="second-forward"
+                )
+            elif captured.shares_live_buffer(call):
+                _log_refusal(
+                    layer,
+                    "a replay would overwrite a zero-copy buffer another forward in flight still reads",
+                    expected=False,
+                    slug="zero-copy-busy",
                 )
             elif captured.key != call.key:
                 _log_refusal(
@@ -915,9 +1112,9 @@ class _LayerGraphs:
                     expected=False,
                     slug="parameter-replaced",
                 )
-        elif self.calls == 1:
+        elif self.calls == 1 and capture_at > 1:
             self.first_key = call.key
-        elif self.calls == CAPTURE_CALL and call.key == self.first_key:
+        elif self.calls == capture_at and (capture_at == 1 or call.key == self.first_key):
             try:
                 self.captured = _CapturedLayer(call, self.slots, None, recomputes=not uses_recompute_free_graphs())
             except _Refused as refused:
@@ -926,7 +1123,7 @@ class _LayerGraphs:
             else:
                 self._log_capture(layer, call)
                 return _GraphedCheckpoint.apply(self.captured, call, call.hidden, *call.parameters)
-        elif self.calls == CAPTURE_CALL:
+        elif self.calls == capture_at:
             _log_refusal(
                 layer,
                 "its first two calls differ in shape, and graphs capture only in the warm-up",
@@ -938,13 +1135,15 @@ class _LayerGraphs:
     def run_unchecked(self, function: Callable, args: tuple) -> torch.Tensor:
         """An unchecked call of ``function``, a partial of the layer's forward: replayed without recompute on a forward
         of at most :func:`unchecked_graph_tokens` tokens. A layer running collectives runs it as is, as its graphs
-        exist only inside its checkpoint."""
+        exist only inside its checkpoint. The recompute plan unchecks only a layer whose checkpoint already ran, which
+        warmed its kernels at the run's shapes, so it captures at its first unchecked call: in the step the plan's
+        change takes effect, which that step's check then prices, rather than a step later."""
         call = (
             None if self._collective_hooks() is not None else self.call(function, args, {}, unchecked_graph_tokens())
         )
         if call is None:
             return function(*args)
-        return self.run(call, functools.partial(function, *args))
+        return self.run(call, functools.partial(function, *args), capture_at=1)
 
     def drop_recompute_free_capture(self, hidden: torch.Tensor) -> None:
         """A checkpointed training call past the checkpoint's budget, of a layer holding a recompute-free capture made

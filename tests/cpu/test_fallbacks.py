@@ -17,6 +17,7 @@ from halo import fallbacks
 from halo.callbacks import recompute_plan as plan_callback
 from halo.distributed.expert_parallel.deepep import backends as ep_backends
 from halo.distributed.expert_parallel.deepep.dispatcher import AgreedDispatch
+from halo.distributed.expert_parallel.families import nemotron_h as ep_nemotron_h
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
@@ -289,6 +290,65 @@ def _checkpoint_takes_more_than_the_hidden_state(monkeypatch):
     assert graphs.call(forward, (hidden, hidden), {}, checkpoint_graphs.graph_tokens()) is None
 
 
+def _zero_copy_buffer_busy(monkeypatch):
+    graphs = _graphs()
+    graphs.captured = SimpleNamespace(
+        key=1,
+        pending=False,
+        dropped=False,
+        reads_parameters_of=lambda call: True,
+        shares_live_buffer=lambda call: True,
+    )
+    assert graphs.run(SimpleNamespace(key=1), lambda: "eager") == "eager"
+
+
+def _unchecked_first_call_capture_refused(monkeypatch):
+    def refused(*args, **kwargs):
+        raise checkpoint_graphs._Refused("its warm-up raised CUDA error: out of memory", "warmup-raised")
+
+    monkeypatch.setattr(checkpoint_graphs, "_CapturedLayer", refused)
+    graphs = _graphs()
+    assert graphs.run(SimpleNamespace(key=1), lambda: "eager", capture_at=1) == "eager"
+    assert graphs.refused
+
+
+def _cpu_agree(monkeypatch, *, gloo: bool, world: int, group_size: int, build=None):
+    monkeypatch.setattr(ep_backends, "EP_CPU_AGREE", True)
+    monkeypatch.setattr(ep_backends, "has_process_group", lambda: True)
+    monkeypatch.setattr(ep_backends, "_cpu_world_gloo", [])
+    monkeypatch.setattr(ep_backends.dist, "is_gloo_available", lambda: gloo)
+    monkeypatch.setattr(ep_backends.dist, "get_world_size", lambda group=None: world if group is None else group_size)
+    if build is not None:
+        monkeypatch.setattr(ep_backends.dist, "new_group", build)
+    return ep_backends._gloo_agree_group(object())
+
+
+def _cpu_agree_without_gloo(monkeypatch):
+    assert _cpu_agree(monkeypatch, gloo=False, world=8, group_size=8) is None
+
+
+def _cpu_agree_on_a_subgroup(monkeypatch):
+    assert _cpu_agree(monkeypatch, gloo=True, world=8, group_size=4) is None
+
+
+def _cpu_agree_build_fails(monkeypatch):
+    with pytest.raises(RuntimeError, match="gloo transport"):
+        _cpu_agree(
+            monkeypatch,
+            gloo=True,
+            world=8,
+            group_size=8,
+            build=lambda **kwargs: _raise(RuntimeError("gloo transport")),
+        )
+
+
+def _hopper_relu2_off_blackwell(monkeypatch):
+    monkeypatch.setattr(ep_nemotron_h, "ROUTED_RELU2_KERNEL", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (10, 3))
+    layer = SimpleNamespace(_relu_squared=True)
+    assert not EPNemotronHMoELayer._supports_routed_relu2_kernel(layer, torch.device("cuda", 0), torch.bfloat16)
+
+
 def _graph_call(monkeypatch, agreed: AgreedDispatch, digest):
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", 2048)
     layer = SimpleNamespace(
@@ -486,6 +546,11 @@ _PATHS = {
     "graph-eager:_Block:first-calls-differ": (False, _first_two_calls_differ),
     "graph-eager:_Block:dropped-past-budget": (False, _recompute_free_capture_dropped),
     "graph-eager:_Block:backward-capture-failed": (False, _backward_capture_failed),
+    "graph-eager:_Block:zero-copy-busy": (False, _zero_copy_buffer_busy),
+    "ep-cpu-agree-off:no-gloo": (True, _cpu_agree_without_gloo),
+    "ep-cpu-agree-off:subgroup": (True, _cpu_agree_on_a_subgroup),
+    "ep-cpu-agree-failed": (False, _cpu_agree_build_fails),
+    "hopper-relu2-off:gpu": (True, _hopper_relu2_off_blackwell),
     "graph-eager:_Block:its-checkpoint-takes-more-than-the-hidden-state": (
         True,
         _checkpoint_takes_more_than_the_hidden_state,
@@ -538,6 +603,15 @@ def test_each_fallback_path_logs_its_line_once_and_reaches_the_summary(kind, mon
     assert any(line.startswith(f"{PREFIX} summary {verdict} {kind}: 2 times on 1/1 ranks; ") for line in summary), (
         summary
     )
+
+
+def test_an_unchecked_layer_whose_first_call_capture_is_refused_says_so_once(monkeypatch, caplog):
+    """The recompute plan's first-call capture (run_unchecked's capture_at=1) reports its refusal like the checkpoint's
+    second-call one, and later calls run eagerly without a second line."""
+    with caplog.at_level(logging.INFO, logger=fallbacks.__name__):
+        _unchecked_first_call_capture_refused(monkeypatch)
+    (line,) = _fallback_lines(caplog)
+    assert line.getMessage().startswith(f"{PREFIX} UNEXPECTED graph-eager:_Block:warmup-raised on rank 0: ")
 
 
 def test_strict_mode_fails_a_kernel_warm_up_under_the_fallback_switch(monkeypatch):

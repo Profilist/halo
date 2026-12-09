@@ -36,9 +36,11 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_CPU_AGREE,
     EP_MXFP8_RECV_CACHE,
     EP_UNPADDED_DISPATCH,
 )
+from halo.env import nccl_timeout
 from halo.fallbacks import record_fallback
 from halo.hardware import current_device
 from halo.kernels.lowp.blocked_mxfp8 import dequantize_rows, nan_carrier, quantize_rows
@@ -57,6 +59,50 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+# The world's CPU gloo group the forward's agreement runs on (HALO_EP_CPU_AGREE), built at the first agreement.
+_cpu_world_gloo: list[dist.ProcessGroup] = []
+
+
+def _gloo_agree_group(group) -> dist.ProcessGroup | None:
+    """COLLECTIVE over the world on first use. A CPU gloo group over the world when ``EP_CPU_AGREE`` is on, gloo is
+    built in and ``group`` spans the world (building one is a world collective, which every rank's first MoE layer
+    reaches together); else None, for the NCCL all-reduce. A build that fails raises: a rank falling back alone would
+    run the other collective than its peers and hang. Either NCCL route is an expected fallback, the failed build an
+    unexpected one."""
+    if not (EP_CPU_AGREE and has_process_group()):
+        return None
+    if not dist.is_gloo_available():
+        record_fallback(
+            "ep-cpu-agree-off:no-gloo",
+            "HALO_EP_CPU_AGREE is on, but this torch has no gloo: the forward's agreement all-reduces on NCCL, behind "
+            "the GPU's queue",
+            expected=True,
+        )
+        return None
+    if dist.get_world_size(group) != dist.get_world_size():
+        record_fallback(
+            "ep-cpu-agree-off:subgroup",
+            "The EP group spans %d of %d ranks: the forward's agreement all-reduces on NCCL over it, not on the "
+            "world's CPU gloo group",
+            dist.get_world_size(group),
+            dist.get_world_size(),
+            expected=True,
+        )
+        return None
+    if not _cpu_world_gloo:
+        try:
+            _cpu_world_gloo.append(dist.new_group(backend="gloo", timeout=nccl_timeout()))
+        except Exception as error:
+            record_fallback(
+                "ep-cpu-agree-failed",
+                "Building the world's CPU gloo group for the forward's agreement raised %s: %s; the run stops, as a "
+                "rank that fell back alone would hang its peers (HALO_EP_CPU_AGREE=0 keeps the NCCL all-reduce)",
+                type(error).__name__,
+                error,
+                expected=False,
+            )
+            raise
+    return _cpu_world_gloo[0]
 
 
 @lru_cache(maxsize=1)
@@ -435,9 +481,15 @@ class _ElasticBackend(DeepEPBackend):
             return cached
         # The largest and the negated smallest count and digest in one all-reduce.
         digest = call_digest() if call_digest is not None else 0
-        cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], device="cuda", dtype=torch.int64)
-        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        most, fewest, digest_most, digest_fewest = cap.tolist()
+        gloo = _gloo_agree_group(d.dispatch_group)
+        if gloo is not None:
+            cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], dtype=torch.int64)
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=gloo)
+            most, fewest, digest_most, digest_fewest = cap.tolist()
+        else:
+            cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], device="cuda", dtype=torch.int64)
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+            most, fewest, digest_most, digest_fewest = cap.tolist()
         # 0 is what an ask without a digest sends: a forward whose first MoE layer runs outside a graphed checkpoint (a
         # layer the recompute plan unchecks) agrees on no call, so none of its blocks replays.
         agreed_digest = digest_most if digest_most == -digest_fewest and digest_most != 0 else None
@@ -792,3 +844,6 @@ def free_all_ep_buffers() -> None:
     order, which every rank of a group shares whatever its collector reclaimed."""
     for arena in list(_Arena._registry.values()):
         arena._free()
+    for group in _cpu_world_gloo:
+        dist.destroy_process_group(group)
+    _cpu_world_gloo.clear()

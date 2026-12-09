@@ -348,9 +348,10 @@ def test_recompute_free_graphs_copy_nothing(device: torch.device) -> None:
 
 
 def test_recompute_free_refusals_run_eager(device: torch.device) -> None:
-    """Under the knob an unchecked block's first call runs its plain forward, the second captures and replays, a second
-    forward in flight and a call past HALO_UNCHECKED_GRAPH_TOKENS run the plain forward again, and a block checkpointed
-    again past the checkpoint's budget drops its graphs and runs its checkpoint."""
+    """Under the knob an unchecked block's call past HALO_UNCHECKED_GRAPH_TOKENS runs its plain forward, its first call
+    within it captures and replays (the plan unchecks only a block its checkpoint already warmed), a second forward in
+    flight and a call past the budget run the plain forward again, and a block checkpointed again past the checkpoint's
+    budget drops its graphs and runs its checkpoint."""
     os.environ[_NO_RECOMPUTE] = "1"
     try:
         model, _ = _model(device, fsdp=False)
@@ -367,9 +368,15 @@ def test_recompute_free_refusals_run_eager(device: torch.device) -> None:
             output.float().sum().backward()
             return type(output.grad_fn).__name__
 
-        plain = node()
-        assert plain not in ("_GraphedCheckpointBackward", "CheckpointFunctionBackward"), "the first call runs plainly"
-        assert node() == "_GraphedCheckpointBackward", "the second captures and replays"
+        os.environ["HALO_UNCHECKED_GRAPH_TOKENS"] = str(_TOKENS - 1)
+        try:
+            plain = node()
+        finally:
+            os.environ.pop("HALO_UNCHECKED_GRAPH_TOKENS", None)
+        assert plain not in ("_GraphedCheckpointBackward", "CheckpointFunctionBackward"), (
+            "past the budget runs plainly"
+        )
+        assert node() == "_GraphedCheckpointBackward", "the first call within the budget captures and replays"
         assert block._checkpoint_graphs.captured.recomputes is False, "the capture recomputes"
         first, second = block(hidden), block(hidden)
         assert type(second.grad_fn).__name__ == plain, "a second forward in flight"
