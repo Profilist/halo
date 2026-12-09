@@ -459,6 +459,25 @@ follow every later re-enable: `enable_scoped_gradient_checkpointing` wraps the m
 `disable_gradient_checkpointing`, whose exit restores a bare checkpoint from the args once per step.
 A layer that entered backward without a scope raises.
 
+### The final MoE block routes only scored rows
+
+The EP layer of a model's last decoder block (`mark_final_moe_layer`, marked when `apply_ep_layers`
+patches the model: the last EP layer, under the last entry of its decoder stack) feeds only the final
+norm and the head where its family declares nothing in the block mixes positions after the MoE
+(`_FINAL_BLOCK_ROW_LOCAL`: Nemotron-H, whose MoE is its block's whole mixer; not Inkling, whose short
+convolution follows its MLP). Under `HALO_EP_FINAL_MOE_SCORED_ROWS`, while a training causal-LM forward
+on the [fused loss](../optimization/liger-kernels.md) runs its backbone, that layer routes each row whose
+shifted target the loss ignores to no expert (`-1` at weight 0) after the expert-load and placement
+counts, so bias-update balancing counts every row: the row's routed output is never read and its
+gradient is zero. The loss moves only where the smaller receive changes a precision gate (the MXFP8
+expert path's rows-per-expert threshold), and the expert weight gradients by summation order and by
+which rows share an MXFP8 scale block. A reentrant recompute reads the rows its first pass took, as its
+dispatch replays that pass's. Every row is routed within the sync-free budget, whose forwards may replay
+as CUDA graphs; with a live expert-adapter dropout, which draws per received row; on a model carrying an
+[MTP head](../optimization/mtp-heads.md); and where the forward returns hidden states.
+`test_ep_final_moe_scored_rows.py` (CPU, and two GPUs over DeepEP) holds the loss, every gradient and
+the load counts to routing every row.
+
 ### The recompute replays the router and leaves the layer's sum unwritten
 
 A family whose router logits are `linear_fp32` of the tokens and the gate weight (`_LINEAR_FP32_ROUTER`, Nemotron-H)

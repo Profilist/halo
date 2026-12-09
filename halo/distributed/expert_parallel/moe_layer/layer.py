@@ -38,6 +38,7 @@ from halo.fallbacks import record_fallback
 from halo.hardware import current_device
 from halo.kernels.hook_casts import warm_hook_casts
 from halo.kernels.moe_expert_ffn import EXPERT_FFN_ACTIVATIONS, EXPERT_FFN_ENABLED
+from halo.model_loading.liger.cross_entropy import get_scored_rows
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -66,6 +67,9 @@ _ep_layers: weakref.WeakSet = weakref.WeakSet()
 # FSDP2 shards and reduce-scatters them with their block instead, so each rank steps an eighth of them at ep8 (on).
 # The same average in another summation order. 0 keeps them whole on every rank, averaged by the hooks.
 EP_FSDP_REPLICATED = env_flag("HALO_EP_FSDP_REPLICATED", True)
+# The model's final MoE block routes only the rows the fused loss scores: the head alone reads that block's output, so
+# at an unscored row its routed output is never read and its gradient is zero. Off routes every row.
+EP_FINAL_MOE_SCORED_ROWS = env_flag("HALO_EP_FINAL_MOE_SCORED_ROWS", False)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 _sync_free_budget_logged: set[int] = set()
 
@@ -127,6 +131,13 @@ class EPMoELayerBase(
     # A declared shared expert is always built unless a family says otherwise, as adopting nothing after an upstream
     # rename would drop it from every output. False where the block may lack one, as a configuration and no rename.
     _SHARED_EXPERT_REQUIRED: bool = True
+
+    # Whether nothing in this family's decoder block mixes positions after the MoE (Inkling's short convolution after
+    # its MLP does), so the last block's MoE output reaches only the final norm and the head.
+    _FINAL_BLOCK_ROW_LOCAL: ClassVar[bool] = False
+
+    # Set by mark_final_moe_layer on the EP layer of the model's last decoder block.
+    _is_final_moe: bool = False
 
     # Attribute the router hangs off, on the wrapped HF block and on this EP layer, declared once per family so the
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
@@ -486,6 +497,7 @@ class EPMoELayerBase(
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
         sync_free = self._agree_sync_free(flat.shape[0], experts.shape[1])
+        experts, weights = self._route_scored_rows_only(experts, weights, sync_free)
         keep_mxfp8 = self._quack_expert_mxfp8 and self._takes_mxfp8_receive(flat, input_dtype)
         if self._quack_expert_mxfp8 and not keep_mxfp8:
             record_fallback(
@@ -540,6 +552,34 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined if under is None else (combined, under_result)
+
+    def _route_scored_rows_only(
+        self, experts: torch.Tensor, weights: torch.Tensor, sync_free: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``experts`` and ``weights`` with each row the fused loss does not score (:func:`get_scored_rows`) routed to
+        no expert (-1 at weight 0, whose gradient the fill zeroes) on the final MoE layer under
+        ``HALO_EP_FINAL_MOE_SCORED_ROWS``; unchanged elsewhere, and within the sync-free budget, whose forwards may
+        replay as CUDA graphs holding one step's rows. The load counts already took every row. A reentrant recompute
+        reads the rows its first pass took, as its dispatch replays that pass's."""
+        if not (EP_FINAL_MOE_SCORED_ROWS and self._is_final_moe and self.training):
+            return experts, weights
+        if self._expert_lora_attrs and self._draws_random_numbers(None):
+            # A live adapter dropout draws per received row, so fewer rows would give the scored ones other masks.
+            return experts, weights
+        scope = active_recompute_scope()
+        slot = scope.slot(self, "scored_rows") if scope is not None else None
+        if slot is not None and scope.is_recompute:
+            rows = slot["rows"]
+        else:
+            rows = get_scored_rows()
+            if sync_free or rows is None or rows.numel() != experts.shape[0]:
+                rows = None
+            if slot is not None:
+                slot["rows"] = rows
+        if rows is None:
+            return experts, weights
+        unscored = ~rows.unsqueeze(1)
+        return experts.masked_fill(unscored, -1), weights.masked_fill(unscored, 0)
 
     def collective_graph_hooks(self) -> CollectiveGraphHooks | None:
         """How this layer's block replays its reentrant checkpoint as CUDA graphs (``HALO_EP_CHECKPOINT_GRAPHS``), or
@@ -829,6 +869,28 @@ def named_ep_layers(model: nn.Module) -> list[tuple[str, EPMoELayerBase]]:
     """This model's EP layers as ``(module path, layer)``. By ``isinstance``, since a PEFT ``modules_to_save`` wrapper
     forwards ``__getattr__`` to the layer it holds and a probe would match it too."""
     return [(name, module) for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
+
+
+def mark_final_moe_layer(model: nn.Module) -> EPMoELayerBase | None:
+    """Mark and return the EP layer of ``model``'s last decoder block (the last EP layer, under the last entry of a
+    ``ModuleList``) where its family declares the block row-local after the MoE (``_FINAL_BLOCK_ROW_LOCAL``), so the
+    final norm and the head alone read its output; None where the last EP layer sits in an earlier block or the family
+    declares nothing. A pipeline stage marks its own last block, whose rows no stage forward sets."""
+    layers = named_ep_layers(model)
+    if not layers or not layers[-1][1]._FINAL_BLOCK_ROW_LOCAL:
+        return None
+    path, layer = layers[-1]
+    parts = path.split(".")
+    for depth in range(len(parts) - 1, 0, -1):
+        if not parts[depth].isdigit():
+            continue
+        stack = model.get_submodule(".".join(parts[:depth]))
+        if isinstance(stack, nn.ModuleList):
+            if int(parts[depth]) != len(stack) - 1:
+                return None
+            layer._is_final_moe = True
+            return layer
+    return None
 
 
 # The EP layers' expert kernels (grouped GEMMs, the routing sort and permute, the quack expert FFN and its MXFP8
