@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import weakref
 from collections.abc import Callable
 from contextvars import ContextVar
 
@@ -27,6 +28,7 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.mtp.head import find_mtp_head
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
@@ -64,17 +66,31 @@ _FLAT_SCALE_COLUMNS = 16384
 # The label count of the fused loss in flight, which the causal-LM forward starts copying to the host before its backbone
 # runs and the labelled-rows forward reads, as Liger's autograd function calls that forward with a fixed signature.
 _pending_label_count: ContextVar[_HostLabelCount | None] = ContextVar("pending_label_count", default=None)
+# The targets of the training causal-LM forward in flight while its backbone runs, read through get_scored_rows.
+_scored_targets: ContextVar[_ScoredTargets | None] = ContextVar("scored_targets", default=None)
+# Whether each model seen carries a multi-token head, whose drafts read the final hidden state at every row.
+_carries_mtp_head: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDictionary()
+
+
+def _resolve_scored_rows(
+    labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int
+) -> torch.Tensor:
+    """The ``[rows]`` bool mask of the backbone's flattened rows whose target is not ``ignore_index``: ``shift_labels``,
+    else ``labels`` shifted left with its last position unscored, the targets Liger flattens."""
+    if shift_labels is not None:
+        return (shift_labels != ignore_index).reshape(-1)
+    scored = torch.zeros_like(labels, dtype=torch.bool)
+    scored[..., :-1] = labels[..., 1:] != ignore_index
+    return scored.reshape(-1)
 
 
 class _HostLabelCount:
     """A rank's count of the targets its fused loss scores, taken behind the work queued so far and copied to pinned
-    host memory, so the loss reads it once that copy lands rather than once the stream drains. The targets are the
-    shifted labels Liger flattens: ``shift_labels``, else ``labels`` shifted left, its last position unscored."""
+    host memory, so the loss reads it once that copy lands rather than once the stream drains."""
 
     def __init__(self, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int):
-        targets = shift_labels if shift_labels is not None else labels
-        self.rows = targets.numel()
-        count = ((targets if shift_labels is not None else targets[..., 1:]) != ignore_index).sum()
+        self.rows = (shift_labels if shift_labels is not None else labels).numel()
+        count = _resolve_scored_rows(labels, shift_labels, ignore_index).sum()
         self._landed = None
         if count.is_cuda:
             self._host = torch.empty((), dtype=count.dtype, pin_memory=True)
@@ -95,6 +111,35 @@ class _HostLabelCount:
         if self._landed is not None:
             self._landed.synchronize()
         return int(self._host)
+
+
+class _ScoredTargets:
+    """A forward's targets, whose scored-row mask is built on its first read, so a forward nothing asks builds none."""
+
+    def __init__(self, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int):
+        self._targets = (labels, shift_labels, ignore_index)
+        self._rows: torch.Tensor | None = None
+
+    def rows(self) -> torch.Tensor:
+        if self._rows is None:
+            self._rows = _resolve_scored_rows(*self._targets)
+        return self._rows
+
+
+def get_scored_rows() -> torch.Tensor | None:
+    """The ``[rows]`` bool mask of the rows the fused loss scores, flattened as the backbone flattens its tokens, while
+    the backbone of a training causal-LM forward that returns no logits and no hidden states runs: only the head reads
+    the final hidden state, and at an unscored row its value is never read and its gradient is zero. None elsewhere,
+    and on a model carrying a multi-token head."""
+    targets = _scored_targets.get()
+    return None if targets is None else targets.rows()
+
+
+def _has_no_mtp_head(model: nn.Module) -> bool:
+    """Whether ``model`` carries no multi-token head; the module walk runs once per model."""
+    if model not in _carries_mtp_head:
+        _carries_mtp_head[model] = find_mtp_head(model) is not None
+    return not _carries_mtp_head[model]
 
 
 @functools.lru_cache(maxsize=1)
@@ -614,16 +659,27 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             else None
         )
 
-        cache_name = resolve_cache_name(self.model.forward)
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **{cache_name: cache},
-            **kwargs,
+        returns_hidden_states = kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))
+        scored_targets = (
+            _ScoredTargets(labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+            if skip_logits and self.training and not returns_hidden_states and _has_no_mtp_head(self)
+            else None
         )
+
+        cache_name = resolve_cache_name(self.model.forward)
+        scope = _scored_targets.set(scored_targets)
+        try:
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **{cache_name: cache},
+                **kwargs,
+            )
+        finally:
+            _scored_targets.reset(scope)
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]

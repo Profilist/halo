@@ -7,7 +7,7 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, mark_final_moe_layer
 from halo.fallbacks import record_fallback
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
@@ -70,6 +70,7 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
     else:
         # Registered here so every EP-patch entry point gets it. Idempotent.
         register_forward_generation_hook(model)
+        mark_final_moe_layer(model)
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
 
     return model
