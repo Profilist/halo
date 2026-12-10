@@ -23,6 +23,7 @@ from transformers.loss import loss_utils
 
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.pinned_staging import PendingRead
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -34,8 +35,8 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Liger's own fused-loss forward, for the options :func:`_fused_loss_forward` leaves to it.
 _LIGER_FLCE_FORWARD = liger_flce_ops.fused_linear_cross_entropy_forward
-# Liger's cross-entropy kernel takes each rank's label count as an int, which Triton specializes on divisibility by 16:
-# the first step whose count turns divisible compiles a second binary mid-run. This copy never specializes on it.
+# Liger's cross-entropy kernel takes each rank's label count as an int, which Triton specializes on divisibility by
+# 16: the first step whose count turns divisible compiles a second binary mid-run. This copy never specializes on it.
 _CROSS_ENTROPY_KERNEL = triton.jit(do_not_specialize=["n_non_ignore", "sum_non_ignore_weight"])(
     liger_ce_ops.liger_cross_entropy_kernel.fn
 )
@@ -82,15 +83,7 @@ class _HostLabelCount:
 
     def __init__(self, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int):
         self.rows = (shift_labels if shift_labels is not None else labels).numel()
-        count = _resolve_scored_rows(labels, shift_labels, ignore_index).sum()
-        self._landed = None
-        if count.is_cuda:
-            self._host = torch.empty((), dtype=count.dtype, pin_memory=True)
-            self._host.copy_(count, non_blocking=True)
-            self._landed = torch.cuda.Event()
-            self._landed.record()
-        else:
-            self._host = count
+        self._count = PendingRead(_resolve_scored_rows(labels, shift_labels, ignore_index).sum())
 
     def count_for(self, target: torch.Tensor) -> int:
         """The count, once its copy lands; raises where ``target`` is not the flattened targets it counted."""
@@ -100,9 +93,7 @@ class _HostLabelCount:
                 f"{self.rows}: _fused_causal_lm_loss scopes the count to its one Liger call, so another fused loss "
                 f"ran inside that scope."
             )
-        if self._landed is not None:
-            self._landed.synchronize()
-        return int(self._host)
+        return self._count.read()
 
 
 class _ScoredTargets:
@@ -280,21 +271,8 @@ def _fused_loss_forward(**options):
     if not _takes_labelled_rows(options):
         return _LIGER_FLCE_FORWARD(**options)
     pending = _pending_label_count.get()
-    return _labelled_rows_forward(
-        options["_input"],
-        options["weight"],
-        options["target"],
-        ignore_index=options.get("ignore_index", LABEL_IGNORE_INDEX),
-        lse_square_scale=options.get("lse_square_scale", 0.0),
-        label_smoothing=options.get("label_smoothing", 0.0),
-        reduction=options.get("reduction", "mean"),
-        softcap=options.get("softcap"),
-        accum_dtype=options.get("accum_dtype"),
-        return_token_accuracy=options.get("return_token_accuracy", False),
-        return_predicted_tokens=options.get("return_predicted_tokens", False),
-        chunk_mem_const=options.get("chunk_mem_const", 1),
-        labelled_count=None if pending is None else pending.count_for(options["target"]),
-    )
+    labelled_count = None if pending is None else pending.count_for(options["target"])
+    return _labelled_rows_forward(options.pop("_input"), **options, labelled_count=labelled_count)
 
 
 def _labelled_rows_forward(
@@ -302,21 +280,23 @@ def _labelled_rows_forward(
     weight: torch.Tensor,
     target: torch.Tensor,
     *,
-    ignore_index: int,
-    lse_square_scale: float,
-    label_smoothing: float,
-    reduction: str,
-    softcap: float | None,
-    accum_dtype: torch.dtype | None,
-    return_token_accuracy: bool,
-    return_predicted_tokens: bool,
-    chunk_mem_const: int,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    lse_square_scale: float = 0.0,
+    label_smoothing: float = 0.0,
+    reduction: str = "mean",
+    softcap: float | None = None,
+    accum_dtype: torch.dtype | None = None,
+    return_token_accuracy: bool = False,
+    return_predicted_tokens: bool = False,
+    chunk_mem_const: int = 1,
     labelled_count: int | None = None,
+    **unused,
 ):
     """Liger's forward contract, ``(loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight,
     grad_bias)``, over the rows of ``hidden`` whose ``target`` is not ``ignore_index``, chunked as Liger chunks that
     many rows. Each operand that needs a gradient gets one: the head's under a frozen ``hidden`` too, which Liger
-    leaves None. ``labelled_count``, the count of those rows already on the host, spares reading it off the device."""
+    leaves None. ``labelled_count``, the count of those rows already on the host, spares reading it off the device.
+    The defaults are Liger's; ``unused`` takes its other options, at the values :func:`_takes_labelled_rows` admits."""
     device = hidden.device
     rows, width = hidden.shape
     vocab = weight.shape[0]
@@ -456,14 +436,8 @@ def _warm_head_gemms(weight: torch.Tensor) -> None:
             hidden[:rows].clone().requires_grad_(True),
             weight.detach().requires_grad_(True),
             target,
-            ignore_index=LABEL_IGNORE_INDEX,
-            lse_square_scale=0.0,
-            label_smoothing=0.0,
             reduction="sum",
-            softcap=None,
-            accum_dtype=None,
             return_token_accuracy=True,
-            return_predicted_tokens=False,
             chunk_mem_const=fused_loss_chunk_budget(rows, weight),
         )
     unit = torch.ones((), device=weight.device, dtype=torch.float32)
