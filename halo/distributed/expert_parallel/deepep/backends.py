@@ -312,6 +312,9 @@ class DeepEPBackend(ABC):
     SUPPORTS_SYNC_FREE: bool = False
     # Whether the dispatch can carry MXFP8 rows (``dispatch_forward(mxfp8=True)``).
     SUPPORTS_MXFP8_DISPATCH: bool = False
+    # What the last :meth:`ensure` agreed on: the capacity, which bounds a sync-free receive tighter than the arena's
+    # headroom does, whether every rank of the group dispatches the same tokens, and the call digest they all sent.
+    agreement: ForwardAgreement = ForwardAgreement(0, False, None)
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
@@ -335,7 +338,7 @@ class DeepEPBackend(ABC):
         self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest: Callable[[], int] | None = None
     ) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank; the forward's first
-        call agrees ``call_digest()`` too (:attr:`call_digest`), where the backend takes one."""
+        call agrees ``call_digest()`` too (:attr:`agreement`), where the backend takes one."""
 
     @abstractmethod
     def dispatch_forward(
@@ -352,21 +355,6 @@ class DeepEPBackend(ABC):
     def valid_receive_rows(self, handle) -> torch.Tensor:
         """The received row count of a sync-free dispatch, as a one-element int32 CUDA tensor."""
         raise NotImplementedError(f"{type(self).__name__} has no sync-free dispatch")
-
-    @property
-    def capacity_needed(self) -> int:
-        """The tokens per rank the last :meth:`ensure` agreed on, which bounds a sync-free receive."""
-        return 0
-
-    @property
-    def tokens_uniform(self) -> bool:
-        """Whether the last :meth:`ensure` found every rank of the group dispatching the same tokens."""
-        return False
-
-    @property
-    def call_digest(self) -> int | None:
-        """The call digest every rank of the group sent this forward, None where they differ."""
-        return None
 
     @abstractmethod
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle, under: Callable[[], None] | None = None):
@@ -424,11 +412,6 @@ class _ElasticBackend(DeepEPBackend):
         self._combine_num_sms = 0
         self._combine_grad_num_sms = 0
         self._dispatch_num_sms = 0
-        # This forward's agreement: the capacity, which bounds a sync-free receive tighter than the arena's headroom
-        # does, whether every rank of the group dispatches the same tokens, and the call digest they all sent.
-        self._capacity_needed = 0
-        self._tokens_uniform = False
-        self._call_digest: int | None = None
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
@@ -436,9 +419,10 @@ class _ElasticBackend(DeepEPBackend):
         self, num_tokens: int, num_topk: int, *, deterministic: bool, call_digest: Callable[[], int] | None = None
     ) -> None:
         d = self._d
-        needed, self._tokens_uniform, self._call_digest = self._resolve_capacity(num_tokens, num_topk, call_digest)
+        agreement = self._resolve_capacity(num_tokens, num_topk, call_digest)
+        needed = agreement.capacity
         reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
-        self._capacity_needed = needed
+        self.agreement = agreement
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
@@ -574,7 +558,7 @@ class _ElasticBackend(DeepEPBackend):
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
             # Every rank of the group passes the same value: the agreed capacity, or the arena's.
-            num_max_tokens_per_rank=self._capacity_needed if sync_free else self._arena.capacity,
+            num_max_tokens_per_rank=self.agreement.capacity if sync_free else self._arena.capacity,
             num_sms=self._dispatch_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             do_cpu_sync=not sync_free,
@@ -590,18 +574,6 @@ class _ElasticBackend(DeepEPBackend):
             # Widened at the wire width, as a bf16 receive lies, so the rows' consumers see one layout.
             recv_x = dequantize_rows(*recv_x, width=self._padded_hidden)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
-
-    @property
-    def capacity_needed(self) -> int:
-        return self._capacity_needed
-
-    @property
-    def tokens_uniform(self) -> bool:
-        return self._tokens_uniform
-
-    @property
-    def call_digest(self) -> int | None:
-        return self._call_digest
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         # Inclusive prefix sum over the source ranks: its last element is every row received.

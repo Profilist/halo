@@ -438,8 +438,7 @@ class DeepEPDispatcher:
         if EP_CAPACITY_DEDUP and agreed is not None and agreed[0] == key and agreed[1].buffer is self.backend.buffer:
             return agreed[1]
         self._ensure_buffer(num_tokens, num_topk, call_digest)
-        backend = self.backend
-        answer = AgreedDispatch(backend.buffer, backend.capacity_needed, backend.tokens_uniform, backend.call_digest)
+        answer = AgreedDispatch(self.backend.buffer, *self.backend.agreement)
         self._agreed = (key, answer)
         return answer
 
