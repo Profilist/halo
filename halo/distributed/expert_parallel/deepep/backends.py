@@ -338,13 +338,16 @@ class DeepEPBackend(ABC):
         call agrees ``call_digest()`` too (:attr:`call_digest`), where the backend takes one."""
 
     @abstractmethod
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free: bool = False, mxfp8: bool = False):
+    def dispatch_forward(
+        self, x, topk_idx, topk_weights, *, sync_free: bool = False, mxfp8: bool = False, keep_mxfp8: bool = False
+    ):
         """Dispatch → ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; ``recv_counts`` is the
         host-side (token, expert) slots per local expert, exact at DeepEP's default ``expert_alignment`` of 1. With
         ``sync_free`` the host waits for nothing: the receive is sized for the most every rank can send at this
         forward's agreed capacity, the rows past :meth:`valid_receive_rows` hold garbage, and ``recv_counts`` is
         None. With ``mxfp8`` (every rank of the group alike) the rows travel as MXFP8 and ``recv_x`` holds their bf16
-        values, laid out as a bf16 receive is."""
+        values, laid out as a bf16 receive is; ``keep_mxfp8`` asks a backend that can to keep them packed instead
+        (:meth:`DeepEPDispatcher.dispatch`), and any other ignores it."""
 
     def valid_receive_rows(self, handle) -> torch.Tensor:
         """The received row count of a sync-free dispatch, as a one-element int32 CUDA tensor."""
@@ -768,7 +771,7 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
-    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False):
+    def dispatch_forward(self, x, topk_idx, topk_weights, *, sync_free=False, mxfp8=False, keep_mxfp8=False):
         if sync_free or mxfp8:
             raise NotImplementedError("The legacy V1 buffer has no sync-free or MXFP8 dispatch")
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
