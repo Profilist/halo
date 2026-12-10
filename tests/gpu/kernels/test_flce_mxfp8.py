@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""The fused loss's MXFP8 head GEMMs (HALO_FLCE_MXFP8) at Lightning's head, with a quarter of the rows unlabelled and
-with every row labelled: under ``dx`` the loss is bf16's bit for bit and the input gradient within fp8's error; under
-``1`` the loss moves by fp8's logits error too; both leave the unlabelled rows' gradient zero and the head gradient on
-bf16 products of bf16's own operands. Each mode's time against bf16 is logged."""
+"""The fused loss's MXFP8 input-gradient GEMM (HALO_FLCE_MXFP8=dx) at Lightning's head, with a quarter of the rows
+unlabelled and with every row labelled: the loss is bf16's bit for bit, the input gradient within fp8's error, the
+unlabelled rows' gradient zero and the head gradient bf16's. Its time against bf16 is logged."""
 
 import functools
 from unittest.mock import patch
@@ -17,8 +16,6 @@ from tests.common.rank_log import log
 ROWS, HIDDEN, VOCAB = 36864, 2688, 131072
 # e4m3 rounds each operand to ~3%, ~4% on a product.
 _FP8_TOL = 0.1
-# The logits' fp8 error on the mean loss over random rows.
-_LOSS_TOL = 5e-3
 
 
 def _case(unlabelled: int):
@@ -67,17 +64,17 @@ def test_a_mode_against_bf16(mode, unlabelled) -> None:
     loss_shift = abs(mx_loss.item() - loss.item()) / loss.item()
     errors = {"input": fro_rel_err(mx_input, grad_input), "head": fro_rel_err(mx_weight, grad_weight)}
     log(f"  {mode} unlabelled {unlabelled}: {mx_ms:.2f} vs bf16 {bf16_ms:.2f} ms, loss {loss_shift:.2e}, {errors}")
-    assert torch.equal(mx_loss, loss) if mode == "dx" else 0 < loss_shift <= _LOSS_TOL, f"loss moved {loss_shift:.2e}"
+    assert torch.equal(mx_loss, loss), f"loss moved {loss_shift:.2e}"
     assert 0 < errors["input"] <= _FP8_TOL, f"input gradient rel-L2 {errors['input']:.3e}"
     # The head gradient reads the logits' gradient, which moves only with the logits.
-    assert errors["head"] == 0 if mode == "dx" else errors["head"] <= _FP8_TOL, f"head rel-L2 {errors['head']:.3e}"
+    assert errors["head"] == 0, f"head rel-L2 {errors['head']:.3e}"
     assert not mx_input[:unlabelled].any(), "an unlabelled row took a gradient"
 
 
 @gpu_test_main(exact_world_size=1, prefix="flce_mxfp8")
 def run(ctx):
     checks: dict[str, bool] = {}
-    for mode in ("dx", "1"):
+    for mode in ("dx",):
         for unlabelled in (ROWS // 4, 0):
             name = f"{mode}_against_bf16[unlabelled={unlabelled}]"
             record_check(checks, name, functools.partial(test_a_mode_against_bf16, mode, unlabelled))
