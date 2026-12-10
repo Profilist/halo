@@ -27,7 +27,7 @@ from halo.kernels.gpu_fallback import supports_gluon
 from halo.kernels.tma_descriptors import build_row_descriptor, shared_layout, tma_rows
 
 # The CTA barrier: ``thread_barrier`` in upstream Triton 3.6, ``barrier`` in the NVIDIA build of the Blackwell image.
-_cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
+cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
 # The MMA's M is the state (tensor memory's 128 lanes); a slice is 16 to 64 state rows. The chunk-and-group kernels,
 # whose shared buffers are sized for the same state and head widths, take the walk's layers.
@@ -90,7 +90,7 @@ def _walk_scale_partition(
         x = x_bufs.index(slot).reshape([CHUNK, slice_]).load(x_layout)
         xs.store((x.to(gl.float32) * scale[:, None]).to(x.dtype))
         fence_async_shared()
-        _cta_barrier()
+        cta_barrier()
         mbarrier.arrive(xs_ready.index(xslot))
 
 
@@ -145,7 +145,7 @@ def _state_partition(
         )
         mbarrier.wait(acc_ready.index(a), (c // ACCUMULATORS) & 1)
         running = running * gl.exp(last) + acc.index(a).load(state_layout)
-        _cta_barrier()
+        cta_barrier()
         mbarrier.arrive(acc_free.index(a))
         last = last_next
     gl.store(final_ptr + sequence * HEAD_DIM * STATE + offsets, running)
@@ -180,7 +180,7 @@ def _invalidate_walk_barriers(
     BUFFERS: gl.constexpr, SCALES: gl.constexpr, ACCUMULATORS: gl.constexpr,
 ):  # fmt: skip
     # No warp invalidates a barrier another may still be waiting on.
-    _cta_barrier()
+    cta_barrier()
     for i in gl.static_range(BUFFERS):
         mbarrier.invalidate(ready.index(i))
         mbarrier.invalidate(slot_free.index(i))
@@ -278,7 +278,7 @@ def _gradient_state_partition(
             entering = entering_next
         mbarrier.wait(acc_ready.index(a), (i // ACCUMULATORS) & 1)
         running = acc.index(a).load(state_layout) + decay * running
-        _cta_barrier()
+        cta_barrier()
         mbarrier.arrive(acc_free.index(a))
         last = last_next
     if HAS_DINITIAL:

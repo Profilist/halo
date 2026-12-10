@@ -12,8 +12,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import fence_async_shar
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from halo.kernels.gpu_fallback import supports_gluon
-
-_cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
+from halo.kernels.mamba2_state_walk import cta_barrier
 
 # torch's ``F.softplus`` threshold, above which it returns its input.
 SOFTPLUS_THRESHOLD = gl.constexpr(20.0)
@@ -115,7 +114,7 @@ def _time_step_kernel(
     totals_smem.store(gl.sum(half_totals, 1))
     # The within-block factors per head as rows of 32 floats, the TMA box's 128-byte swizzled rows.
     within = gl.allocate_shared_memory(gl.float32, [HEADS, CHUNK * GROUP // 32, 32], within_desc.layout)
-    _cta_barrier()
+    cta_barrier()
     totals = totals_smem.load(gl.SliceLayout(0, blocks_layout))[None, :, :]
     own = gl.arange(0, GROUPS, gl.SliceLayout(1, gl.SliceLayout(2, blocks_layout)))[:, None, None]
     other = gl.arange(0, GROUPS, gl.SliceLayout(0, gl.SliceLayout(2, blocks_layout)))[None, :, None]
@@ -156,7 +155,7 @@ def _time_step_kernel(
     segments = gl.where((source[None, :] <= target[:, None])[None, :, :, None], gl.exp(segments), 0.0)
     within.permute((1, 2, 0)).store(gl.reshape(segments, [CHUNK * GROUP // 32, 32, HEADS]))
     fence_async_shared()
-    _cta_barrier()
+    cta_barrier()
     row = (batch * heads + first_head).to(gl.int32)
     tma.async_copy_shared_to_global(within_desc, [row, chunk * (CHUNK * GROUP // 32), 0], within)
     tma.store_wait(0)
