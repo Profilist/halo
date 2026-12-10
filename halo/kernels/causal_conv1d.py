@@ -595,7 +595,7 @@ def causal_conv1d_forward(
 ) -> None:
     """Writes the conv of ``x [batch, length, channels]`` into ``out`` of its shape: both take any row stride with
     contiguous channels and batch rows that merge (``stride(0) == length * stride(1)``). ``weight [channels, width]``
-    and ``bias [channels]`` are fp32."""
+    and ``bias [channels]`` take any float dtype, read in fp32."""
     batch, length, channels = x.shape
     if _uses_gluon(x, out):
         blocks = triton.cdiv(channels, _GLUON_VEC * 32)
