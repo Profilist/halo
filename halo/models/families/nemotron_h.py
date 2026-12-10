@@ -109,8 +109,7 @@ def _projection_kernels_knob(name: str, default: str) -> LinearKernels | None:
 
 # MXFP8 operands for the Mamba mixers' in and out projections on forwards of at least HALO_MAMBA_MXFP8_MIN_TOKENS
 # tokens, in every Mamba layer but the first and last HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision
-# costs the most. The threshold is 8,192: on 8x B200 Lightning gained 2.4% at 8192x1 and 2.8% at 16384x1 with them on
-# (run2, Dec 10; the Dec 7 loss of 1.66% at 8192x1 came with the MXFP8 experts and dispatch on too).
+# costs the most. From 8,192 tokens they gain on 8x B200 (Lightning, 2.4% at 8192x1 and 2.8% at 16384x1).
 MAMBA_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_MAMBA_MXFP8_PROJECTIONS", "1")
 MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 8192)
 MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1)
@@ -827,7 +826,7 @@ def _mxfp8_products(module: nn.Module) -> tuple[tuple[nn.Linear, ...], ...]:
 
 def _takes_no_mxfp8_forward(module: nn.Module) -> bool:
     """Whether the run declares fewer tokens per forward than a Mamba mixer's or a shared expert's MXFP8 threshold, so
-    no forward of ``module`` takes its MXFP8 products (a Mamba mixer at every shape below 32k tokens)."""
+    no forward of ``module`` takes its MXFP8 products."""
     budget = forward_token_budget()
     if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
         return 0 < budget < MAMBA_MXFP8_MIN_TOKENS
