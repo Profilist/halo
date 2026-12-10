@@ -32,9 +32,8 @@ from halo.kernels.quack_if_rewrite import scope_quack_if_rewrite
 
 # quack activation names, by the activation Halo detects on the experts.
 EXPERT_FFN_ACTIVATIONS = ("relu_sq",)
-# On where it applies; 0 keeps torch's grouped GEMMs. On 8x B200 the Lightning reference row ran 1.017x on it at
-# 1024x1 (~380 rows per local expert), 1.015x at 2048x1, 1.029x at 4096x1, 1.031x at 8192x1, 1.052x at 16384x1 and
-# 1.087x at 8192x6 (~18k).
+# On where it applies; 0 keeps torch's grouped GEMMs. 1.015-1.087x on the Lightning row at 8x B200, rising with the
+# rows per local expert (~380 at 1024x1, ~18k at 8192x6).
 EXPERT_FFN_ENABLED = env_flag("HALO_EP_QUACK_EXPERT_FFN", True)
 # MXFP8 operands for the up projection, the down projection and the input gradient (the activation gradient and both
 # weight gradients stay bf16), where a layer receives at least EXPERT_FFN_MXFP8_MIN_ROWS rows per expert on average.
@@ -43,16 +42,18 @@ EXPERT_FFN_MXFP8 = env_flag("HALO_EP_QUACK_EXPERT_FFN_MXFP8", True)
 EXPERT_FFN_MXFP8_MIN_ROWS = env_non_negative_int("HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS", 4096)
 # Per GEMM, (tile N, whether TMA gathers the rows) on SM100/SM103 (B200, B300), every one on 256-row tiles of a 2-CTA
 # cluster: measured on one B200 at Lightning's shapes (16 local experts, 2688 -> 1856 -> 2688) over eight tiles of
-# quack's SM100 space, picked at ~18k rows per expert (49k tokens per GPU) and within 4% of the best at ~3k rows.
+# quack's SM100 space, picked at ~18k rows per expert (49k tokens per GPU) and within 4% of the best at ~3k rows. The
+# MXFP8 GEMMs take tile N 256, as block-scaled 2-CTA MMAs do.
 _SM100_TILES = {
     "up": (256, False),
     "down": (256, False),
     "dact": (256, True),
     "dgrad": (224, False),
     "wgrad": (192, False),
+    "mxfp8_up": (256, False),
+    "mxfp8_down": (256, False),
+    "mxfp8_dgrad": (256, False),
 }
-# Tile N of each MXFP8 GEMM on SM100/SM103, on 256-row tiles of a 2-CTA cluster (block-scaled 2-CTA MMAs take 256).
-_SM100_MXFP8_TILES = {"mxfp8_up": 256, "mxfp8_down": 256, "mxfp8_dgrad": 256}
 # Bytes allocated from the base of each B operand of a varlen-K weight-gradient GEMM, the one operand our calls load
 # through quack's ragged TMA view (gathered A takes cp.async): quack 0.6.4's partial-tile load of it reads up to
 # ~127.5 KiB from the base whatever the operand's size (quack#243), and faults where that runs into unmapped memory.
@@ -221,10 +222,7 @@ def _configs(device: torch.device) -> dict | None:
             device_capacity=10,
             use_tma_gather=tma_gather,
         )
-        for role, (tile_n, tma_gather) in {
-            **_SM100_TILES,
-            **{role: (tile_n, False) for role, tile_n in _SM100_MXFP8_TILES.items()},
-        }.items()
+        for role, (tile_n, tma_gather) in _SM100_TILES.items()
     }
 
 
