@@ -14,7 +14,7 @@ from transformers.activations import ACT2FN
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
-from halo.distributed.expert_parallel.deepep.settings import EP_BOUNDED_SYNC_FREE, EP_GATHER_AT_WIRE_WIDTH
+from halo.distributed.expert_parallel.deepep.settings import EP_GATHER_AT_WIRE_WIDTH
 from halo.env import env_flag
 from halo.fallbacks import record_fallback
 from halo.kernels.expert_gemm import expert_gemm
@@ -235,7 +235,7 @@ class EPExpertComputeMixin:
             with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
-                    warm_route_sort_kernels(top_k, self.experts_per_rank, device, bounded=EP_BOUNDED_SYNC_FREE)
+                    warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if self._quack_expert_ffn:
                     # On a GPU that cannot build its kernels every layer takes the torch path, warmed above.
@@ -330,7 +330,7 @@ class EPExpertComputeMixin:
                 )  # fmt: skip
             if family == 2 and grouped:
                 self._warm_expert_gemm(device, dtype, hidden)
-                warm_route_sort_kernels(top_k, self.experts_per_rank, device, bounded=EP_BOUNDED_SYNC_FREE)
+                warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                 warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
             if family == 2 and dispatched:
                 gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -579,15 +579,11 @@ class EPExpertComputeMixin:
         rows from ``valid_rows`` on unwritten, as DeepEP reads only the received rows. A layer its recompute plan
         keeps holds the up projection from the first pass, and the recompute, whose sort lays the rows out alike, skips
         that GEMM."""
-        max_slots = None
-        if EP_BOUNDED_SYNC_FREE and valid_rows is not None and self.ep_size > 2:
-            # Opt-in: 3x the balanced load, which a skewed routing overruns at the cost of the run.
-            max_slots = min(experts.numel(), 3 * self._expert_slots(experts, recv_counts, valid_rows))
         # Every reader of a padded sort's slots (the gathers of the up projection and the MXFP8 quantize, the varlen
         # GEMMs, the gather-reduce through inv_map, the weights' gradient through the slot positions) stops at
         # offs[-1], so the slots past it are left unwritten.
         sorted_token_idx, sorted_weights, _, offs, inv_map, _ = self._sort_routing(
-            experts, weights, recv_counts, valid_rows, max_slots=max_slots, zero_tail=False
+            experts, weights, recv_counts, valid_rows, zero_tail=False
         )
         output_unused = output_unused and self._supports_output_skip
         mxfp8 = self._runs_mxfp8(experts, recv_counts, valid_rows)
@@ -660,7 +656,6 @@ class EPExpertComputeMixin:
         recv_counts: tuple[int, ...] | None,
         valid_rows: torch.Tensor | None = None,
         *,
-        max_slots: int | None = None,
         zero_tail: bool = True,
     ) -> RoutingSort:
         """:func:`sort_routing_by_expert` over the local assignments, sized by the receive counts at ``ep_size > 1``
@@ -671,7 +666,7 @@ class EPExpertComputeMixin:
         scope = active_recompute_scope()
         if not (ROUTING_SORT_REPLAY and scope is not None and scope.is_reentrant):
             return sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts, valid_rows, max_slots=max_slots, zero_tail=zero_tail
+                experts, weights, self.experts_per_rank, counts, valid_rows, zero_tail=zero_tail
             )
         slot = scope.slot(self, "routing_sort")
         if scope.is_recompute:
@@ -683,11 +678,9 @@ class EPExpertComputeMixin:
             ):
                 return replay_routing_sort(slot["sort"], weights)
             return sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts, valid_rows, max_slots=max_slots, zero_tail=zero_tail
+                experts, weights, self.experts_per_rank, counts, valid_rows, zero_tail=zero_tail
             )
-        sort = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts, valid_rows, max_slots=max_slots, zero_tail=zero_tail
-        )
+        sort = sort_routing_by_expert(experts, weights, self.experts_per_rank, counts, valid_rows, zero_tail=zero_tail)
         slot.update(experts=experts, sort=sort._replace(sorted_weights=None))
         return sort
 

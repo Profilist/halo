@@ -105,11 +105,10 @@ def _scan_kernel(
     n_valid,
     E_PAD: tl.constexpr,
     CHUNK: tl.constexpr,
-    BOUNDED: tl.constexpr,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
-    # ok = the local slots number n_valid (or <= n_valid under BOUNDED), the host count that sized the outputs.
+    # ok = the local slots number n_valid, the host count that sized the outputs.
     e = tl.arange(0, E_PAD)
     totals = tl.zeros((E_PAD,), dtype=tl.int32)
     for b0 in range(0, n_blocks, CHUNK):
@@ -129,7 +128,7 @@ def _scan_kernel(
         tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
         running += tl.sum(h, axis=0)
     total = tl.sum(totals, axis=0)
-    tl.store(ok_ptr, (total <= n_valid if BOUNDED else total == n_valid).to(tl.int32))
+    tl.store(ok_ptr, (total == n_valid).to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
@@ -243,7 +242,6 @@ class _CountingSort(torch.autograd.Function):
         num_local_experts: int,
         counts: tuple[int, ...] | None,
         valid_rows: torch.Tensor | None,
-        max_slots: int | None = None,
         zero_tail: bool = True,
     ):
         n_rows, top_k = experts.shape
@@ -252,8 +250,7 @@ class _CountingSort(torch.autograd.Function):
         rows = _BLOCK_SLOTS // k_pad
         e_pad = triton.next_power_of_2(num_local_experts)
         n_blocks = triton.cdiv(n_rows, rows)
-        bounded = valid_rows is not None and max_slots is not None and max_slots < n_rows * top_k
-        n_valid = max_slots if bounded else (n_rows * top_k if counts is None else sum(counts))
+        n_valid = n_rows * top_k if counts is None else sum(counts)
         experts, weights = experts.contiguous(), weights.contiguous()
         hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
         shift = torch.empty_like(hist)
@@ -280,16 +277,10 @@ class _CountingSort(torch.autograd.Function):
             n_valid,
             E_PAD=e_pad,
             CHUNK=max(1, _SCAN_TILE // e_pad),
-            BOUNDED=bounded,
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-        if valid_rows is None or bounded:
-            msg = (
-                "Bounded sync-free slot cap exceeded by routing skew; set HALO_EP_BOUNDED_SYNC_FREE=0."
-                if bounded
-                else (NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-            )
-            torch._assert_async(ok, msg)
+        if valid_rows is None:
+            torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
         outputs = (dest, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)
         scalars = (n_rows, num_local_experts, n_valid)
         if _COUNTED_PLACE and e_pad <= _COUNTED_PLACE_MAX_EXPERTS:
@@ -322,12 +313,9 @@ def _counting_sort(
     num_local_experts: int,
     counts: tuple[int, ...] | None,
     valid_rows: torch.Tensor | None = None,
-    max_slots: int | None = None,
     zero_tail: bool = True,
 ) -> RoutingSort:
-    return RoutingSort(
-        *_CountingSort.apply(weights, experts, num_local_experts, counts, valid_rows, max_slots, zero_tail)
-    )
+    return RoutingSort(*_CountingSort.apply(weights, experts, num_local_experts, counts, valid_rows, zero_tail))
 
 
 def _argsort_routing(
@@ -400,14 +388,13 @@ def sort_routing_by_expert(
     counts: tuple[int, ...] | None,
     valid_rows: torch.Tensor | None = None,
     *,
-    max_slots: int | None = None,
     zero_tail: bool = True,
 ) -> RoutingSort:
     """Each local expert's slots in slot order, ids outside ``[0, num_local_experts)`` (DeepEP's ``-1``) dropped,
     ``offs`` the int32 group ends. ``counts[e]`` is the host-side slot count of expert ``e``, None when every id is
     local; a size that disagrees with the ids trips a device-side assert. ``valid_rows``, a one-element int32 tensor in
-    place of ``counts``, marks the rows from it on as padding: the outputs then hold every slot (or ``max_slots`` when
-    bounded), the local ones first, zeros after ``offs[-1]`` unless ``zero_tail=False``. On CUDA nothing is read back
+    place of ``counts``, marks the rows from it on as padding: the outputs then hold every slot, the local ones
+    first, zeros after ``offs[-1]`` unless ``zero_tail=False``. On CUDA nothing is read back
     and the kernels take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort
     picks kernels by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the
     pinned pool. Both paths return the same integers in the same order."""
@@ -416,7 +403,7 @@ def sort_routing_by_expert(
     if valid_rows is not None and counts is not None:
         raise ValueError("A device row count replaces the host counts")
     if experts.is_cuda:
-        return _counting_sort(experts, weights, num_local_experts, counts, valid_rows, max_slots, zero_tail)
+        return _counting_sort(experts, weights, num_local_experts, counts, valid_rows, zero_tail)
     return _argsort_routing(experts, weights, num_local_experts, counts, valid_rows)
 
 
@@ -445,9 +432,7 @@ def replay_routing_sort(sort: RoutingSort, weights: torch.Tensor) -> RoutingSort
     return sort._replace(sorted_weights=_ReplayedSortedWeights.apply(weights, sort.slot_positions, n_sorted))
 
 
-def warm_route_sort_kernels(
-    top_k: int, num_local_experts: int, device: torch.device, *, bounded: bool = False
-) -> None:
+def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
     """Sort one synthetic receive forward and backward with grad enabled, under host counts and under a device row
     count, and replay the second; one call each covers every receive size. The ids and weights carry the dtypes the expert compute is handed:
     int64 (DeepEP's ``topk_idx_t``, the routers' top-k) and fp32 (DeepEP's, and every family's routing casts to it)."""
@@ -460,9 +445,3 @@ def warm_route_sort_kernels(
     sort = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows)
     torch.autograd.grad(sort.sorted_weights.sum(), weights)
     torch.autograd.grad(replay_routing_sort(sort, weights).sorted_weights.sum(), weights)
-    if bounded:
-        # The bounded sort's scan (``max_slots`` below every slot): two rows bounded to one row's slots.
-        experts = torch.zeros((2, top_k), dtype=torch.long, device=device)
-        weights = torch.zeros((2, top_k), dtype=torch.float32, device=device, requires_grad=True)
-        sort = sort_routing_by_expert(experts, weights, num_local_experts, None, valid_rows, max_slots=top_k)
-        torch.autograd.grad(sort.sorted_weights.sum(), weights)

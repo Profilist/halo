@@ -60,10 +60,6 @@ if EP_SYNC_FREE_TOKENS is not None and EP_SYNC_FREE_TOKENS < 0:
     logger.warning(f"Ignoring HALO_EP_SYNC_FREE_TOKENS={EP_SYNC_FREE_TOKENS} (expected a non-negative integer).")
     EP_SYNC_FREE_TOKENS = None
 EP_SYNC_FREE_BUDGETS = (8192, 4096, 2048)
-# Opt-in: a sync-free sort sizes its slots for 3x the balanced load instead of every slot of the receive (ep_size times
-# it), and a routing that overruns that raises on the device (torch._assert_async), ending the run. Off by default, as
-# skew such as identical padding tokens routed to the same experts can overrun it.
-EP_BOUNDED_SYNC_FREE = env_flag("HALO_EP_BOUNDED_SYNC_FREE", False)
 # The block of an EP layer that dispatches sync-free replays its reentrant checkpoint as CUDA graphs, as the Mamba and
 # attention blocks do.
 EP_CHECKPOINT_GRAPHS = env_flag("HALO_EP_CHECKPOINT_GRAPHS", True)

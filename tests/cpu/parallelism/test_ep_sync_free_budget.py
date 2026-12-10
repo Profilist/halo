@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """The sync-free budget: unset, each EP layer takes the largest of ``EP_SYNC_FREE_BUDGETS`` whose worst-case buffers fit
 its device, above the smallest only on the quack expert FFN; set, ``HALO_EP_SYNC_FREE_TOKENS`` holds on every
-layer. The bounded slot sizing stays opt-in, and within the budget the shared expert stays on the current stream."""
+layer. Within the budget the shared expert stays on the current stream."""
 
 from __future__ import annotations
 
@@ -110,13 +110,11 @@ def test_a_layer_off_its_gpu_resolves_nothing():
     assert EPMoELayerBase._resolve_sync_free_budget(layer) is None
 
 
-def test_the_settings_leave_the_budget_unset_and_the_bound_off(monkeypatch):
+def test_the_settings_leave_the_budget_unset(monkeypatch):
     monkeypatch.delenv("HALO_EP_SYNC_FREE_TOKENS", raising=False)
-    monkeypatch.delenv("HALO_EP_BOUNDED_SYNC_FREE", raising=False)
     try:
         importlib.reload(settings_mod)
         assert settings_mod.EP_SYNC_FREE_TOKENS is None
-        assert settings_mod.EP_BOUNDED_SYNC_FREE is False
         monkeypatch.setenv("HALO_EP_SYNC_FREE_TOKENS", "2048")
         importlib.reload(settings_mod)
         assert settings_mod.EP_SYNC_FREE_TOKENS == 2048

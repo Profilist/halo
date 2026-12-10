@@ -2,7 +2,7 @@
 """A sync-free receive on the quack expert FFN: its sort's slots past ``offs[-1]`` left unwritten and its gather-reduce
 skipping the rows from ``valid_rows`` on give the zero-filled sort's output, input gradient, routing-weight gradient and
 expert weight gradients bit for bit on the received rows, with the unwritten memory poisoned (out-of-range indices, NaN
-weights), eagerly and inside a CUDA graph, on the worst-case slots and on the opt-in bounded ones."""
+weights), eagerly and inside a CUDA graph."""
 
 import torch
 
@@ -13,7 +13,7 @@ from tests.common.rank_log import log
 
 # Lightning at ep8: 16 local experts, hidden 2688, expert width 1856, top-6; a receive bound of 4096 rows (512 tokens
 # per rank) of which 2280 arrived.
-G, ROWS, VALID, H, M, K, EP = 16, 4096, 2280, 2688, 1856, 6, 8
+G, ROWS, VALID, H, M, K = 16, 4096, 2280, 2688, 1856, 6
 
 
 def _poison(n_slots: int, device: torch.device) -> None:
@@ -27,11 +27,11 @@ def _poison(n_slots: int, device: torch.device) -> None:
     del blocks  # stream-ordered: the next allocations of these sizes on this stream take these blocks back
 
 
-def _run(inputs, experts, valid_rows, grad_out, *, padded: bool, max_slots: int | None = None):
+def _run(inputs, experts, valid_rows, grad_out, *, padded: bool):
     """``(out, dx, dw, du, dd, slots)``: the zero-filled sort and ungated gather-reduce (``padded`` off) or the
     unwritten tail and gated gather-reduce."""
     x, weights, up_w, down_w = (t.detach().clone().requires_grad_(True) for t in inputs)
-    sort = sort_routing_by_expert(experts, weights, G, None, valid_rows, max_slots=max_slots, zero_tail=not padded)
+    sort = sort_routing_by_expert(experts, weights, G, None, valid_rows, zero_tail=not padded)
     out = expert_ffn(
         x,
         sort.sorted_weights,
@@ -79,9 +79,6 @@ def run(ctx):
     reference = _run(inputs, experts, valid_rows, grad_out, padded=False)
     _poison(ROWS * K, device)
     worst = _run(inputs, experts, valid_rows, grad_out, padded=True)
-    bound = 3 * (ROWS // EP) * K
-    _poison(bound, device)
-    bounded = _run(inputs, experts, valid_rows, grad_out, padded=True, max_slots=bound)
 
     side = torch.cuda.Stream(device=device)
     side.wait_stream(torch.cuda.current_stream(device))
@@ -97,7 +94,6 @@ def run(ctx):
 
     checks = {
         "worst_case_slots_bitwise": _matches("worst case", worst, reference) and worst[5] == ROWS * K,
-        "bounded_slots_bitwise": _matches("bounded", bounded, reference) and bounded[5] == bound,
         "graphed_bitwise": _matches("graphed", graphed, reference),
     }
     return {"checks": checks}
