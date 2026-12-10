@@ -523,6 +523,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_mamba_mxfp8_projections.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
+    "kernels/test_shared_expert_mxfp8.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900),
     "kernels/test_blocked_mxfp8.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600
     ),
@@ -3278,6 +3279,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/bench_ep_arena_headroom.py",
     "profiling/bench_ep_buffer_backends.py",
     "profiling/bench_ep_combine_weights.py",
+    "profiling/bench_shared_expert_mxfp8.py",
     "profiling/benchmark_attention_implementations.py",
     "profiling/benchmark_attention_scaling.py",
     "profiling/benchmark_collators.py",

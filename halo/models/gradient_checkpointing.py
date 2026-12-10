@@ -415,7 +415,9 @@ def plain_product(
     return linear(hidden_states) if kernels is None else kernels.product(hidden_states, linear.weight)
 
 
-def _projects_graph_only(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
+def projects_graph_only(linear: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Whether :func:`output_projection` computes no product for ``linear(hidden_states)`` here: a plain projection in
+    the recompute of a reentrant checkpoint."""
     return _in_reentrant_recompute() and is_plain_projection(linear, hidden_states)
 
 
@@ -427,14 +429,14 @@ def output_projection(
     output's graph and never its value, so a bias-free, hook-free ``nn.Linear`` there returns an unwritten tensor
     carrying its backward, and the product is not computed. ``kernels`` multiply a :func:`is_plain_projection`
     linear (the caller checks), both ways."""
-    if _projects_graph_only(linear, hidden_states):
+    if projects_graph_only(linear, hidden_states):
         input_grad = None if kernels is None else kernels.input_grad
         return _GraphOnlyLinear.apply(hidden_states, linear.weight, input_grad)
     return plain_product(linear, hidden_states, kernels)
 
 
 def _output_projection_forward(linear: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
-    if _projects_graph_only(linear, hidden_states):
+    if projects_graph_only(linear, hidden_states):
         return _GraphOnlyLinear.apply(hidden_states, linear.weight, None)
     return nn.Linear.forward(linear, hidden_states)
 

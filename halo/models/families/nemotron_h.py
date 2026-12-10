@@ -26,9 +26,11 @@ from halo.kernels.lowp.mxfp8_linear import (
     MXFP8_INPUT_GRAD_LINEAR,
     MXFP8_LINEAR,
     LinearKernels,
+    relu_squared_mxfp8_linear,
     supports_mxfp8_gemms,
     supports_mxfp8_linear,
     warm_mxfp8_linear,
+    warm_relu_squared_mxfp8_linear,
 )
 from halo.kernels.mamba2_mixer import (
     Mamba2Geometry,
@@ -56,6 +58,7 @@ from halo.models.gradient_checkpointing import (
     output_sum,
     patch_layer_forward,
     plain_product,
+    projects_graph_only,
     recompute_keep,
     replayed_projection,
 )
@@ -100,6 +103,12 @@ MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1
 MLP_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_MLP_MXFP8_PROJECTIONS", "0")
 ATTENTION_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_ATTENTION_MXFP8_PROJECTIONS", "0")
 DENSE_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_DENSE_MXFP8_MIN_TOKENS", 4096)
+# A MoE's shared expert under its own knob, which where set decides it in place of HALO_MLP_MXFP8_PROJECTIONS: on
+# forwards of at least HALO_SHARED_EXPERT_MXFP8_MIN_TOKENS tokens, off the model's first and last
+# HALO_SHARED_EXPERT_MXFP8_EDGE_LAYERS MoE layers.
+SHARED_EXPERT_MXFP8 = _projection_kernels_knob("HALO_SHARED_EXPERT_MXFP8", "0")
+SHARED_EXPERT_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_SHARED_EXPERT_MXFP8_MIN_TOKENS", 16384)
+SHARED_EXPERT_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_SHARED_EXPERT_MXFP8_EDGE_LAYERS", 1)
 # Attention's Q, K and V as one bf16 product over their stacked weights where they are not on MXFP8: K and V, 256
 # columns each at Lightning's two KV heads, fill few of the GPU's SMs alone, and their input gradients sum into Q's in
 # two more passes. Not bit for bit with three products, so off by default; 1 turns it on.
@@ -107,6 +116,9 @@ ATTENTION_FUSED_QKV = env_flag("HALO_ATTENTION_FUSED_QKV", False)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+
+# Holds an entry once a shared expert first multiplied on MXFP8 under HALO_SHARED_EXPERT_MXFP8, which logs it once.
+_shared_expert_mxfp8_logged: set[str] = set()
 
 
 class _RowLayout(NamedTuple):
@@ -445,25 +457,63 @@ def _mxfp8_kernels(
     return kernels if takes else None
 
 
+def _is_inner_layer(config, layer_idx: int | None, edge_layers: int) -> bool:
+    """Whether layer ``layer_idx`` sits off the model's first and last ``edge_layers`` layers of its own block type,
+    where low precision costs a hybrid most; False where the config lists no block types or the layer is unknown."""
+    types = getattr(config, "layers_block_type", None)
+    if types is None or layer_idx is None:
+        return False
+    positions = [index for index, block in enumerate(types) if block == types[layer_idx]]
+    return edge_layers <= positions.index(layer_idx) < len(positions) - edge_layers
+
+
 def _projection_kernels(mixer: nn.Module, hidden_states: torch.Tensor) -> LinearKernels | None:
     """:func:`_mxfp8_kernels` for both of ``mixer``'s projections under ``HALO_MAMBA_MXFP8_PROJECTIONS``, off the model's
     first and last ``HALO_MAMBA_MXFP8_EDGE_LAYERS`` Mamba layers."""
-    types, own = getattr(mixer.config, "layers_block_type", None), mixer.layer_idx
-    if MAMBA_MXFP8_PROJECTIONS is None or types is None or own is None:
+    if MAMBA_MXFP8_PROJECTIONS is None:
         return None
-    positions = [index for index, block in enumerate(types) if block == types[own]]
-    rank = positions.index(own)
-    if rank < MAMBA_MXFP8_EDGE_LAYERS or rank >= len(positions) - MAMBA_MXFP8_EDGE_LAYERS:
-        record_fallback(
-            "mxfp8-mamba-off:edge-layer",
-            "The first and last %d Mamba layers keep their projections bf16 (HALO_MAMBA_MXFP8_EDGE_LAYERS)",
-            MAMBA_MXFP8_EDGE_LAYERS,
-            expected=True,
-        )
+    if not _is_inner_layer(mixer.config, mixer.layer_idx, MAMBA_MXFP8_EDGE_LAYERS):
+        if getattr(mixer.config, "layers_block_type", None) is not None and mixer.layer_idx is not None:
+            record_fallback(
+                "mxfp8-mamba-off:edge-layer",
+                "The first and last %d Mamba layers keep their projections bf16 (HALO_MAMBA_MXFP8_EDGE_LAYERS)",
+                MAMBA_MXFP8_EDGE_LAYERS,
+                expected=True,
+            )
         return None
     return _mxfp8_kernels(
         MAMBA_MXFP8_PROJECTIONS, hidden_states, MAMBA_MXFP8_MIN_TOKENS, mixer.in_proj, mixer.out_proj
     )
+
+
+def _is_shared_expert(mlp: nn.Module) -> bool:
+    """Whether ``mlp`` is a MoE's shared expert: the layer index it latched (:func:`_patch_moe`) is a MoE block's."""
+    types, own = getattr(mlp.config, "layers_block_type", None), getattr(mlp, "layer_idx", None)
+    return types is not None and own is not None and types[own] == "moe"
+
+
+def _takes_shared_expert_knob(mlp: nn.Module) -> bool:
+    """Whether ``HALO_SHARED_EXPERT_MXFP8`` decides ``mlp`` in place of ``HALO_MLP_MXFP8_PROJECTIONS``: it is set and
+    ``mlp`` is a MoE's shared expert."""
+    return SHARED_EXPERT_MXFP8 is not None and _is_shared_expert(mlp)
+
+
+def _mlp_kernels(mlp: nn.Module, hidden_states: torch.Tensor) -> LinearKernels | None:
+    """:func:`_mxfp8_kernels` for both of ``mlp``'s projections: a MoE's shared expert's under
+    ``HALO_SHARED_EXPERT_MXFP8`` where set, off the model's first and last ``HALO_SHARED_EXPERT_MXFP8_EDGE_LAYERS`` MoE
+    layers; else under ``HALO_MLP_MXFP8_PROJECTIONS``."""
+    if _takes_shared_expert_knob(mlp):
+        if not _is_inner_layer(mlp.config, mlp.layer_idx, SHARED_EXPERT_MXFP8_EDGE_LAYERS):
+            return None
+        kernels = _mxfp8_kernels(
+            SHARED_EXPERT_MXFP8, hidden_states, SHARED_EXPERT_MXFP8_MIN_TOKENS, mlp.up_proj, mlp.down_proj
+        )
+        if kernels is not None and not _shared_expert_mxfp8_logged:
+            _shared_expert_mxfp8_logged.add("multiplied")
+            if is_global_main_process():
+                logger.info("A shared expert multiplies its projections on MXFP8 (HALO_SHARED_EXPERT_MXFP8).")
+        return kernels
+    return _mxfp8_kernels(MLP_MXFP8_PROJECTIONS, hidden_states, DENSE_MXFP8_MIN_TOKENS, mlp.up_proj, mlp.down_proj)
 
 
 def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -670,38 +720,62 @@ def _patch_block() -> None:
     patch_layer_forward(block_cls, unchecked_graphs_forward(forward))
 
 
+def _mlp_knob(mlp: nn.Module) -> LinearKernels | None:
+    """The kernels the knob deciding ``mlp`` selects, whatever its gates: ``HALO_SHARED_EXPERT_MXFP8``'s for a MoE's
+    shared expert where set, else ``HALO_MLP_MXFP8_PROJECTIONS``'s."""
+    return SHARED_EXPERT_MXFP8 if _takes_shared_expert_knob(mlp) else MLP_MXFP8_PROJECTIONS
+
+
 def _mxfp8_products(module: nn.Module) -> tuple[tuple[nn.Linear, ...], ...]:
     """The products ``module`` multiplies on MXFP8 under its knob, each a tuple of the projections whose weights it
     stacks; none with the knob off."""
     if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) and MAMBA_MXFP8_PROJECTIONS is not None:
         return (module.in_proj,), (module.out_proj,)
-    if isinstance(module, nemotron_modeling.NemotronHMLP) and MLP_MXFP8_PROJECTIONS is not None:
+    if isinstance(module, nemotron_modeling.NemotronHMLP) and _mlp_knob(module) is not None:
         return (module.up_proj,), (module.down_proj,)
     if isinstance(module, nemotron_modeling.NemotronHAttention) and ATTENTION_MXFP8_PROJECTIONS is not None:
         return (module.q_proj, module.k_proj, module.v_proj), (module.o_proj,)
     return ()
 
 
+def _takes_no_mxfp8_forward(module: nn.Module) -> bool:
+    """Whether the run declares fewer tokens per forward than a Mamba mixer's or a shared expert's MXFP8 threshold, so
+    no forward of ``module`` takes its MXFP8 products (a Mamba mixer at every shape below 32k tokens)."""
+    budget = forward_token_budget()
+    if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+        return 0 < budget < MAMBA_MXFP8_MIN_TOKENS
+    shared = isinstance(module, nemotron_modeling.NemotronHMLP) and _takes_shared_expert_knob(module)
+    return shared and 0 < budget < SHARED_EXPERT_MXFP8_MIN_TOKENS
+
+
 def warm_mxfp8_projections(model: nn.Module) -> None:
     """Compile and load what each CUDA Mamba mixer's, MLP's and attention's projections run on MXFP8 under their knobs
-    (:func:`warm_mxfp8_linear`), forward and backward, so no step does. Rank-local, no collective; a no-op with the
-    knobs off. A Mamba mixer's are skipped where the run declares fewer tokens per forward than
-    ``HALO_MAMBA_MXFP8_MIN_TOKENS``, as no forward of it then takes them (every shape below 32k tokens)."""
+    (:func:`warm_mxfp8_linear`), forward and backward, and a relu2 MLP's down projection with relu2 in its quantize
+    (:func:`warm_relu_squared_mxfp8_linear`), so no step does. Rank-local, no collective; a no-op with the knobs off. A
+    Mamba mixer's and a shared expert's are skipped where the run declares fewer tokens per forward than their
+    threshold, as no forward of them then takes them."""
     shapes: dict[torch.device, set[tuple[int, int]]] = {}
-    unreachable = 0 < forward_token_budget() < MAMBA_MXFP8_MIN_TOKENS
+    relu_squared_shapes: dict[torch.device, set[tuple[int, int]]] = {}
     for module in model.modules():
+        unreachable = _takes_no_mxfp8_forward(module)
         for linears in _mxfp8_products(module):
             weight = linears[0].weight
             # Read before the token skip, so a GPU without the GEMMs says so at load whatever the run's length.
             if not (weight.is_cuda and supports_mxfp8_gemms(weight.device)):
                 continue
-            if unreachable and isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            if unreachable:
                 continue
             if weight.dtype == torch.bfloat16:
                 rows = sum(linear.weight.shape[0] for linear in linears)
                 shapes.setdefault(weight.device, set()).add((rows, weight.shape[1]))
+        if not unreachable and _fuses_relu_squared(module):
+            weight = module.down_proj.weight
+            if weight.is_cuda and weight.dtype == torch.bfloat16:
+                relu_squared_shapes.setdefault(weight.device, set()).add(tuple(weight.shape))
     for device, device_shapes in shapes.items():
         warm_mxfp8_linear(device, device_shapes)
+    for device, device_shapes in relu_squared_shapes.items():
+        warm_relu_squared_mxfp8_linear(device, device_shapes)
 
 
 def warm_block_norm_kernels(model: nn.Module) -> None:
@@ -739,6 +813,16 @@ def _takes_relu_squared_kernel(mlp: nn.Module, hidden: torch.Tensor) -> bool:
     )
 
 
+def _fuses_relu_squared(module: nn.Module) -> bool:
+    """Whether a relu2 MLP's down projection, multiplied on MXFP8 under its knob, takes relu2 into its row quantize."""
+    return (
+        isinstance(module, nemotron_modeling.NemotronHMLP)
+        and _mlp_knob(module) is MXFP8_LINEAR
+        and _is_relu_squared_mlp(module)
+        and uses_mlp_relu_squared_kernel()
+    )
+
+
 def _patch_mlp() -> None:
     """The MLP's relu2 (a block's own and a MoE's shared expert) in one kernel each way with torch's bits, where the eager
     form launches two forward and three backward kernels over the ``[tokens, intermediate]`` plane, and its up
@@ -750,13 +834,18 @@ def _patch_mlp() -> None:
     def __init__(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         self._relu_squared = is_relu_squared_activation(self.act_fn)
+        # A block's own MLP gets its layer index from the block; a MoE's shared expert from the MoE (_patch_moe).
+        self.layer_idx = kwargs.get("layer_idx")
 
     @functools.wraps(mlp_cls.forward)
     def forward(self, x):
-        kernels = _mxfp8_kernels(MLP_MXFP8_PROJECTIONS, x, DENSE_MXFP8_MIN_TOKENS, self.up_proj, self.down_proj)
+        kernels = _mlp_kernels(self, x)
         # Its own keep unit: the up projection saves less recompute a byte than the layer's other keeps.
         hidden = _kept_projection(forward, self.up_proj, x, unit="mlp_up_projection", kernels=kernels)
         if _takes_relu_squared_kernel(self, hidden):
+            if kernels is MXFP8_LINEAR and not projects_graph_only(self.down_proj, hidden):
+                # relu2 squared in the down product's row quantize, one pass over the up projection's output.
+                return relu_squared_mxfp8_linear(hidden, self.down_proj.weight)
             hidden = relu_squared(hidden.reshape(-1, hidden.shape[-1])).view(hidden.shape)
         else:
             hidden = self.act_fn(hidden)
@@ -764,6 +853,19 @@ def _patch_mlp() -> None:
 
     mlp_cls.__init__ = __init__
     patch_layer_forward(mlp_cls, forward)
+
+
+def _patch_moe() -> None:
+    """A MoE's shared expert latches the MoE block's layer index, which upstream hands the MoE alone."""
+    moe_cls = nemotron_modeling.NemotronHMoE
+    original_init = moe_cls.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, config, layer_idx=None):
+        original_init(self, config, layer_idx=layer_idx)
+        self.shared_experts.layer_idx = layer_idx
+
+    moe_cls.__init__ = __init__
 
 
 def _takes_fused_qkv(qkv: tuple[nn.Module, ...], hidden_states: torch.Tensor) -> bool:
@@ -996,6 +1098,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_gated_norm()
     _patch_output_projections()
     _patch_mlp()
+    _patch_moe()
     _patch_attention()
     _patch_block()
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
