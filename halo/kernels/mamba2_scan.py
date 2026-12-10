@@ -81,8 +81,8 @@ class SavedChunkScan(NamedTuple):
     """What the forward keeps for the backward, in fp32: the time steps, the sums of ``A·dt`` from each chunk's start
     through each step, the decay from past each step to the chunk's end (alone and times the step, as the chunk state
     scales its input), into each step from its mask block's start and out of it to the block's end ``[batch, heads,
-    padded]``, across whole blocks ``[batch, heads, chunks, blocks,
-    blocks]`` and within a block ``[batch, heads, padded, block]``; ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]``,
+    padded]``, across whole blocks ``[batch, heads, chunks, blocks, blocks]`` and within a block ``[batch, heads,
+    padded, block]``; ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]``,
     ``None`` where no backward reads it (a pass that discards its saved state, or one the fused backward follows),
     and the state entering each chunk ``[batch, chunks, heads, head_dim, state]``, in the inputs' dtype where the state
     walk computes it."""
@@ -265,9 +265,9 @@ def _time_step_fwd_kernel(
     BLOCK_H: tl.constexpr,
 ):
     """Each time step clamped and in fp32, zero past the sequence; the chunk's sum of ``A·dt`` through each step and the
-    decay past it to the chunk's end; and the factors of its decay mask in blocks of ``GROUP`` steps: the decay into each step from its block's
-    start and out of it to its block's end, across whole blocks ``[v, g)`` at ``(g, v)``, and within each block from
-    each member to each later one. Every sum adds increments directly (the ones past a step as the next step's summed
+    decay past it to the chunk's end; and the factors of its decay mask in blocks of ``GROUP`` steps: the decay into
+    each step from its block's start and out of it to its block's end, across whole blocks ``[v, g)`` at ``(g, v)``,
+    and within each block from each member to each later one. Every sum adds increments directly (the ones past a step as the next step's summed
     from the end), so no exponent is a difference of prefixes."""
     chunk, batch, head_block = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
     local = tl.arange(0, CHUNK)
@@ -1254,7 +1254,8 @@ def chunk_scan_forward(
     ``A_log`` where ``log_a``, ``D``, ``dt_bias`` and the entering state read in fp32). Returns the output, or ``output``
     itself when given, the fp32 final state and what the backward reads; ``discards_saved``, that no backward reads it,
     leaves out the ``C·Bᵀ`` only the backward would read. ``states``, a pass's on the same inputs, stand in for the
-    chunk states this pass would compute; raises where their shapes are not this scan's."""
+    chunk states this pass would compute, else ``time_states`` times computing them; raises where the shapes of
+    ``states`` are not this scan's."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
@@ -1290,8 +1291,6 @@ def chunk_scan_forward(
             )
         states, final = states
     else:
-        # ``time_states``: a recompute's timer around the chunk states it rebuilds (a keep's ``timed``), so a plan
-        # prices holding them by what computing them costs.
         with time_states() if time_states is not None else contextlib.nullcontext():
             if uses_state_walk(x, B):
                 states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
