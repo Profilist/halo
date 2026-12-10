@@ -257,13 +257,15 @@ def _unshard_with_layer(layer: nn.Module, split: list[nn.Module]) -> None:
     layer.register_forward_pre_hook(_pre_forward)
 
 
-def _unit_param_bytes(layer: nn.Module, left_out: "IdentityParamSet", split: list[nn.Module]) -> int:
-    """Bytes this rank's parameters of ``layer`` (a TP shard's local part) bring to its unit's group, in their storage
-    dtype: all but ``left_out`` and its ``split`` groups'."""
+def _unit_params(layer: nn.Module, left_out: "IdentityParamSet", split: list[nn.Module]) -> list[nn.Parameter]:
+    """The parameters of ``layer`` its unit's group takes: all but ``left_out`` and its ``split`` groups'."""
     in_split = IdentityParamSet(p for module in split for p in module.parameters())
-    return sum(
-        to_local(p).numel() * p.element_size() for p in layer.parameters() if p not in left_out and p not in in_split
-    )
+    return [p for p in layer.parameters() if p not in left_out and p not in in_split]
+
+
+def _unit_param_bytes(layer: nn.Module, left_out: "IdentityParamSet", split: list[nn.Module]) -> int:
+    """Bytes this rank's :func:`_unit_params` of ``layer`` (a TP shard's local part) hold, in their storage dtype."""
+    return sum(to_local(p).numel() * p.element_size() for p in _unit_params(layer, left_out, split))
 
 
 def _layer_units(
@@ -286,18 +288,10 @@ def _layer_units(
     unit_dtypes: set[torch.dtype] = set()
     for index, layer in enumerate(layers):
         width = min(layers_per_unit, 1 << (len(units) - 1)) if ramp and units else layers_per_unit
-        in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
-        dtypes = {
-            p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
-        }
+        dtypes = {p.dtype for p in _unit_params(layer, left_out[index], splits[index]) if p.requires_grad}
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
         fills_on_moe = (
-            moe is not None
-            and moe[index]
-            and index > 0
-            and not moe[index - 1]
-            and bool(units)
-            and len(units[-1]) + 1 == width
+            moe is not None and moe[index] and index > 0 and not moe[index - 1] and len(units[-1]) + 1 == width
         )
         if units and len(units[-1]) < width and len(unit_dtypes | dtypes) <= 1 and same_calls and not fills_on_moe:
             units[-1].append(index)
@@ -474,11 +468,11 @@ def apply_fsdp2_per_layer(
 ) -> int:
     """Apply FSDP2 per unit of consecutive decoder layers (:func:`layers_per_shard_group` of ``forward_tokens`` unless
     ``layers_per_unit`` is given), then to the backbone and the root; returns the group count. A decoder layer holding
-    one of ``moe_layers`` (the EP MoE layers) is an MoE block, which under :data:`MOE_UNITS` no unit ends on.
-    A layer mixing trainable dtypes first gets nested groups. Under ``HALO_VOCAB_PARALLEL_EMBED`` the input embedding
-    takes a group of its own, served vocab-parallel and never gathered. An MTP head is a unit of its own on either placement: it
-    runs past every trunk layer from the backbone's forward hook, and in a shared group a reshard frees the weights its
-    backward reads before the gradient reaches the hidden state that would re-gather them."""
+    one of ``moe_layers`` (the EP MoE layers) is an MoE block, which under :data:`MOE_UNITS` no unit ends on. A layer
+    mixing trainable dtypes first gets nested groups. Under ``HALO_VOCAB_PARALLEL_EMBED`` the input embedding takes a
+    group of its own, served vocab-parallel and never gathered. An MTP head is a unit of its own on either placement:
+    it runs past every trunk layer from the backbone's forward hook, and in a shared group a reshard frees the weights
+    its backward reads before the gradient reaches the hidden state that would re-gather them."""
     _warn_fp32_pins_cast_by_policy(model, mp_policy)
     underlying_model = backbone_with_layers(model) or model
 
@@ -520,12 +514,9 @@ def apply_fsdp2_per_layer(
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         if layers_per_unit is None:
-            width = len(trunk)
-            layer_bytes = max(
-                map(_unit_param_bytes, trunk, left_out[:width], splits[:width]),
-                default=0,
-            )
-            per_unit = layers_per_shard_group(reshard_after_forward, forward_tokens, layer_bytes, width)
+            # map stops at the trunk's end, short of an MTP head's entries.
+            layer_bytes = max(map(_unit_param_bytes, trunk, left_out, splits), default=0)
+            per_unit = layers_per_shard_group(reshard_after_forward, forward_tokens, layer_bytes, len(trunk))
         else:
             per_unit = layers_per_unit
         # Only a width the short-forward rule widened ramps; a given width is taken as it is.
