@@ -67,9 +67,10 @@ line of both starts with `REFERENCE_RESULT` and holds the same `batch_digests_sh
   paths.
 - MXFP8 engages only past its thresholds, so it moves the points from 4,096 tokens.
 - The recompute plan spends the memory left after step 2, so peak memory is above base at most points.
-- Not bit-identical to base: quack's GEMMs, the router's input gradient, the strict-sum Mamba backward, expert
-  placement, the vocab-parallel embedding's gradient, the clip norm and FSDP2's regrouped reductions round
-  differently, and MXFP8 more, inside the kit's loss checks.
+- Not bit-identical to base: quack's GEMMs, the router's input gradient, the recompute's output skip, the block
+  pre-norm kernel, the strict-sum Mamba backward, expert placement, the final MoE block's scored rows, the
+  vocab-parallel embedding's gradient, the clip norm and FSDP2's regrouped reductions round differently, and MXFP8
+  more, inside the kit's loss checks.
 - Dense models and other MoE families were not timed under the changed FSDP2 units and DeepEP settings.
 
 ## Acknowledgment
