@@ -46,6 +46,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # ``NemotronHBlock`` adds the MoE's output to its residual and returns the sum.
     _OUTPUT_IS_RESIDUAL_TERM = True
 
+    # The MoE is its block's whole mixer, so the last block's output reaches only the final norm and the head.
+    _FINAL_BLOCK_ROW_LOCAL = True
+
     # The Nemotron-H patches register ``NemotronHBlock`` graph-safe.
     _CHECKPOINT_GRAPHS = True
 

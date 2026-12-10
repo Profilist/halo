@@ -887,6 +887,12 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_shared_arena.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3"), timeout=1800
     ),
+    "parallelism/ep/test_ep_final_moe_scored_rows.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))),
+        timeout=900,
+        args_matrix=("--expert-path torch", "--expert-path quack"),
+    ),
     "parallelism/ep/test_ep_buffer_gc_safety.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe"), timeout=300
     ),
