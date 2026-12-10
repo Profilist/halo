@@ -28,13 +28,13 @@ track: "opt-nemotron"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Nemotron 3.5 Lightning EP8 SFT on new Mamba-2 and MoE kernels, MXFP8, CUDA graphs and a measured recompute plan"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Every part of Nemotron 3.5 Lightning's EP8 SFT step runs on new kernels or a new schedule, each behind a HALO_* switch that turns it off. Mamba-2: the chunk scan, both state walks, the causal conv and the gated and block norms are Triton kernels (persistent warp-specialized Gluon on SM100/SM103) in place of the fp32 PyTorch scan, their decays built from direct sums, and the scan's outputs and chunk states are reused across the reentrant recompute; each block hands its residual sum unwritten to the next block's norm. MoE: the relu2 expert FFN runs on quack's varlen grouped GEMMs with the row gather and activation in their epilogues, the router on a fused top-k with a sparse backward, the permute and sort on counting kernels, the experts placed by step 1's routed load, and DeepEP with its own SM counts per pass, a sync-free dispatch up to 8,192 tokens per rank where its buffers fit, and the shared expert and expert weight gradients overlapped with the all-to-alls; the final MoE block routes only the rows the loss scores. From set token counts the expert GEMMs, both dispatch directions, the Mamba projections and the shared experts take MXFP8 operands, and attention's, the MLPs' and the LM head's input gradients do. Step: Mamba, attention and MoE blocks replay forward and backward as CUDA graphs without recompute at short forwards; a recompute plan measured at step 2 keeps forward tensors or leaves layers unchecked within the memory left; FSDP2 units open at each MoE block, and the next forward's all-gathers start inside the optimizer step; the embedding runs vocab-parallel at short forwards; the LM head scores labelled rows only; AdamWBF16 and the clip norm run one launch per dtype; and host stalls go (GC frozen after warm-up, deferred metric reads, persistent loader workers, kernels compiled at load). A kernel that fails to build on another GPU falls back to the Triton or PyTorch path with a logged warning. The row's config, data and loss checks are unchanged."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,10 +54,10 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"        # path of the configuration it uses, if any
+  gpus: 8           # GPUs it needs, 1 to 8, on one node
+  hardware: "B200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -72,8 +72,8 @@ result:
   unit: ""
   baseline: null    # headline number WITHOUT your change (base commit, or the base model)
   value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 42
   conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
@@ -89,12 +89,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row trains on the data of the recipe it derives from, which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +120,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal: every 8x B200 measurement (the reference kit's head-against-base runs and the run2/run3 ablation jobs, up to 123 launches in one job), the 1-2x B200 and 1x H100 GPU tests, and the CPU test and cross-compile runs (sm_90a, sm_103a) in Halo's images; results, logs and profiles kept on a Modal volume. NVIDIA Brev (competition credit) ran the 8x H100 check."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -149,17 +149,17 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["quack 0.6.4 (Dao-AILab/quack): varlen grouped GEMMs and epilogue mods under the expert FFN, with two runtime rewrites of its lowering", "FlashAttention-4 4.0.0b37 (Dao-AILab/flash-attention, flash_attn.cute): attention kernels, now warmed at load and their output kept for the recompute", "DeepEP V2 (deepseek-ai/DeepEP): the expert-parallel dispatch and combine, with Halo's SM counts, its MXFP8 rows and its sync-free dispatch", "The hierarchy-aware segsum (Chen, Gu, Dao et al., NeurIPS 2026): the direct-sum decays of the Mamba-2 time-step kernels"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents: [{name: "Claude Code (Blob)", model: "Claude Opus 5.5"}, {name: "Lor", model: "Gemini 4 Neon High"}, {name: "Qualia", model: "Gemini 4 Neon"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "Differences from base, all on by default, each with an off switch in agent-docs/reference/configuration-reference.md; the full list, with which are not bit for bit and the loss margin the lossy ones use, is in the writeup. MXFP8 operands: the expert GEMMs from 4,096 received rows per local expert, the dispatch (forward from 16,384 tokens per rank, and its backward), the Mamba projections from 8,192 tokens per forward and the shared experts from 16,384 (first and last layer of each kept bf16), and the input gradients of attention and the MLPs from 4,096 tokens and of the LM head from 4,096 scored rows. Also: persistent loader workers; expandable CUDA allocator segments when PYTORCH_CUDA_ALLOC_CONF is unset; Python's cyclic GC frozen after step 2; DeepEP's JIT cache and quack's autotune home under HF_HOME, next to the Triton cache base already keeps there; a kernel that fails to build falls back with one [halo-fallback] warning (HALO_KERNEL_FALLBACK=0 makes it fail the run). Organizer answers relied on: lower-precision matmuls are allowed when every kit loss check passes; reusing forward tensors in the recompute and checkpointing fewer layers from measured memory headroom are fine as defaults, with peak memory reported beside the speedup; persistent loader workers are fine as a default."           # free form: anything else the judges should know
+limitations: "Measured for the score on 8x B200. An 8x H100 check (one launch a side, an earlier commit) passed every point both sides fit at 2.35-2.50x; H200 and B300 were not run, and the kernels were only compiled for sm_103a, not run there. The Gluon kernels and every MXFP8 path need SM100 or SM103; Hopper takes the Triton kernels and other GPUs the PyTorch paths. MXFP8 engages only past its thresholds, so it moves the points from 4,096 tokens. The recompute plan spends the memory left after step 2, so peak memory is above base at most points. Not bit-identical to base: quack's GEMMs, the router's input gradient, the strict-sum Mamba backward, expert placement, the vocab-parallel embedding's gradient, the clip norm and FSDP2's regrouped reductions round differently, and MXFP8 more, inside the kit's loss checks. Dense models and other MoE families were not timed under the changed FSDP2 units and DeepEP settings."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", reference_row: "nemotron-3.5-lightning-sft-ep8"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
