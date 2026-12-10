@@ -395,6 +395,34 @@ class _CallKey:
     parameters: tuple
 
 
+def _tokens(hidden: torch.Tensor) -> int:
+    """Tokens per forward of a ``[..., hidden]`` state."""
+    return hidden.numel() // max(hidden.shape[-1], 1)
+
+
+def _hidden_key(hidden: torch.Tensor) -> tuple:
+    return tuple(hidden.shape), hidden.dtype, hidden.device, hidden.requires_grad
+
+
+def _parameter_key(parameters: list[torch.Tensor]) -> tuple:
+    return tuple((tuple(parameter.shape), parameter.dtype, parameter.requires_grad) for parameter in parameters)
+
+
+def _keyword_key(keywords: dict) -> tuple[tuple, list[tuple[tuple[str, ...], torch.Tensor]]]:
+    """Each keyword's value, or for a tensor its geometry and which distinct tensor it is; and each distinct tensor
+    with the names it is passed as."""
+    distinct: dict[int, tuple[list[str], torch.Tensor]] = {}
+    key = []
+    for name, value in keywords.items():
+        if isinstance(value, torch.Tensor):
+            names, _ = distinct.setdefault(id(value), ([], value))
+            names.append(name)
+            key.append((name, tuple(value.shape), value.dtype, list(distinct).index(id(value))))
+        else:
+            key.append((name, value))
+    return tuple(key), [(tuple(names), tensor) for names, tensor in distinct.values()]
+
+
 @dataclass
 class _Call:
     function: functools.partial
@@ -457,9 +485,7 @@ class _CapturedLayer:
         self.pinned = [
             index for index, parameter in enumerate(call.parameters) if id(parameter) in layer_pinned | registered
         ]
-        # Each pinned parameter, and where its storage was at capture: a replay reads it there.
-        self.pinned_sources = [call.parameters[index] for index in self.pinned]
-        self.pinned_storage = [call.parameters[index].data_ptr() for index in self.pinned]
+        # Each pinned parameter's slot, the parameter, and where its storage was at capture: a replay reads it there.
         self.pinned_checks = [
             (slots[index][0], slots[index][1], call.parameters[index], call.parameters[index].data_ptr())
             for index in self.pinned
@@ -687,8 +713,8 @@ class _CapturedLayer:
     def reads_parameters_of(self, call: _Call) -> bool:
         """Whether the pinned parameters the graphs read in place are still the call's, where they were at capture."""
         return all(
-            call.parameters[index] is source and call.parameters[index].data_ptr() == storage
-            for index, source, storage in zip(self.pinned, self.pinned_sources, self.pinned_storage, strict=True)
+            call.parameters[index] is source and source.data_ptr() == storage
+            for index, (_, _, source, storage) in zip(self.pinned, self.pinned_checks, strict=True)
         )
 
     def reads_live_parameters(self) -> bool:
@@ -806,7 +832,7 @@ class _LayerGraphs:
         self.baked: tuple | None = None
         self.prepared: tuple | None = None
         self.replayable = False
-        self._cached_digest: tuple[tuple, bool, int] | None = None
+        self._cached_digest: tuple[_CallKey, bool, int] | None = None
 
     def _fast_call(self, function: Callable, args: tuple, kwargs: dict, limit: int) -> _Call | None:
         """Under ``HALO_GRAPH_ZERO_COPY``, the call of a live, idle capture taken without :meth:`call`'s walk of the
@@ -829,37 +855,29 @@ class _LayerGraphs:
         if (
             not isinstance(hidden, torch.Tensor)
             or not hidden.is_cuda
-            or hidden.numel() // max(hidden.shape[-1], 1) > limit
-            or (tuple(hidden.shape), hidden.dtype, hidden.device, hidden.requires_grad) != captured.key.hidden
+            or _tokens(hidden) > limit
+            or _hidden_key(hidden) != captured.key.hidden
             or not isinstance(function, functools.partial)
             or function.args != (self.layer(),)
             or self.modules is None
             or _submodule_refusal(self.layer(), self.modules) is not None
             or torch.is_autocast_enabled(hidden.device.type)
             or not captured.reads_live_parameters()
-            or len(function.keywords) != len(captured.key.keywords)
         ):
             return None
-        distinct: dict[int, tuple[list[str], torch.Tensor]] = {}
-        for (name, value), expected in zip(function.keywords.items(), captured.key.keywords, strict=True):
-            if isinstance(value, torch.Tensor):
-                names, _ = distinct.setdefault(id(value), ([], value))
-                names.append(name)
-                key = (name, tuple(value.shape), value.dtype, list(distinct).index(id(value)))
-                if value.device != hidden.device or key != expected:
-                    return None
-            elif expected != (name, value):
-                return None
+        keyword_key, keyword_tensors = _keyword_key(function.keywords)
+        if keyword_key != captured.key.keywords or any(
+            tensor.device != hidden.device for _, tensor in keyword_tensors
+        ):
+            return None
         if _registration(self.layer())[1](self.layer(), function.keywords) is not None:
             return None
         parameters = [module._parameters[name] for module, name in self.slots]
         if (
             any(type(parameter) not in (nn.Parameter, torch.Tensor) for parameter in parameters)
-            or tuple((tuple(parameter.shape), parameter.dtype, parameter.requires_grad) for parameter in parameters)
-            != captured.key.parameters
+            or _parameter_key(parameters) != captured.key.parameters
         ):
             return None
-        keyword_tensors = [(tuple(names), tensor) for names, tensor in distinct.values()]
         return _Call(function, hidden, keyword_tensors, parameters, captured.key)
 
     def call(self, function: Callable, args: tuple, kwargs: dict, limit: int) -> _Call | None:
@@ -883,22 +901,9 @@ class _LayerGraphs:
                 _log_refusal(layer, reason, expected=True)
             return None
         hidden = args[0]
-        distinct: dict[int, tuple[list[str], torch.Tensor]] = {}
-        keyword_key = []
-        for name, value in function.keywords.items():
-            if isinstance(value, torch.Tensor):
-                names, _ = distinct.setdefault(id(value), ([], value))
-                names.append(name)
-                keyword_key.append((name, tuple(value.shape), value.dtype, list(distinct).index(id(value))))
-            else:
-                keyword_key.append((name, value))
+        keyword_key, keyword_tensors = _keyword_key(function.keywords)
         parameters = [module._parameters[name] for module, name in self.slots]
-        key = _CallKey(
-            (tuple(hidden.shape), hidden.dtype, hidden.device, hidden.requires_grad),
-            tuple(keyword_key),
-            tuple((tuple(parameter.shape), parameter.dtype, parameter.requires_grad) for parameter in parameters),
-        )
-        keyword_tensors = [(tuple(names), tensor) for names, tensor in distinct.values()]
+        key = _CallKey(_hidden_key(hidden), keyword_key, _parameter_key(parameters))
         call = _Call(function, hidden, keyword_tensors, parameters, key)
         captured = self.captured
         if (
@@ -927,7 +932,7 @@ class _LayerGraphs:
         hidden = args[0]
         if not hidden.is_cuda:
             return ""
-        tokens = hidden.numel() // max(hidden.shape[-1], 1)
+        tokens = _tokens(hidden)
         if tokens > limit:
             record_fallback(
                 f"graph-eager:{type(layer).__name__}:over-token-limit",
@@ -976,7 +981,7 @@ class _LayerGraphs:
         # refused layer sends no digest: it runs eagerly on every rank, where its own digest would differ from the
         # forward's first graphed layer's.
         digest = None if self.refused else functools.cache(lambda: self._call_digest(call(), hidden, keywords))
-        self.prepared, self.replayable = self.hooks.prepare(hidden.numel() // max(hidden.shape[-1], 1), digest)
+        self.prepared, self.replayable = self.hooks.prepare(_tokens(hidden), digest)
         if self.captured is not None and not _same_key(self.baked, self.prepared):
             self.captured, self.refused = None, True
             _log_refusal(
@@ -996,21 +1001,46 @@ class _LayerGraphs:
             and call is not None
             and (captured.pending or not captured.reads_parameters_of(call) or captured.shares_live_buffer(call))
         )
-        if (
-            GRAPH_ZERO_COPY
-            and call is not None
-            and captured is not None
-            and call.key == captured.key
-            and self._cached_digest is not None
-            and self._cached_digest[0] == (call.key.hidden, call.key.keywords, call.key.parameters)
-            and self._cached_digest[1] == busy
-        ):
+        cacheable = GRAPH_ZERO_COPY and call is not None and captured is not None and call.key == captured.key
+        if cacheable and self._cached_digest is not None and self._cached_digest[:2] == (call.key, busy):
             return self._cached_digest[2]
         parameters = None if call is None else call.key.parameters
         digest = _stable_digest((call_geometry_digest(hidden, keywords), call is None, parameters, busy))
-        if GRAPH_ZERO_COPY and call is not None and captured is not None and call.key == captured.key:
-            self._cached_digest = ((call.key.hidden, call.key.keywords, call.key.parameters), busy, digest)
+        if cacheable:
+            self._cached_digest = (call.key, busy, digest)
         return digest
+
+    @staticmethod
+    def _replay(layer: nn.Module, captured: _CapturedLayer, call: _Call) -> torch.Tensor | None:
+        """The live capture's replay of ``call``, or ``None``, logged, where the call must run eagerly."""
+        if (
+            captured.key == call.key
+            and not captured.pending
+            and captured.reads_parameters_of(call)
+            and not captured.shares_live_buffer(call)
+        ):
+            return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
+        if captured.pending:
+            _log_refusal(layer, "a second forward before the first's backward", expected=False, slug="second-forward")
+        elif captured.shares_live_buffer(call):
+            _log_refusal(
+                layer,
+                "a replay would overwrite a zero-copy buffer another forward in flight still reads",
+                expected=False,
+                slug="zero-copy-busy",
+            )
+        elif captured.key != call.key:
+            _log_refusal(
+                layer,
+                f"a call off the captured shapes (hidden state {list(call.hidden.shape)})",
+                expected=True,
+                slug="shape-change",
+            )
+        else:
+            _log_refusal(
+                layer, "a parameter it reads in place was replaced or moved", expected=False, slug="parameter-replaced"
+            )
+        return None
 
     def run_collective(self, call: _Call | None, hooks: CollectiveGraphHooks, eager: Callable[[], torch.Tensor]):
         """:meth:`run` for a layer running collectives, on a call every rank may replay (a call none may, with no grad
@@ -1023,38 +1053,8 @@ class _LayerGraphs:
         self.calls += 1
         captured = self._live_capture(layer)
         if captured is not None:
-            if call is None:
-                return eager()
-            if (
-                captured.key == call.key
-                and not captured.pending
-                and captured.reads_parameters_of(call)
-                and not captured.shares_live_buffer(call)
-            ):
-                return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
-            if captured.pending:
-                _log_refusal(
-                    layer, "a second forward before the first's backward", expected=False, slug="second-forward"
-                )
-            elif captured.shares_live_buffer(call):
-                _log_refusal(
-                    layer,
-                    "a replay would overwrite a zero-copy buffer another forward in flight still reads",
-                    expected=False,
-                    slug="zero-copy-busy",
-                )
-            elif captured.key != call.key:
-                _log_refusal(
-                    layer,
-                    f"a call off the captured shapes (hidden state {list(call.hidden.shape)})",
-                    expected=True,
-                    slug="shape-change",
-                )
-            else:
-                _log_refusal(
-                    layer, "a parameter it reads in place was replaced", expected=False, slug="parameter-replaced"
-                )
-            return eager()
+            replayed = None if call is None else self._replay(layer, captured, call)
+            return eager() if replayed is None else replayed
         if self.refused or self.calls > CAPTURE_CALL:
             return eager()
         if self.calls < CAPTURE_CALL:
@@ -1087,38 +1087,9 @@ class _LayerGraphs:
         layer = self.layer()
         captured = self._live_capture(layer)
         if captured is not None:
-            if (
-                captured.key == call.key
-                and not captured.pending
-                and captured.reads_parameters_of(call)
-                and not captured.shares_live_buffer(call)
-            ):
-                return _GraphedCheckpoint.apply(captured, call, call.hidden, *call.parameters)
-            if captured.pending:
-                _log_refusal(
-                    layer, "a second forward before the first's backward", expected=False, slug="second-forward"
-                )
-            elif captured.shares_live_buffer(call):
-                _log_refusal(
-                    layer,
-                    "a replay would overwrite a zero-copy buffer another forward in flight still reads",
-                    expected=False,
-                    slug="zero-copy-busy",
-                )
-            elif captured.key != call.key:
-                _log_refusal(
-                    layer,
-                    f"a call off the captured shapes (hidden state {list(call.hidden.shape)})",
-                    expected=True,
-                    slug="shape-change",
-                )
-            else:
-                _log_refusal(
-                    layer,
-                    "a parameter it reads in place was replaced or moved",
-                    expected=False,
-                    slug="parameter-replaced",
-                )
+            replayed = self._replay(layer, captured, call)
+            if replayed is not None:
+                return replayed
         elif self.calls == 1 and capture_at > 1:
             self.first_key = call.key
         elif self.calls == capture_at and (capture_at == 1 or call.key == self.first_key):
@@ -1157,12 +1128,7 @@ class _LayerGraphs:
         unchecked: the recompute plan checkpointed it again to free its activations, which the capture holds, so the
         capture goes and the layer runs its checkpoint from now on."""
         captured = self.captured
-        if (
-            captured is None
-            or captured.recomputes
-            or not torch.is_grad_enabled()
-            or hidden.numel() // max(hidden.shape[-1], 1) <= graph_tokens()
-        ):
+        if captured is None or captured.recomputes or not torch.is_grad_enabled() or _tokens(hidden) <= graph_tokens():
             return
         self.captured, self.refused = None, True
         _log_refusal(
