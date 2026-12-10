@@ -39,7 +39,7 @@ def _row_sum_kernel(
     tl.store(out_ptr + rows[:, None] * width + cols[None, :], total, mask=mask)
 
 
-def _as_rows(t: torch.Tensor) -> torch.Tensor | None:
+def unit_rows(t: torch.Tensor) -> torch.Tensor | None:
     """``t`` as a ``[rows, width]`` view with unit-strided columns, None where its leading axes do not merge."""
     if t.dim() == 0 or t.stride(-1) != 1:
         return None
@@ -65,7 +65,7 @@ def uses_row_sum(first: torch.Tensor, second: torch.Tensor, residual: torch.Tens
         and first.dtype in _DTYPES
         and first.numel() > 0
         and (residual is not None or not (first.is_contiguous() and second.is_contiguous()))
-        and all(_as_rows(t) is not None for t in terms)
+        and all(unit_rows(t) is not None for t in terms)
         and _is_measured_gpu(first.device)
     )
 
@@ -73,8 +73,8 @@ def uses_row_sum(first: torch.Tensor, second: torch.Tensor, residual: torch.Tens
 class _RowSum(torch.autograd.Function):
     @staticmethod
     def forward(ctx, first: torch.Tensor, second: torch.Tensor, residual: torch.Tensor | None) -> torch.Tensor:
-        first_rows, second_rows = _as_rows(first), _as_rows(second)
-        residual_rows = second_rows if residual is None else _as_rows(residual)
+        first_rows, second_rows = unit_rows(first), unit_rows(second)
+        residual_rows = second_rows if residual is None else unit_rows(residual)
         n_rows, width = first_rows.shape
         out = torch.empty(first.shape, device=first.device, dtype=first.dtype)
         grid = (triton.cdiv(n_rows, _ROWS), triton.cdiv(width, _BLOCK))

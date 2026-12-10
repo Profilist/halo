@@ -5,6 +5,7 @@ accessors, which change no forward, are set at import."""
 
 import functools
 import logging
+import weakref
 from types import ModuleType
 from typing import NamedTuple
 
@@ -42,16 +43,26 @@ from halo.kernels.mamba2_scan import mamba2_chunk_scan, supports_triton_chunk_sc
 from halo.kernels.mamba2_state_walk import warm_state_walk
 from halo.kernels.moe_gate_scale import relu_squared, warm_relu_squared
 from halo.kernels.moe_topk_select import warm_topk_select
-from halo.kernels.residual_rms_norm import residual_rms_norm, supports_residual_rms_norm, warm_residual_rms_norm
+from halo.kernels.residual_rms_norm import (
+    add_residual_rms_norm,
+    residual_rms_norm,
+    supports_add_residual_rms_norm,
+    supports_residual_rms_norm,
+    warm_add_residual_rms_norm,
+    warm_residual_rms_norm,
+)
+from halo.log import warn_once
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.checkpoint_graphs import (
     CollectiveGraphHooks,
     graph_tokens,
+    may_replay_graphs,
     register_graph_safe_layer,
     unchecked_graphs_forward,
 )
 from halo.models.gradient_checkpointing import (
     active_recompute_scope,
+    in_backward_pass,
     install_output_projection,
     is_plain_projection,
     output_projection,
@@ -63,6 +74,7 @@ from halo.models.gradient_checkpointing import (
     replayed_projection,
 )
 from halo.models.kernel_warmups import forward_token_budget, register_kernel_warmup
+from halo.models.residual_handoff import hand_over, take_unwritten_sum, uses_fused_add_norm, write_sum
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -76,6 +88,11 @@ logger = logging.getLogger(__name__)
 # _RESIDUAL_NORM_GRAPH_MIN_TOKENS, below which torch's norm is too short to cost more.
 _RESIDUAL_NORM_MIN_TOKENS = 8192
 _RESIDUAL_NORM_GRAPH_MIN_TOKENS = 1024
+# The modules whose forward hooks only gather, cast or reshard a block's input and output, never reading their values:
+# a block's sum may pass them unwritten.
+_VALUE_BLIND_HOOK_MODULES = ("torch.distributed.fsdp", "halo.distributed.fsdp")
+# Warnings already logged in this process.
+_warned: set[str] = set()
 
 
 def _projection_kernels_knob(name: str, default: str) -> LinearKernels | None:
@@ -650,9 +667,9 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
-def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
-    """A long forward, or a graphed block's forward, through a hook-free norm whose weight the hidden state already
-    matches in dtype, so upstream's cast is a no-op."""
+def _norm_takes_kernel(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    """:func:`_takes_residual_norm` but for the weight's dtype, which a block whose FSDP2 unit is not gathered yet does
+    not hold."""
     tokens = hidden_states.numel() // hidden_states.shape[-1]
     graphed = (
         getattr(block, "_checkpoint_graphs", None) is not None
@@ -664,7 +681,14 @@ def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: 
         and uses_block_norm_kernel()
         and isinstance(block.norm, nemotron_modeling.NemotronHRMSNorm)
         and _hook_free(block.norm)
-        and supports_residual_rms_norm(hidden_states, block.norm.weight)
+    )
+
+
+def _takes_residual_norm(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    """A long forward, or a graphed block's forward, through a hook-free norm whose weight the hidden state already
+    matches in dtype, so upstream's cast is a no-op."""
+    return _norm_takes_kernel(block, hidden_states, kwargs) and supports_residual_rms_norm(
+        hidden_states, block.norm.weight
     )
 
 
@@ -675,16 +699,77 @@ def _sums_residual_in_mixer(block: nn.Module) -> bool:
     return supports is not None and supports()
 
 
+def _value_blind(hooks: dict) -> bool:
+    return all(getattr(hook, "__module__", "").startswith(_VALUE_BLIND_HOOK_MODULES) for hook in hooks.values())
+
+
+def _hands_off(block: nn.Module, hidden_states: torch.Tensor, kwargs: dict) -> bool:
+    """Whether ``block``'s forward passes its output sum unwritten to the next block (``HALO_FUSED_ADD_NORM``): a
+    training forward, not a recompute, both blocks running their forwards eagerly at this length (no graph copies the
+    sum in), no hook between them that could read it, and the next block's norm on the kernel whose fused variant
+    writes it (which re-checks its gathered weight, else writes the sum first)."""
+    following = getattr(block, "_next_block", None)
+    following = following() if following is not None else None
+    if following is None or not block.training or in_backward_pass() or not uses_fused_add_norm():
+        return False
+    tokens = hidden_states.numel() // hidden_states.shape[-1]
+    if may_replay_graphs(block, tokens) or may_replay_graphs(following, tokens):
+        return False
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or not (_value_blind(block._forward_hooks) and _value_blind(following._forward_pre_hooks))
+    ):
+        warn_once(
+            logger,
+            _warned,
+            "handoff-hooks",
+            "HALO_FUSED_ADD_NORM: a forward hook other than FSDP's sits "
+            "between two blocks, so their output sum is written and read back as without the knob.",
+        )
+        return False
+    return _norm_takes_kernel(following, hidden_states, kwargs)
+
+
+def _link_blocks(model: nn.Module) -> None:
+    """Each decoder block of ``model``'s forward knows the block after it, relinked when the layer list changes."""
+    layers = tuple(model.layers)
+    if getattr(model, "_linked_layers", None) == layers:
+        return
+    for index, block in enumerate(layers):
+        block._next_block = weakref.ref(layers[index + 1]) if index + 1 < len(layers) else None
+        block._follows_block = index > 0
+    model._linked_layers = layers
+
+
+def _patch_model_forward() -> None:
+    model_cls = nemotron_modeling.NemotronHModel
+    original_forward = model_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, *args, **kwargs):
+        if uses_fused_add_norm():
+            _link_blocks(self)
+        return original_forward(self, *args, **kwargs)
+
+    model_cls.forward = forward
+
+
 def _patch_block() -> None:
     """Each block's pre-norm on its kernel, which takes the residual's gradient into its own backward pass, and the
     residual add as an output sum: the block's output is its checkpoint's, so a reentrant recompute leaves it
-    unwritten. An EP MoE block's residual add joins its routed + shared sum on every forward."""
+    unwritten. An EP MoE block's residual add joins its routed + shared sum on every forward. Under
+    ``HALO_FUSED_ADD_NORM`` a block may hand that sum unwritten to the next block's norm, which writes it."""
     block_cls = nemotron_modeling.NemotronHBlock
     original_forward = block_cls.forward
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states, cache=None, attention_mask=None, position_ids=None, use_cache=False, **kwargs):
+        terms = take_unwritten_sum(hidden_states, first_block=not getattr(self, "_follows_block", False))
         residual_norm = _takes_residual_norm(self, hidden_states, kwargs)
+        if terms is not None and not (residual_norm and supports_add_residual_rms_norm(terms, self.norm.weight)):
+            write_sum(hidden_states, terms)
+            terms = None
         if not (residual_norm or _sums_residual_in_mixer(self)):
             return original_forward(
                 self,
@@ -695,11 +780,17 @@ def _patch_block() -> None:
                 use_cache=use_cache,
                 **kwargs,
             )
-        if residual_norm:
+        if terms is not None:
+            normed, residual = add_residual_rms_norm(
+                hidden_states, terms, self.norm.weight, self.norm.variance_epsilon
+            )
+        elif residual_norm:
             normed, residual = residual_rms_norm(hidden_states, self.norm.weight, self.norm.variance_epsilon)
         else:
             # Upstream's norm, as its forward runs it.
             residual, normed = hidden_states, self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
+        if cache is None and not use_cache and _hands_off(self, hidden_states, kwargs):
+            hand_over(residual)
         if self.block_type == "linear_attention":
             mixed = self.mixer(normed, cache=cache, attention_mask=attention_mask, **kwargs)
         elif self.block_type == "full_attention":
@@ -792,6 +883,8 @@ def warm_block_norm_kernels(model: nn.Module) -> None:
         for dtype in _compute_dtypes(weight_dtype):
             if dtype in (torch.bfloat16, torch.float16):
                 warm_residual_rms_norm(device, dtype, hidden)
+                if uses_fused_add_norm():
+                    warm_add_residual_rms_norm(device, dtype, hidden)
 
 
 def _is_relu_squared_mlp(mlp: nn.Module) -> bool:
@@ -1101,6 +1194,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_moe()
     _patch_attention()
     _patch_block()
+    _patch_model_forward()
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)

@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 """The block norm with its residual against an fp64 reference, output and the input's and weight's gradients, with
 both incoming gradients and with each alone, no further off than torch's fused rms_norm with autograd's residual sum;
-repeat calls bit-identical; an empty input passing through; the warm-up compiling every variant a step takes; and
+repeat calls bit-identical; an empty input passing through; the warm-up compiling every variant a step takes;
 Nemotron-H's patched block taking it on a long forward, to the gradients upstream's block gives under a scoped reentrant
-checkpoint."""
+checkpoint; and the fused norm of a handed-over sum (``HALO_FUSED_ADD_NORM``) bit for bit the sum and then the norm,
+alone and across a stack."""
 
 import functools
 from unittest.mock import patch
@@ -12,14 +13,26 @@ import torch
 import torch.nn.functional as F
 import triton
 from torch.utils.checkpoint import checkpoint
+from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from halo.kernels import residual_rms_norm as residual_norm_module
-from halo.kernels.residual_rms_norm import residual_rms_norm, warm_residual_rms_norm
+from halo.kernels.residual_rms_norm import (
+    add_residual_rms_norm,
+    residual_rms_norm,
+    warm_add_residual_rms_norm,
+    warm_residual_rms_norm,
+)
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
-from halo.models.gradient_checkpointing import scoped_checkpoint_func
+from halo.models.gradient_checkpointing import (
+    enable_scoped_gradient_checkpointing,
+    output_sum,
+    scoped_checkpoint_func,
+)
+from halo.models.residual_handoff import hand_over, take_unwritten_sum
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
@@ -176,6 +189,107 @@ def test_the_patched_block_takes_the_kernel(device) -> None:
         assert fro_rel_err(mine, theirs) < 1e-2, f"d{name} moved past the norm's rounding"
 
 
+def _sum_and_norm(terms, weight, dnormed, dresidual, *, fused: bool) -> list[torch.Tensor]:
+    """The sum, the norm and the terms' and weight's gradients, through ``output_sum`` handed over to the fused norm
+    or summed and then normed."""
+    leaves = [t.detach().requires_grad_(True) for t in terms]
+    weight = weight.detach().requires_grad_(True)
+    if fused:
+        hand_over(leaves[0])
+        total = output_sum(*leaves)
+        handed = take_unwritten_sum(total, first_block=True)
+        assert handed is not None, "the sum was not handed over"
+        normed, residual = add_residual_rms_norm(total, handed, weight, _EPS)
+    else:
+        total = output_sum(*leaves)
+        normed, residual = residual_rms_norm(total, weight, _EPS)
+    torch.autograd.backward([normed, residual], [dnormed, dresidual])
+    return [total.detach(), normed.detach(), weight.grad] + [leaf.grad for leaf in leaves]
+
+
+def _terms(device, rows: int, count: int, strided: bool, hidden: int = 2688) -> tuple[torch.Tensor, ...]:
+    generator = torch.Generator(device=device).manual_seed(_SEED + rows + count)
+    terms = [(3 * torch.randn(rows, hidden, generator=generator, device=device)).bfloat16() for _ in range(count)]
+    if strided:
+        # The EP combine's view of its transport buffer at DeepEP's wire width.
+        wide = torch.randn(rows, hidden + 128, generator=generator, device=device).bfloat16()
+        terms[1] = wide[:, :hidden]
+    return tuple(terms)
+
+
+def test_the_fused_add_keeps_the_sum_and_the_norm(device, rows, count, strided) -> None:
+    """The handed-over sum is written with output_sum's bits (torch's add, or the row-sum kernel for a strided term or
+    three) and normed to the bits the norm kernel gives on the written sum, every gradient alike."""
+    terms = _terms(device, rows, count, strided)
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    weight = (1.0 + 0.1 * torch.randn(2688, generator=generator, device=device)).bfloat16()
+    dnormed, dresidual = (torch.randn_like(terms[0]) for _ in range(2))
+    fused = _sum_and_norm(terms, weight, dnormed, dresidual, fused=True)
+    plain = _sum_and_norm(terms, weight, dnormed, dresidual, fused=False)
+    names = ["sum", "normed", "dweight"] + [f"dterm{index}" for index in range(count)]
+    for name, ours, theirs in zip(names, fused, plain, strict=True):
+        assert torch.equal(ours, theirs), name
+
+
+def test_the_fused_warm_up_covers_every_variant(device) -> None:
+    warm_add_residual_rms_norm(device, torch.bfloat16, 2688)
+    compiled = _compiled_kernels()
+    for rows in (5, 9000):
+        for count in (2, 3):
+            weight = torch.ones(2688, device=device, dtype=torch.bfloat16)
+            terms = _terms(device, rows, count, strided=True)
+            add_residual_rms_norm(torch.empty_like(terms[0]), terms, weight, _EPS)
+    assert _compiled_kernels() == compiled, "a step compiled a fused kernel the warm-up left out"
+
+
+def _stack_step(model, ids, knob: str) -> list[torch.Tensor]:
+    model.zero_grad(set_to_none=True)
+    with patch.dict("os.environ", {"HALO_FUSED_ADD_NORM": knob}):
+        output = model(input_ids=ids, labels=ids, use_cache=False)
+        output.loss.backward()
+    return [output.logits.detach()] + [p.grad for p in model.parameters()]
+
+
+def _gap(a: torch.Tensor | None, b: torch.Tensor | None) -> float:
+    return 0.0 if a is None and b is None else (a.float() - b.float()).abs().max().item()
+
+
+def test_the_handoff_keeps_a_stacks_bits(device) -> None:
+    """A Nemotron-H stack at 1,024 wide past every graph budget, every other block under the scoped reentrant
+    checkpoint, deterministic algorithms on: with the hand-off on, every block but the last fuses its successor's norm,
+    the logits match the hand-off off bit for bit, and so does every gradient that two runs with it off agree on; one
+    they don't (a backward kernel's atomics) moves by no more than twice their gap."""
+    apply_nemotron_h_patches()
+    torch.manual_seed(_SEED)
+    model = NemotronHForCausalLM(NemotronHConfig(**{**TINY_NEMOTRON_H_CONFIG, "hidden_size": 1024}))
+    model = model.to(device=device, dtype=torch.bfloat16).train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    for block in model.model.layers[1::2]:
+        block.gradient_checkpointing = False
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    ids = torch.randint(0, model.config.vocab_size, (2, 4200), generator=generator, device=device)
+    names = ["logits"] + [name for name, _ in model.named_parameters()]
+    fused = []
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        with patch.object(
+            nemotron_h, "add_residual_rms_norm", lambda *a: fused.append(1) or add_residual_rms_norm(*a)
+        ):
+            plain, again, ours = (_stack_step(model, ids, knob) for knob in ("0", "0", "1"))
+    finally:
+        torch.use_deterministic_algorithms(False)
+    noise = {name: _gap(a, b) for name, a, b in zip(names, plain, again, strict=True)}
+    moved = {name: _gap(a, b) for name, a, b in zip(names, ours, plain, strict=True)}
+    log(
+        f"  hand-off stack: {len(fused)} fused norms; repeat gaps {[n for n, g in noise.items() if g]}; moved "
+        f"{ {n: (g, noise[n]) for n, g in moved.items() if g} }"
+    )
+    assert len(fused) == len(model.model.layers) - 1, f"{len(fused)} blocks fused their successor's norm"
+    assert noise["logits"] == 0.0 and moved["logits"] == 0.0, "the forward moved"
+    beyond = [name for name in names if moved[name] > 2 * noise[name]]
+    assert not beyond, f"the hand-off moved past the run-to-run gap: { {n: (moved[n], noise[n]) for n in beyond} }"
+
+
 @gpu_test_main(exact_world_size=1, prefix="residual_rms_norm")
 def run(ctx):
     device = ctx.device
@@ -199,6 +313,18 @@ def run(ctx):
     record_check(checks, "an_empty_input_passes_through", lambda: test_an_empty_input_passes_through(device))
     record_check(checks, "the_warm_up_covers_every_variant", lambda: test_the_warm_up_covers_every_variant(device))
     record_check(checks, "the_patched_block_takes_the_kernel", lambda: test_the_patched_block_takes_the_kernel(device))
+    for rows in (1, 517, 49152):
+        for count in (2, 3):
+            for strided in (False, True):
+                record_check(
+                    checks,
+                    f"the_fused_add_keeps_the_sum_and_the_norm[{rows}-{count}terms-strided{int(strided)}]",
+                    functools.partial(test_the_fused_add_keeps_the_sum_and_the_norm, device, rows, count, strided),
+                )
+    record_check(
+        checks, "the_fused_warm_up_covers_every_variant", lambda: test_the_fused_warm_up_covers_every_variant(device)
+    )
+    record_check(checks, "the_handoff_keeps_a_stacks_bits", lambda: test_the_handoff_keeps_a_stacks_bits(device))
     return {"checks": checks}
 
 

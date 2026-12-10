@@ -22,6 +22,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.kernels.lowp.mxfp8_linear import LinearKernels
 from halo.kernels.row_sum import row_sum, uses_row_sum
 from halo.models.checkpoint_graphs import admits_checkpoint_graphs, graphed_checkpoint_func
+from halo.models.residual_handoff import UnwrittenSum, hand_off
 
 logger = logging.getLogger(__name__)
 
@@ -368,20 +369,6 @@ class _ReplayedLinear(torch.autograd.Function):
         return *_linear_backward(ctx, grad), None, None
 
 
-class _GraphOnlySum(torch.autograd.Function):
-    """A sum's backward under an unwritten tensor standing in for it."""
-
-    @staticmethod
-    def forward(ctx, *terms):
-        ctx.terms = len(terms)
-        return torch.empty_like(terms[0], memory_format=torch.contiguous_format)
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad):
-        return (grad,) * ctx.terms
-
-
 def _in_reentrant_recompute() -> bool:
     scope = active_recompute_scope()
     return scope is not None and scope.is_recompute and scope.is_reentrant
@@ -453,7 +440,11 @@ def output_sum(first: torch.Tensor, second: torch.Tensor, third: torch.Tensor | 
     unwritten tensor carrying the sum's backward when the terms match in shape and dtype."""
     terms = (first, second) if third is None else (first, second, third)
     if _in_reentrant_recompute() and all(t.shape == first.shape and t.dtype == first.dtype for t in terms):
-        return _GraphOnlySum.apply(*terms)
+        return UnwrittenSum.apply(*terms)
+    # A block handing its sum to the next block's fused norm (``hand_over``) returns it unwritten.
+    handed = hand_off(first, terms)
+    if handed is not None:
+        return handed
     if third is not None:
         # One pass with the bits of the two adds, which would write the inner sum and read it back.
         if uses_row_sum(second, third, first):
