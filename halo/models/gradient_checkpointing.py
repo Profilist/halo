@@ -104,9 +104,7 @@ class RecomputeScope:
         "grad_enabled",
         "_original_pass_grad",
         "layer",
-        "_keep_bytes",
-        "_keep_flops",
-        "_unit_keeps",
+        "_keeps_offered",
         "_keep_events",
         "_recompute_start",
     )
@@ -120,9 +118,8 @@ class RecomputeScope:
         self.grad_enabled = torch.is_grad_enabled()
         self._original_pass_grad = False
         self.layer = layer
-        self._keep_bytes = 0
-        self._keep_flops = 0
-        self._unit_keeps: dict[str, list[int]] = {}
+        # Per keep unit (None: the layer's own keeps), the bytes and FLOPs the first pass's sites offered.
+        self._keeps_offered: dict[str | None, list[int]] = {}
         self._keep_events: dict[str | None, list[tuple[torch.cuda.Event, torch.cuda.Event]]] = {}
         self._recompute_start: tuple[int, torch.cuda.Event] | None = None
 
@@ -165,11 +162,7 @@ class RecomputeScope:
         return layer.reading
 
     def note_keep(self, nbytes: int, flops: int, unit: str | None = None) -> None:
-        if unit is None:
-            self._keep_bytes += nbytes
-            self._keep_flops += flops
-            return
-        offered = self._unit_keeps.setdefault(unit, [0, 0])
+        offered = self._keeps_offered.setdefault(unit, [0, 0])
         offered[0] += nbytes
         offered[1] += flops
 
@@ -198,14 +191,11 @@ class RecomputeScope:
 
     def __exit__(self, *exc_info) -> bool:
         _stack().pop()
-        reading = self.measuring()
-        if reading is not None and self._keep_bytes > reading.keep_bytes:
-            reading.keep_bytes, reading.keep_flops = self._keep_bytes, self._keep_flops
-        if reading is not None:
-            for name, (nbytes, flops) in self._unit_keeps.items():
-                unit_reading = self.layer.units[name].reading
-                if nbytes > unit_reading.keep_bytes:
-                    unit_reading.keep_bytes, unit_reading.keep_flops = nbytes, flops
+        if self.measuring() is not None:
+            for name, (nbytes, flops) in self._keeps_offered.items():
+                reading = (self.layer if name is None else self.layer.units[name]).reading
+                if nbytes > reading.keep_bytes:
+                    reading.keep_bytes, reading.keep_flops = nbytes, flops
         if self._recompute_start is not None:
             allocated, start = self._recompute_start
             end = torch.cuda.Event(enable_timing=True)
