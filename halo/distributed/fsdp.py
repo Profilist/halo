@@ -589,20 +589,18 @@ def apply_fsdp2_per_layer(
                 EARLY_LM_HEAD_REDUCE and head is None and [p.requires_grad for p in output_head.parameters()] == [True]
             )
 
-            def _unshard_output_head(*_, _head=output_head, _group=param_group, _early=early):
-                _head.unshard()
-                if not (_early and torch.is_grad_enabled()):
+            def _unshard_output_head(*_):
+                output_head.unshard()
+                if not (early and torch.is_grad_enabled()):
                     return
+
                 # Under fused Liger CE the head module's forward is bypassed, so arm a one-shot post-accumulate hook
                 # on its unsharded weight to fire its idempotent post_backward() right after the head backward.
-                handle_box: list = []
+                def _reduce_early(_):
+                    handle.remove()
+                    param_group.post_backward()
 
-                def _reduce_early(_p, _g=_group, _box=handle_box):
-                    if _box:
-                        _box.pop().remove()
-                    _g.post_backward()
-
-                handle_box.append(next(_head.parameters()).register_post_accumulate_grad_hook(_reduce_early))
+                handle = next(output_head.parameters()).register_post_accumulate_grad_hook(_reduce_early)
 
             # Ahead of the backbone's other hooks, as an MTP head's reads the output head's weight.
             embed_backbone.register_forward_hook(_unshard_output_head, prepend=True)
