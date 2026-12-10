@@ -184,13 +184,11 @@ def store_time_step_tables(
     batch, length, heads = dt_raw.shape
     padded = tables[0].shape[2]
     chunks = padded // _CHUNK
-
-    def descriptor(table: torch.Tensor, rows: int) -> TensorDescriptor:
-        view = table.view(batch * heads, -1, _ROW)
-        return TensorDescriptor(view, list(view.shape), list(view.stride()), [_HEADS, rows, _ROW], _TABLE_LAYOUT)
-
+    view = within.view(batch * heads, -1, _ROW)
+    box = [_HEADS, _CHUNK * _GROUP // _ROW, _ROW]
+    within_desc = TensorDescriptor(view, list(view.shape), list(view.stride()), box, _TABLE_LAYOUT)
     _time_step_kernel[(chunks, batch, heads // _HEADS)](
-        dt_raw, dt_bias, A, *tables, across, descriptor(within, _CHUNK * _GROUP // _ROW),
+        dt_raw, dt_bias, A, *tables, across, within_desc,
         length, chunks, heads, dt_raw.stride(1), float(dt_limit[0]), float(dt_limit[1]), HAS_BIAS=dt_bias is not None,
         SOFTPLUS=softplus, LOG_A=log_a, CHUNK=_CHUNK, GROUP=_GROUP, HEADS=_HEADS, num_warps=_WARPS,
     )  # fmt: skip
