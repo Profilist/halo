@@ -665,6 +665,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     )
     assert fingerprint["max_length"] == SEQ and fingerprint["num_layers"] == LAYERS
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
+    assert fingerprint["vocab_parallel_embed"] is False
     refused = {
         # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
         "does not pack": build(sft(packing=True), packed_rows=False),

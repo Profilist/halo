@@ -26,6 +26,11 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.distributed.vocab_parallel_embedding import (
+    find_vocab_parallel_embedding,
+    install_vocab_parallel_embedding,
+    is_vocab_parallel_group,
+)
 from halo.env import env_flag, env_positive_int
 from halo.kernels.chunk_cat import chunk_cat_into
 from halo.models.checkpoint_graphs import (
@@ -476,7 +481,8 @@ def apply_fsdp2_per_layer(
     """Apply FSDP2 per unit of consecutive decoder layers (:func:`layers_per_shard_group` of ``forward_tokens`` unless
     ``layers_per_unit`` is given), then to the backbone and the root; returns the group count. A decoder layer holding
     one of ``moe_layers`` (the EP MoE layers) is an MoE block, which under :data:`MOE_UNITS` no unit ends on.
-    A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
+    A layer mixing trainable dtypes first gets nested groups. Under ``HALO_VOCAB_PARALLEL_EMBED`` the input embedding
+    takes a group of its own, served vocab-parallel and never gathered. An MTP head is a unit of its own on either placement: it
     runs past every trunk layer from the backbone's forward hook, and in a shared group a reshard frees the weights its
     backward reads before the gradient reaches the hidden state that would re-gather them."""
     _warn_fp32_pins_cast_by_policy(model, mp_policy)
@@ -565,6 +571,14 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        embedding = find_vocab_parallel_embedding(
+            model, embed_backbone, dp_mesh, mp_policy, ignored_params, forward_tokens
+        )
+        if embedding is not None:
+            # A group of its own that is never gathered, so the backbone's keeps the final norm alone.
+            _shard(embedding, reserved=root_reserved)
+            install_vocab_parallel_embedding(embedding, dp_mesh, forward_tokens)
+            sharded += 1
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -920,12 +934,14 @@ class Bf16WireReduceScatter(ReduceScatter):
 
 def install_bf16_wire_reduce(model: nn.Module) -> int:
     """Under :data:`BF16_WIRE_REDUCE`, each FSDP2 group of ``model`` that computes in bf16, reduces in fp32 and shards
-    over more than one rank takes :class:`Bf16WireReduceScatter`; returns how many."""
+    over more than one rank takes :class:`Bf16WireReduceScatter`, but a vocab-parallel embedding's, which never
+    reduce-scatters; returns how many."""
     groups = [
         group
         for group in (fsdp2_param_groups(model) if BF16_WIRE_REDUCE else ())
         if (group.mp_policy.param_dtype, group.mp_policy.reduce_dtype) == (torch.bfloat16, torch.float32)
         and group._reduce_scatter_process_group.size() > 1
+        and not is_vocab_parallel_group(group)
     ]
     for group in groups:
         group._reduce_scatter_comm = Bf16WireReduceScatter()
