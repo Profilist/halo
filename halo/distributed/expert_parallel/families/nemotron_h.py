@@ -80,14 +80,6 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
-    def _gate_scaled_activation(
-        self, tokens: torch.Tensor, gate_weights: torch.Tensor, rows: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """The activation with each row scaled by its routing weight, in one kernel where the activation is relu2."""
-        if self._relu_squared:
-            return gate_scaled(tokens, gate_weights, relu_squared=True, rows=rows)
-        return gate_scaled(self._expert_activation(tokens), gate_weights, rows=rows)
-
     def _glu_ffn(
         self,
         x: torch.Tensor,
@@ -98,12 +90,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         hidden = proj(x, "up_proj")
         if gate_weights is None and rows is not None and self._relu_squared and not torch.is_grad_enabled():
             # A no-grad first pass over a padded sort: relu2 by the kernel that skips the padding, the same bits.
-            return proj(
-                gate_scaled(hidden, hidden.new_ones(hidden.shape[0]), relu_squared=True, rows=rows), "down_proj"
-            )
+            gate_weights = hidden.new_ones(hidden.shape[0])
         if gate_weights is None:
             return proj(self._expert_activation(hidden), "down_proj")
-        return proj(self._gate_scaled_activation(hidden, gate_weights, rows), "down_proj")
+        if self._relu_squared:
+            # relu2 and the routing weight's scale in one kernel.
+            return proj(gate_scaled(hidden, gate_weights, relu_squared=True, rows=rows), "down_proj")
+        return proj(gate_scaled(self._expert_activation(hidden), gate_weights, rows=rows), "down_proj")
 
     def _glu_combine_name(self) -> str:
         return "none (gateless)"
