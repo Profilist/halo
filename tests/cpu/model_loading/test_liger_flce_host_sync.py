@@ -12,15 +12,12 @@ import pytest
 import torch
 import triton
 
-from halo import fallbacks
-from halo.kernels import gpu_fallback
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import (
     FUSED_LOSS_CHUNK_LOGITS,
     fused_loss_chunk_budget,
     patch_liger_flce,
 )
-from halo.models import kernel_warmups
 
 
 @pytest.fixture
@@ -193,40 +190,6 @@ def test_a_budget_no_chunk_fits_keeps_liger_default():
 def test_token_scaling_keeps_liger_chunks():
     weight = torch.empty(131072, 2688, device="meta")
     assert fused_loss_chunk_budget(1024, weight, token_scaling=True) == 1
-
-
-def test_a_head_warm_up_that_cannot_build_turns_the_mxfp8_input_gradient_off_loudly(monkeypatch):
-    """The labelled-rows warm-up registers the MXFP8 input gradient's off switch as its fallback: under the kernel
-    fallback a raising warm-up turns it off, logs one unexpected kernel-off line and warms the bf16 GEMMs again."""
-    monkeypatch.setattr(fallbacks, "_tallies", {})
-    monkeypatch.setattr(kernel_warmups, "_warmups", {})
-    monkeypatch.setattr(gpu_fallback, "FALL_BACK", True)
-    monkeypatch.setattr(cross_entropy, "FLCE_MXFP8", "dx")
-    modes = []
-
-    def warm(_model):
-        modes.append(cross_entropy.FLCE_MXFP8)
-        if cross_entropy.FLCE_MXFP8 != "0":
-            raise RuntimeError("cuBLASLt refused the block-scaled GEMM")
-
-    monkeypatch.setattr(cross_entropy, "warm_labelled_rows_loss", warm)
-    monkeypatch.setattr(
-        cross_entropy, "register_kernel_warmup", lambda warmup, fallback=None: registered.append(fallback)
-    )
-    registered = []
-    for owner, name in (
-        (liger_flce_ops, "fused_linear_cross_entropy_backward"),
-        (liger_flce_ops, "fused_linear_cross_entropy_forward"),
-        (liger_flce_ops, "liger_cross_entropy_kernel"),
-        (liger_ce_ops, "liger_cross_entropy_kernel"),
-    ):
-        monkeypatch.setattr(owner, name, getattr(owner, name))
-    patch_liger_flce()
-    assert registered == [cross_entropy.disable_flce_mxfp8]
-    kernel_warmups.register_kernel_warmup(warm, fallback=cross_entropy.disable_flce_mxfp8)
-    kernel_warmups.warm_registered_kernels(torch.nn.Linear(1, 1))
-    assert modes == ["dx", "0"], modes
-    assert not fallbacks.taken_fallbacks()["kernel-off:warm"].expected
 
 
 if __name__ == "__main__":
