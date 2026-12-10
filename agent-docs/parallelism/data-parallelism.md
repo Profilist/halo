@@ -107,12 +107,7 @@ backward. Lightning's units hold 1, 2, 3, 7, 13, 12, 13 and 1 layers, the first 
 Under EP, a model mixing MoE blocks with other layers never ends a unit on an MoE block (`HALO_FSDP_MOE_UNITS`, on):
 a unit reduce-scatters after its first layer's backward, and an MoE block's backward opens on an exposed DeepEP
 dispatch, so the reduce-scatter runs beside the Mamba or attention block before the unit instead.
-`HALO_FSDP_BF16_WIRE_REDUCE=1` (off) sends each fp32 reduce-scatter of a group that computes in bf16 and shards over
-more than one rank as an all-to-all of the bf16 gradients, summed in fp32 by the rank that owns each shard
-(`Bf16WireReduceScatter`, as Megatron-Core's `reduce_scatter_with_fp32_accumulation`): half the copy-in and wire
-bytes. The sum runs in another order than NCCL's fp32 ring, so a sum of more than two terms can differ in its last
-bits; HSDP's all-reduce stays fp32, and a run with `fsdp_defer_grad_sync`, whose accumulators are fp32, keeps NCCL's.
-`HALO_FSDP_OPT_OVERLAP=1` (off) starts the next forward's all-gathers inside the optimizer step
+`HALO_FSDP_OPT_OVERLAP` (on; `0` turns it off) starts the next forward's all-gathers inside the optimizer step
 (`install_next_forward_gathers`): AdamWBF16 updates the gathered groups' parameters first
 (`register_lead_hook`), FSDP2's gather streams wait for that update alone, and each group's gather then runs beside the
 update of the EP experts, which FSDP2 leaves out, so the forward's start neither waits for a gather nor issues one.
@@ -205,8 +200,7 @@ With the knob on, `apply_fsdp2_per_layer` wraps the embedding as a group of its 
 final norm alone. It then drops that group's forward hooks and replaces the module's forward:
 
 - The parameter stays FSDP2's sharded one, so the optimizer, the clip, zero_grad, checkpoints and resume read it as
-  before. The group refuses an unshard and skips FSDP2's post-backward, and the bf16-wire install leaves it out
-  (`is_vocab_parallel_group`).
+  before. The group refuses an unshard and skips FSDP2's post-backward.
 - The forward pads each rank's ids to the declared tokens per forward (`forward_token_budget`) with -1. It all-gathers
   them on a process group of the embedding's own over the data-parallel ranks, so the exchange does not queue behind
   FSDP2's prefetched gathers. Each rank looks up the tokens its rows own, zeros elsewhere, and a reduce-scatter

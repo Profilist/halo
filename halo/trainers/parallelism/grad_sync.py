@@ -14,7 +14,6 @@ from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
     fsdp2_param_groups,
-    install_bf16_wire_reduce,
     install_next_forward_gathers,
     reject_unfinished_fsdp2_backward,
 )
@@ -90,9 +89,6 @@ class GradientSyncMixin:
         toggled = self._fsdp_wrapped and (not config.fsdp_reshard_after_backward or config.fsdp_defer_grad_sync)
         # The outermost model, not ``_top_level_model()``: every mode wraps at or below it.
         self._window_modules = fsdp2_modules(self.model) if toggled else []
-        # A deferred sync hands FSDP2 fp32 accumulators, which a bf16 wire would round: they keep the fp32 reduce.
-        if self._fsdp_wrapped and not config.fsdp_defer_grad_sync:
-            install_bf16_wire_reduce(self.model)
         # fully_shard's own default, and what the modules carry until the first microstep toggles them.
         self._window_end_armed = True
         if self._window_modules and is_global_main_process():
