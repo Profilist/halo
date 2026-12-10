@@ -42,7 +42,7 @@ def _fake_dp_world(monkeypatch, world: int):
     monkeypatch.setattr(
         world_metrics,
         "_world_states",
-        lambda records, layout, group, key_mismatch_error: (
+        lambda records, layout, group, key_mismatch_error, ahead=None: (
             pooled_states([rank_states(records)] * world, key_mismatch_error),
             layout,
         ),

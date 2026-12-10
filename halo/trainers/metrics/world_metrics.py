@@ -293,18 +293,6 @@ def _decoded_over_layout(
     return _decoded(layout, sums, maxes, holders)
 
 
-def _reduce_over_layout(
-    rank_fold: _RankFold,
-    schema: Schema,
-    layout: Schema,
-    group: dist.ProcessGroup | None,
-    key_mismatch_error: MismatchErrorFactory | None,
-) -> dict[str, tuple[str, State]] | None:
-    """COLLECTIVE over ``group``. :func:`_decoded_over_layout` over this flush's reduction."""
-    reduced = _all_reduce_columns(rank_fold, _layout_header(schema, layout), layout, group)
-    return _decoded_over_layout(reduced, layout, key_mismatch_error)
-
-
 def _reduce_over_gathered_schemas(
     rank_fold: _RankFold,
     records: Records,
@@ -342,43 +330,23 @@ def _world_states(
     layout: Schema,
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
+    ahead: _LayoutReadAhead | None = None,
 ) -> tuple[dict[str, tuple[str, State]], Schema]:
     """COLLECTIVE over ``group``. While every rank's keys fit ``layout``, one SUM and one MAX all-reduce carry
-    everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
-    object gather."""
-    rank_fold, schema = _RankFold(records), _schema(records)
-    if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
-        world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error)
-        if world is not None:
-            return world, layout
-    return _world_states_over_union(rank_fold, records, schema, layout, group, key_mismatch_error)
-
-
-def _world_states_read_ahead(
-    ahead: _LayoutReadAhead,
-    records: Records,
-    layout: Schema,
-    key_mismatch_error: MismatchErrorFactory | None,
-) -> tuple[dict[str, tuple[str, State]], Schema]:
-    """COLLECTIVE over the read-ahead's group where its reduction misfits: :func:`_world_states` off the reduction
-    ``ahead`` launched."""
-    reduced = _split_columns(ahead.reduced.read(), ahead.header_width, ahead.summed)
-    world = _decoded_over_layout(reduced, layout, key_mismatch_error)
+    everything, so no width or host work grows with the world; ``ahead`` holds them launched already. A key outside
+    it, a mismatch or a percentile takes one object gather, and the layout the next flush reduces over becomes the
+    union of every rank's keys."""
+    if ahead is not None:
+        rank_fold, schema = ahead.rank_fold, ahead.schema
+        reduced = _split_columns(ahead.reduced.read(), ahead.header_width, ahead.summed)
+    else:
+        rank_fold, schema = _RankFold(records), _schema(records)
+        reduced = None
+        if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
+            reduced = _all_reduce_columns(rank_fold, _layout_header(schema, layout), layout, group)
+    world = None if reduced is None else _decoded_over_layout(reduced, layout, key_mismatch_error)
     if world is not None:
         return world, layout
-    return _world_states_over_union(ahead.rank_fold, records, ahead.schema, layout, ahead.group, key_mismatch_error)
-
-
-def _world_states_over_union(
-    rank_fold: _RankFold,
-    records: Records,
-    schema: Schema,
-    layout: Schema,
-    group: dist.ProcessGroup | None,
-    key_mismatch_error: MismatchErrorFactory | None,
-) -> tuple[dict[str, tuple[str, State]], Schema]:
-    """COLLECTIVE over ``group``. The world states over the union of the ranks' keys, and the layout the next flush
-    reduces over."""
     world, union = _reduce_over_gathered_schemas(rank_fold, records, schema, group, key_mismatch_error)
     return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
 
@@ -500,10 +468,7 @@ class WorldMetrics:
             ahead.reduced.read()
             ahead = None
         layout = self._layouts.get(group, ())
-        if ahead is None:
-            states, self._layouts[group] = _world_states(records, layout, group, key_mismatch_error)
-        else:
-            states, self._layouts[group] = _world_states_read_ahead(ahead, records, layout, key_mismatch_error)
+        states, self._layouts[group] = _world_states(records, layout, group, key_mismatch_error, ahead)
         world: dict[str, float] = {}
         for key, (kind, state) in states.items():
             world.update(_KINDS[kind][1](key, *state))
