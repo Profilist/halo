@@ -49,6 +49,12 @@ def unit_rows(t: torch.Tensor) -> torch.Tensor | None:
         return None
 
 
+def contiguous_rows(t: torch.Tensor, width: int) -> torch.Tensor:
+    """``t`` as ``[rows, width]`` with a contiguous last axis, a view where the leading axes merge."""
+    rows = t.reshape(-1, width)
+    return rows if rows.stride(-1) == 1 else rows.contiguous()
+
+
 @functools.cache
 def _is_measured_gpu(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device)[0] == 10

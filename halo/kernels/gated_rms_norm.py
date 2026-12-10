@@ -16,6 +16,7 @@ from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from halo.env import env_flag
 from halo.kernels.gpu_fallback import supports_gluon
+from halo.kernels.row_sum import contiguous_rows
 
 # Rows one forward program normalizes per group. A backward program takes ``_BWD_ROWS`` rows a step for
 # ``_BWD_STEPS`` steps and leaves one fp32 row of weight-gradient partials; its eight live fp32 tiles stay in registers
@@ -252,17 +253,11 @@ def _uses_gluon_backward(dout: torch.Tensor, x: torch.Tensor, gate: torch.Tensor
     )
 
 
-def _rows_of(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
-    """``[rows, hidden]`` with a contiguous last axis, a view where the leading axes merge."""
-    rows = tensor.reshape(-1, hidden)
-    return rows if rows.stride(-1) == 1 else rows.contiguous()
-
-
 class _GatedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate, weight, eps, group, out_dtype):
         hidden = x.shape[-1]
-        x_rows, gate_rows = _rows_of(x, hidden), _rows_of(gate, hidden)
+        x_rows, gate_rows = contiguous_rows(x, hidden), contiguous_rows(gate, hidden)
         rows = x_rows.shape[0]
         out = torch.empty(x.shape, device=x.device, dtype=out_dtype)
         rstd = torch.empty(rows, hidden // group, device=x.device, dtype=torch.float32)
@@ -272,16 +267,16 @@ class _GatedRMSNorm(torch.autograd.Function):
             GROUP=group, BLOCK=triton.next_power_of_2(group), ROWS=_ROWS, num_warps=_WARPS,
         )  # fmt: skip
         ctx.save_for_backward(x_rows, gate_rows, weight, rstd)
-        ctx.shapes = (x.shape, gate.shape, group)
+        ctx.shapes = (x.shape, group)
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dout):
         x_rows, gate_rows, weight, rstd = ctx.saved_tensors
-        x_shape, gate_shape, group = ctx.shapes
+        x_shape, group = ctx.shapes
         rows, hidden = x_rows.shape
-        dout = _rows_of(dout, hidden)
+        dout = contiguous_rows(dout, hidden)
         dx = torch.empty(x_shape, device=dout.device, dtype=x_rows.dtype)
         # A gate that is the leading columns of wider rows (a fused projection's) takes its gradient at their stride, in
         # rows as wide, so the projection's backward can take those rows whole instead of copying the columns in.
@@ -303,7 +298,7 @@ class _GatedRMSNorm(torch.autograd.Function):
                 gate_rows.stride(0), dgate.stride(0), HIDDEN=hidden, GROUP=group, BLOCK=triton.next_power_of_2(group),
                 ROWS=_BWD_ROWS, STEPS=_BWD_STEPS, num_warps=_BWD_WARPS,
             )  # fmt: skip
-        dgate = dgate.unflatten(0, gate_shape[:-1])
+        dgate = dgate.unflatten(0, x_shape[:-1])
         if width > hidden:
             _dgates_in_own_rows[dgate] = True
         return dx, dgate, dweight.sum(0).to(weight.dtype), None, None, None
