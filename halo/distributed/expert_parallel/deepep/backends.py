@@ -120,6 +120,17 @@ def deep_ep_available() -> bool:
     return True
 
 
+def _run_under(event, under: Callable[[], None] | None) -> None:
+    """``under``, if any, on the current stream while an asynchronous DeepEP pass transfers; then the stream waits for
+    the pass's ``event``, even past a raise, as it must not reuse what the pass still reads or writes."""
+    if under is None:
+        return
+    try:
+        under()
+    finally:
+        event.current_stream_wait()
+
+
 def _destroy(buffers: list) -> None:
     """COLLECTIVE over each buffer's group: destroy them in order."""
     for buffer in buffers:
@@ -482,14 +493,10 @@ class _ElasticBackend(DeepEPBackend):
         # The largest and the negated smallest count and digest in one all-reduce.
         digest = call_digest() if call_digest is not None else 0
         gloo = _gloo_agree_group(d.dispatch_group)
-        if gloo is not None:
-            cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], dtype=torch.int64)
-            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=gloo)
-            most, fewest, digest_most, digest_fewest = cap.tolist()
-        else:
-            cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], device="cuda", dtype=torch.int64)
-            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-            most, fewest, digest_most, digest_fewest = cap.tolist()
+        device = "cpu" if gloo is not None else "cuda"
+        cap = torch.tensor([num_tokens, -num_tokens, digest, -digest], device=device, dtype=torch.int64)
+        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=gloo if gloo is not None else d.dispatch_group)
+        most, fewest, digest_most, digest_fewest = cap.tolist()
         # 0 is what an ask without a digest sends: a forward whose first MoE layer runs outside a graphed checkpoint (a
         # layer the recompute plan unchecks) agrees on no call, so none of its blocks replays.
         agreed_digest = digest_most if digest_most == -digest_fewest and digest_most != 0 else None
@@ -611,37 +618,25 @@ class _ElasticBackend(DeepEPBackend):
             num_qps=DEEPEP_NUM_QPS,
             async_with_compute_stream=under is not None,
         )
-        if under is not None:
-            try:
-                under()
-            finally:
-                # Even past a raise, the current stream must not reuse what the combine still reads or writes.
-                event.current_stream_wait()
+        _run_under(event, under)
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, handle):
-        combined_x, _, _ = self.buffer.combine(
-            self._pad(x),
-            handle=handle,
-            num_sms=self._combine_num_sms,
-            num_qps=DEEPEP_NUM_QPS,
-        )
-        return self._slice(combined_x)
+        return self._combine_forward(x, handle, None)
 
     def combine_forward_under(self, x, handle, under):
+        return self._combine_forward(x, handle, under)
+
+    def _combine_forward(self, x, handle, under: Callable[[], None] | None):
         # The combine kernels go first on DeepEP's high-priority stream, so `under` fills the SMs they leave.
         combined_x, _, event = self.buffer.combine(
             self._pad(x),
             handle=handle,
             num_sms=self._combine_num_sms,
             num_qps=DEEPEP_NUM_QPS,
-            async_with_compute_stream=True,
+            async_with_compute_stream=under is not None,
         )
-        try:
-            under()
-        finally:
-            # Even past a raise, the current stream must not reuse what the combine still reads or writes.
-            event.current_stream_wait()
+        _run_under(event, under)
         return self._slice(combined_x)
 
     def combine_backward(self, grad_combined_x, handle, *, mxfp8=False):
