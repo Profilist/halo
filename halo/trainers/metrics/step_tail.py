@@ -132,6 +132,18 @@ class StepTailReadsMixin:
         elif self._token_counts_ahead is not None:
             self._drain_token_counts()
 
+    def _logged_grad_norm(self, grad_norm):
+        """The step's pre-clip norm as a host number. The non-finite guard's pinned copy of it lands behind the clip, so
+        reading that waits for the clip alone, where ``grad_norm.item()`` would also drain the queued update."""
+        if not isinstance(grad_norm, torch.Tensor):
+            return grad_norm
+        unread = getattr(self, "_unread_verdict", None)
+        copied = getattr(self, "_verdict_copied", None)
+        if unread is not None and unread[0] == self.state.global_step and copied is not None:
+            copied.synchronize()
+            return self._verdict_norm.item()
+        return grad_norm.item()
+
     def _log_step_tail(
         self,
         tail: _StepTail,
@@ -149,7 +161,7 @@ class StepTailReadsMixin:
         tr_loss -= tr_loss
         logs = {"loss": loss / (self.state.global_step - self._globalstep_last_logged)}
         if grad_norm is not None:
-            logs["grad_norm"] = grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
+            logs["grad_norm"] = self._logged_grad_norm(grad_norm)
         logs["learning_rate"] = self._get_learning_rate() if learning_rate is None else learning_rate
         self._total_loss_scalar += loss
         self._globalstep_last_logged = self.state.global_step

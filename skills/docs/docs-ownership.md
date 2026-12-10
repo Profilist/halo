@@ -108,7 +108,7 @@ changes.
 | `halo/models/mtp/`, `halo/model_loading/parallel/mtp_head.py`, `halo/callbacks/mtp.py` | `agent-docs/optimization/mtp-heads.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/models/README.md`, `agent-docs/training-methods/callbacks.md`; a spec or refusal in `spec.py` also that family's `agent-docs/models/` page |
 | `halo/model_loading/parallel/model_source.py` | `agent-docs/parallelism/multi-node.md`, `agent-docs/data/filesystem-handling.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/entrypoints/model_setup.py` | `agent-docs/training-methods/sft.md`, `agent-docs/models/README.md`, `agent-docs/reference/configuration-reference.md` |
-| `halo/distributed/fsdp.py` | `agent-docs/parallelism/data-parallelism.md`, `agent-docs/reference/checkpoints.md` |
+| `halo/distributed/fsdp.py`, `halo/distributed/vocab_parallel_embedding.py` | `agent-docs/parallelism/data-parallelism.md`, `agent-docs/reference/checkpoints.md` |
 | `halo/runtime/` | `agent-docs/parallelism/multi-node.md`, `agent-docs/data/filesystem-handling.md`, `agent-docs/reference/architecture.md`, `agent-docs/reference/debugging.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/distributed/nvlink.py` | `agent-docs/parallelism/multi-node.md`, `agent-docs/infrastructure/deepep.md` |
 | `halo/diagnostics/profiling.py`, `halo/diagnostics/py_spy.py` | `agent-docs/reference/debugging.md`, `agent-docs/optimization/throughput-benchmarks.md` |
