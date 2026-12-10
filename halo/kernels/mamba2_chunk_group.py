@@ -678,8 +678,7 @@ def _out_mma_partition(
 @gluon.jit
 def _out_weight_partition(
     cb_tmem, w_bufs, vec_bufs, within_bufs, between_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free, tiles,
-    groups, chunks, heads, pid, nprog,
-    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr,
+    pid, nprog, HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr,
 ):  # fmt: skip
     num_warps: gl.constexpr = gl.num_warps()
     QUARTERS: gl.constexpr = CHUNK // QUARTER
@@ -696,7 +695,6 @@ def _out_weight_partition(
     factor_blocks = gl.arange(0, BLOCKS, gl.SliceLayout(0, gl.SliceLayout(2, factor_layout)))
     widths = gl.zeros([CHUNK, BLOCKS, GROUP], gl.float32, factor_layout)
     for i in range(count):
-        row, chunk, group = _fused_tile(pid + i * nprog, groups, chunks)
         mbarrier.wait(cb_ready, i & 1)
         for member in range(HEADS_PER_GROUP):
             k = i * HEADS_PER_GROUP + member
@@ -736,7 +734,7 @@ def _out_weight_partition(
 @gluon.jit
 def _out_epilogue_partition(
     x_bufs, vec_bufs, intra_tmem, q_tmem, y_smem, y_desc, stage_free, head_ready, acc_free, d_ptr, tiles, groups,
-    chunks, heads, pid, nprog,
+    chunks, pid, nprog,
     HAS_D: gl.constexpr, HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr,
 ):  # fmt: skip
     """y = exp(cs_t)·(C·Hᵀ) + W·x + D·x per head, by 16-wide pieces, into shared memory and out by TMA."""
@@ -829,11 +827,11 @@ def _fused_out_kernel(
         [
             (_out_weight_partition, (
                 cb_tmem, w_bufs, vec_bufs, within_bufs, between_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free,
-                tiles, groups, chunks, heads, pid, nprog, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP,
+                tiles, pid, nprog, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP,
             )),
             (_out_epilogue_partition, (
                 x_bufs, vec_bufs, intra_tmem, q_tmem, y_smem, y_desc, stage_free, head_ready, acc_free, d_ptr, tiles,
-                groups, chunks, heads, pid, nprog, HAS_D, HEADS_PER_GROUP, CHUNK, HEAD_DIM,
+                groups, chunks, pid, nprog, HAS_D, HEADS_PER_GROUP, CHUNK, HEAD_DIM,
             )),
             (_out_mma_partition, (
                 c_smem, b_smem, x_bufs, h_bufs, w_bufs, cb_tmem, intra_tmem, q_tmem, bc_ready, bc_free, stage_ready,
@@ -924,7 +922,7 @@ def _dc_db_scale_partition(
     tiles, groups, chunks, heads, pid, nprog,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
 ):  # fmt: skip
-    """Each head's dy rows times exp(cs) and x rows times the state scale, in bf16 in place, so the heads' sums
+    """Each head's dy rows times exp(cs) and x rows times the state scale, in their dtype in place, so the heads' sums
     accumulate in tensor memory; then the gradient of the chunk's ``cs_last`` through the state passing, exp(cs_last)·Σ
     dS∘H, while the head's MMAs run."""
     count = (tiles - pid + nprog - 1) // nprog
