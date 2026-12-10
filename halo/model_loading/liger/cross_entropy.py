@@ -484,6 +484,13 @@ def _warm_head_gemms(weight: torch.Tensor) -> None:
     _scale_flce_gradients(unit, hidden[: _FLAT_SCALE_COLUMNS // width + 1], None, None)
 
 
+def disable_flce_mxfp8() -> None:
+    """The fused loss's MXFP8 input gradient off for the rest of the process: the fallback of a warm-up that cannot build
+    or load its kernels. Rank-local, as the head's GEMMs are."""
+    global FLCE_MXFP8
+    FLCE_MXFP8 = "0"
+
+
 def warm_labelled_rows_loss(model: nn.Module) -> None:
     """Load the kernels the labelled-rows fused loss can launch, its head GEMMs at every padded row count, the
     compaction, the cross-entropy kernel and the backward's gradient scale, so no step loads or compiles one mid-run.
@@ -509,7 +516,7 @@ def patch_liger_flce() -> None:
     liger_flce_ops.fused_linear_cross_entropy_forward = _fused_loss_forward
     liger_flce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
     liger_ce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
-    register_kernel_warmup(warm_labelled_rows_loss)
+    register_kernel_warmup(warm_labelled_rows_loss, fallback=disable_flce_mxfp8)
 
 
 def fused_loss_chunk_budget(rows: int, weight: torch.Tensor, *, token_scaling: bool = False) -> int:

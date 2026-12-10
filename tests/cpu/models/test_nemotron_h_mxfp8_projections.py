@@ -17,10 +17,11 @@ from torch.utils.checkpoint import checkpoint
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 
 from halo import fallbacks
+from halo.kernels import gpu_fallback
 from halo.kernels.lowp import mxfp8_linear
 from halo.kernels.lowp.mxfp8_linear import LinearKernels
 from halo.model_loading.parallel import ep
-from halo.models import gradient_checkpointing
+from halo.models import gradient_checkpointing, kernel_warmups
 from halo.models.families import nemotron_h
 from halo.models.gradient_checkpointing import layer_recompute, scoped_checkpoint_func
 from halo.models.kernel_warmups import declared_forward_tokens, forward_token_budget
@@ -171,6 +172,55 @@ def test_a_gpu_without_the_gemms_reports_it_at_load_whatever_the_runs_length(mon
         nemotron_h.warm_mxfp8_projections(SimpleNamespace(modules=lambda: [mixer]))
     assert warmed == []
     assert fallbacks.taken_fallbacks()["mxfp8-off:gpu"].expected
+
+
+def test_a_warm_up_that_cannot_build_turns_every_projection_bf16_loudly(monkeypatch):
+    """Under the kernel fallback a raising MXFP8 warm-up turns every projection knob off for the process, logs one
+    unexpected kernel-off line, and warms again with nothing left to warm; strict (HALO_KERNEL_FALLBACK=0) re-raises."""
+    monkeypatch.setattr(fallbacks, "_tallies", {})
+    monkeypatch.setattr(kernel_warmups, "_warmups", {})
+    for knob in (
+        "MAMBA_MXFP8_PROJECTIONS",
+        "SHARED_EXPERT_MXFP8",
+        "MLP_MXFP8_PROJECTIONS",
+        "ATTENTION_MXFP8_PROJECTIONS",
+    ):
+        monkeypatch.setattr(nemotron_h, knob, nemotron_h.MXFP8_LINEAR)
+    monkeypatch.setattr(nemotron_h, "supports_mxfp8_gemms", lambda device: True)
+    warmed = []
+
+    def cannot_build(device, shapes):
+        warmed.append(sorted(shapes))
+        raise RuntimeError("cuBLASLt refused the block-scaled GEMM")
+
+    monkeypatch.setattr(nemotron_h, "warm_mxfp8_linear", cannot_build)
+    mixer = object.__new__(nemotron_h.nemotron_modeling.NemotronHMamba2Mixer)
+    weight = functools.partial(SimpleNamespace, is_cuda=True, dtype=torch.bfloat16, device="cuda:0")
+    mixer.__dict__.update(
+        in_proj=SimpleNamespace(weight=weight(shape=(10304, 2688))),
+        out_proj=SimpleNamespace(weight=weight(shape=(2688, 4096))),
+    )
+    model = SimpleNamespace(modules=lambda: [mixer])
+    kernel_warmups.register_kernel_warmup(
+        nemotron_h.warm_mxfp8_projections, fallback=nemotron_h.disable_mxfp8_projections
+    )
+    monkeypatch.setattr(gpu_fallback, "FALL_BACK", False)
+    with pytest.raises(RuntimeError, match="block-scaled"), declared_forward_tokens(0):
+        kernel_warmups.warm_registered_kernels(model)
+    assert nemotron_h.MAMBA_MXFP8_PROJECTIONS is nemotron_h.MXFP8_LINEAR, "strict mode turned the knobs off"
+    monkeypatch.setattr(gpu_fallback, "FALL_BACK", True)
+    with declared_forward_tokens(0):
+        kernel_warmups.warm_registered_kernels(model)
+    assert len(warmed) == 2, "the warm-up ran again over the projections it had just turned off"
+    for knob in (
+        "MAMBA_MXFP8_PROJECTIONS",
+        "SHARED_EXPERT_MXFP8",
+        "MLP_MXFP8_PROJECTIONS",
+        "ATTENTION_MXFP8_PROJECTIONS",
+    ):
+        assert getattr(nemotron_h, knob) is None, knob
+    taken = fallbacks.taken_fallbacks()["kernel-off:warm_mxfp8_projections"]
+    assert not taken.expected
 
 
 def test_the_ep_load_declares_the_runs_tokens_per_forward(monkeypatch):

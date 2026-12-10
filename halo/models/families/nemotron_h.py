@@ -835,6 +835,13 @@ def _takes_no_mxfp8_forward(module: nn.Module) -> bool:
     return shared and 0 < budget < SHARED_EXPERT_MXFP8_MIN_TOKENS
 
 
+def disable_mxfp8_projections() -> None:
+    """Every projection knob's MXFP8 off for the rest of the process, so each projection multiplies in bf16: the fallback
+    of a warm-up that cannot build or load their kernels. Rank-local, as the products are: no wire format reads them."""
+    global MAMBA_MXFP8_PROJECTIONS, MLP_MXFP8_PROJECTIONS, ATTENTION_MXFP8_PROJECTIONS, SHARED_EXPERT_MXFP8
+    MAMBA_MXFP8_PROJECTIONS = MLP_MXFP8_PROJECTIONS = ATTENTION_MXFP8_PROJECTIONS = SHARED_EXPERT_MXFP8 = None
+
+
 def warm_mxfp8_projections(model: nn.Module) -> None:
     """Compile and load what each CUDA Mamba mixer's, MLP's and attention's projections run on MXFP8 under their knobs
     (:func:`warm_mxfp8_linear`), forward and backward, and a relu2 MLP's down projection with relu2 in its quantize
@@ -1183,7 +1190,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_mamba2_kernels, fallback=disable_gluon_kernels, parts=4)
-    register_kernel_warmup(warm_mxfp8_projections)
+    register_kernel_warmup(warm_mxfp8_projections, fallback=disable_mxfp8_projections)
     register_kernel_warmup(warm_block_norm_kernels, fallback=disable_gluon_kernels)
     register_kernel_warmup(warm_moe_kernels)
     if is_global_main_process():
