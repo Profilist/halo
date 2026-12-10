@@ -30,7 +30,7 @@ _target = _Target()
 
 
 def uses_fused_add_norm() -> bool:
-    return env_flag("HALO_FUSED_ADD_NORM", False)
+    return env_flag("HALO_FUSED_ADD_NORM", True)
 
 
 class UnwrittenSum(torch.autograd.Function):

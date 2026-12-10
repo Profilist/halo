@@ -27,10 +27,10 @@ logger = logging.getLogger(__name__)
 
 # On, a plain 1-D FSDP2 wrap serves its input embedding vocab-parallel. The forward keeps the dense lookup's bits; the
 # weight gradient is one fp32 sum over every rank's tokens, rounded once, where FSDP2 rounds each rank's sum first.
-VOCAB_PARALLEL_EMBED = env_flag("HALO_VOCAB_PARALLEL_EMBED", False)
+VOCAB_PARALLEL_EMBED = env_flag("HALO_VOCAB_PARALLEL_EMBED", True)
 # Declared tokens per device per forward up to which it serves: past it the gathered gradient rows outweigh the dense
 # reduce-scatter.
-VOCAB_PARALLEL_EMBED_MAX_TOKENS = env_positive_int("HALO_VOCAB_PARALLEL_EMBED_MAX_TOKENS", 16384)
+VOCAB_PARALLEL_EMBED_MAX_TOKENS = env_positive_int("HALO_VOCAB_PARALLEL_EMBED_MAX_TOKENS", 8192)
 
 # Set on the FSDP2 parameter group of a served embedding, which nothing may all-gather.
 _GROUP_MARK = "halo_vocab_parallel_embedding"

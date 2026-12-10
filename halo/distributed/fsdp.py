@@ -89,7 +89,7 @@ FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 # once the step has queued the rest (the EP experts, about 8 ms of update at Lightning ep8) each group starts its gather
 # as the forward's prefetch would, beside that update; the forward's pre-hooks find them in flight. 0 keeps every
 # gather at the forward's start.
-OPT_OVERLAP = env_flag("HALO_FSDP_OPT_OVERLAP", False)
+OPT_OVERLAP = env_flag("HALO_FSDP_OPT_OVERLAP", True)
 # When no MTP head reuses the untied output head, reduce-scatter and reshard it as soon as its weight gradient
 # accumulates at the start of backward rather than at the root final callback (overlaps its 1.41 GB RS across all
 # decoder layers and frees ~1.31 GiB during backward). 0 restores the deferred root-callback reduce.

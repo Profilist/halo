@@ -109,27 +109,27 @@ def _projection_kernels_knob(name: str, default: str) -> LinearKernels | None:
 
 # MXFP8 operands for the Mamba mixers' in and out projections on forwards of at least HALO_MAMBA_MXFP8_MIN_TOKENS
 # tokens, in every Mamba layer but the first and last HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision
-# costs the most. The threshold is 32,768: on 8x B200 Lightning lost 1.66% at 8192x1 with them on, and 16,384 is
-# unmeasured.
+# costs the most. The threshold is 8,192: on 8x B200 Lightning gained 2.4% at 8192x1 and 2.8% at 16384x1 with them on
+# (run2, Dec 10; the Dec 7 loss of 1.66% at 8192x1 came with the MXFP8 experts and dispatch on too).
 MAMBA_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_MAMBA_MXFP8_PROJECTIONS", "1")
-MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 32768)
+MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 8192)
 MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1)
 # The same for each MLP's up and down projections (a MoE's shared expert, or a block's own MLP) and for attention's Q, K
 # and V (one product over their stacked weights) and output projection, on forwards of at least
 # HALO_DENSE_MXFP8_MIN_TOKENS tokens.
-MLP_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_MLP_MXFP8_PROJECTIONS", "0")
-ATTENTION_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_ATTENTION_MXFP8_PROJECTIONS", "0")
+MLP_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_MLP_MXFP8_PROJECTIONS", "dgrad")
+ATTENTION_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_ATTENTION_MXFP8_PROJECTIONS", "dgrad")
 DENSE_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_DENSE_MXFP8_MIN_TOKENS", 4096)
 # A MoE's shared expert under its own knob, which where set decides it in place of HALO_MLP_MXFP8_PROJECTIONS: on
 # forwards of at least HALO_SHARED_EXPERT_MXFP8_MIN_TOKENS tokens, off the model's first and last
 # HALO_SHARED_EXPERT_MXFP8_EDGE_LAYERS MoE layers.
-SHARED_EXPERT_MXFP8 = _projection_kernels_knob("HALO_SHARED_EXPERT_MXFP8", "0")
+SHARED_EXPERT_MXFP8 = _projection_kernels_knob("HALO_SHARED_EXPERT_MXFP8", "1")
 SHARED_EXPERT_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_SHARED_EXPERT_MXFP8_MIN_TOKENS", 16384)
 SHARED_EXPERT_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_SHARED_EXPERT_MXFP8_EDGE_LAYERS", 1)
 # Attention's Q, K and V as one bf16 product over their stacked weights where they are not on MXFP8: K and V, 256
 # columns each at Lightning's two KV heads, fill few of the GPU's SMs alone, and their input gradients sum into Q's in
 # two more passes. Not bit for bit with three products, so off by default; 1 turns it on.
-ATTENTION_FUSED_QKV = env_flag("HALO_ATTENTION_FUSED_QKV", False)
+ATTENTION_FUSED_QKV = env_flag("HALO_ATTENTION_FUSED_QKV", True)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25

@@ -69,7 +69,7 @@ _ep_layers: weakref.WeakSet = weakref.WeakSet()
 EP_FSDP_REPLICATED = env_flag("HALO_EP_FSDP_REPLICATED", True)
 # The model's final MoE block routes only the rows the fused loss scores: the head alone reads that block's output, so
 # at an unscored row its routed output is never read and its gradient is zero. Off routes every row.
-EP_FINAL_MOE_SCORED_ROWS = env_flag("HALO_EP_FINAL_MOE_SCORED_ROWS", False)
+EP_FINAL_MOE_SCORED_ROWS = env_flag("HALO_EP_FINAL_MOE_SCORED_ROWS", True)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 _sync_free_budget_logged: set[int] = set()
 

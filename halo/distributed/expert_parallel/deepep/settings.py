@@ -85,4 +85,4 @@ EP_MXFP8_RECV_CACHE = env_flag("HALO_EP_MXFP8_RECV_CACHE", True)
 # The gradient a combine's backward dispatches to the expert ranks (the expert output's gradient) travels as MXFP8 rows
 # too, where that layer's forward dispatch sent MXFP8 rows, and is widened back to bf16 rows on arrival: half of the
 # backward dispatch's bytes, for an e4m3-rounded gradient in the activation gradient and down weight gradient GEMMs.
-EP_MXFP8_BACKWARD_DISPATCH = env_flag("HALO_EP_MXFP8_BACKWARD_DISPATCH", False)
+EP_MXFP8_BACKWARD_DISPATCH = env_flag("HALO_EP_MXFP8_BACKWARD_DISPATCH", True)

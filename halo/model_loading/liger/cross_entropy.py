@@ -46,7 +46,7 @@ SKIP_UNLABELLED_ROWS = env_flag("HALO_FUSED_LOSS_SKIP_UNLABELLED", True)
 # MXFP8 operands for the fused loss's head GEMMs at >= 4,096 scored rows, each weight operand quantized once a call:
 # "dx" the input gradient only, so the loss reads bf16 logits; "1" the logits too; "0" neither. The weight gradient
 # stays bf16.
-FLCE_MXFP8 = env_str("HALO_FLCE_MXFP8", "0")
+FLCE_MXFP8 = env_str("HALO_FLCE_MXFP8", "dx")
 if FLCE_MXFP8 not in ("0", "dx", "1"):
     raise ValueError(f"HALO_FLCE_MXFP8={FLCE_MXFP8!r} is not one of '0', 'dx', '1'")
 _FLCE_MXFP8_MIN_ROWS = 4096

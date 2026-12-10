@@ -22,7 +22,7 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 # Place each EP layer's experts from the routing of the run's first optimizer step.
-EXPERT_PLACEMENT = env_flag("HALO_EP_EXPERT_PLACEMENT", False)
+EXPERT_PLACEMENT = env_flag("HALO_EP_EXPERT_PLACEMENT", True)
 
 
 def _ep_layers(model: nn.Module) -> list[EPMoELayerBase]:

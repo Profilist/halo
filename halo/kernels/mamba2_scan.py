@@ -49,7 +49,7 @@ _DECAY_GROUP = 8
 _NARROWEST_BAND = 32
 _BANDED_PROGRAMS = 256
 # The fused dx and dCB kernel takes each step's intra-chunk d(A·dt) by the strict-sum identity, not by direct sums.
-_STRICT_SUM = env_flag("HALO_MAMBA2_STRICT_SUM", False)
+_STRICT_SUM = env_flag("HALO_MAMBA2_STRICT_SUM", True)
 # A step's A·dt under which the exponential flushes every decay across the step to zero, e^-87 being about fp32's
 # smallest normal: the direct sums of its d(A·dt) are exactly zero there.
 _DECAY_UNDERFLOW = tl.constexpr(-87.0)
