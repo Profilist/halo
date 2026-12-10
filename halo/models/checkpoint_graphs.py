@@ -193,6 +193,13 @@ def admits_recompute_free_graphs(layer: nn.Module) -> bool:
     return admits_checkpoint_graphs(layer) and _registration(layer)[2](layer) is None
 
 
+def has_live_graph_capture(layer: nn.Module) -> bool:
+    """Whether ``layer`` holds a capture its calls replay as CUDA graphs, which run no recompute scope."""
+    graphs = getattr(layer, "_checkpoint_graphs", None)
+    captured = None if graphs is None else graphs.captured
+    return captured is not None and not captured.dropped
+
+
 def _capture_resources_for(device: torch.device, *, collective: bool) -> tuple[torch.cuda.Stream, tuple]:
     """One capture stream per device and two memory pools: one for the layers without collectives, one for those with.
     Every graph replays on the step's stream, one at a time, and writes its outputs outside its pool, so the graphs of a

@@ -18,6 +18,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_positive_int
 from halo.fallbacks import record_fallback
 from halo.models.attention.fa4_output_keep import install_fa4_output_keep
+from halo.models.checkpoint_graphs import has_live_graph_capture
 from halo.models.gradient_checkpointing import LayerRecompute, RecomputeReading, layer_recompute
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.loops import is_looped
@@ -153,7 +154,18 @@ class RecomputePlanCallback(TrainerCallback):
             # Once, at the measured step's end, so each recompute's events can be read.
             torch.cuda.synchronize()
         reserved = self.reader.reserved_peak()
-        local = [peak, backward_peak, ratio, self.reader.non_torch(), int(off_shape), int(not read), reserved]
+        # Read only for the verdict when nothing was read: every layer replaying as graphs leaves no scope to read.
+        graphed = bool(self._layers) and all(has_live_graph_capture(layer) for layer in self._layers)
+        local = [
+            peak,
+            backward_peak,
+            ratio,
+            self.reader.non_torch(),
+            int(off_shape),
+            int(not read),
+            reserved,
+            int(not graphed),
+        ]
         for reading in readings:
             local += [
                 reading.keep_bytes,
@@ -163,10 +175,20 @@ class RecomputePlanCallback(TrainerCallback):
                 reading.recompute_microseconds(),
             ]
         world = rank_max(local)
-        peak, backward_peak, ratio, non_torch, off_shape, unread, reserved = world[:7]
+        peak, backward_peak, ratio, non_torch, off_shape, unread, reserved, not_graphed = world[:8]
+        if unread and not not_graphed:
+            record_fallback(
+                "recompute-plan-off:all-graphed",
+                "Recompute plan at step %d: every layer replays as CUDA graphs on every rank, which run no recompute "
+                "scope, so the plan has nothing to read and plans nothing.",
+                step,
+                expected=True,
+            )
+            return
         if unread or off_shape:
             why = (
-                "no checkpointed layer ran a recompute scope (CUDA graphs replay every layer, or no EP layer)"
+                "no checkpointed layer ran a recompute scope, though not every layer replays as CUDA graphs (no EP "
+                "layer, or a checkpoint that opens no scope)"
                 if unread
                 else f"a first pass took other than {self.expected_tokens} tokens, the largest micro-batch"
             )
@@ -185,7 +207,7 @@ class RecomputePlanCallback(TrainerCallback):
             backward_peak=backward_peak,
             reserved_peak=-(-peak * ratio // RESERVED_RATIO_SCALE),
         )
-        fields = [world[7 + 5 * index : 12 + 5 * index] for index in range(len(self._entries))]
+        fields = [world[8 + 5 * index : 13 + 5 * index] for index in range(len(self._entries))]
         keeps = [LayerKeepReading(index, keep, flops, us) for index, (keep, flops, us, _, _) in enumerate(fields)]
         recomputes = [
             LayerUncheckReading(layer, fields[entry][3], fields[entry][4])
