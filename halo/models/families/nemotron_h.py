@@ -129,7 +129,7 @@ SHARED_EXPERT_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_SHARED_EXPERT_MXFP8
 # Attention's Q, K and V as one bf16 product over their stacked weights where they are not on MXFP8: K and V, 256
 # columns each at Lightning's two KV heads, fill few of the GPU's SMs alone, and their input gradients sum into Q's in
 # two more passes. Not bit for bit with three products, so off by default; 1 turns it on.
-ATTENTION_FUSED_QKV = env_flag("HALO_ATTENTION_FUSED_QKV", True)
+ATTENTION_FUSED_QKV = env_flag("HALO_ATTENTION_FUSED_QKV", False)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
@@ -752,7 +752,7 @@ def _patch_model_forward() -> None:
             _link_blocks(self)
         return original_forward(self, *args, **kwargs)
 
-    model_cls.forward = forward
+    patch_layer_forward(model_cls, forward)
 
 
 def _patch_block() -> None:

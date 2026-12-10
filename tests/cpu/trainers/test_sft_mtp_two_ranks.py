@@ -25,6 +25,14 @@ _SAME_CURVE_BAR = 1e-6
 _DIFFERENT_CURVE_BAR = 1e-4
 
 
+@pytest.fixture(autouse=True)
+def _dense_embedding(monkeypatch):
+    """The vocab-parallel embedding (on by default since run2) refuses a model with an MTP head, so a run with no head
+    would take it and a run with one would not: their embedding gradients round differently and the trunks part for
+    that reason alone. Both runs keep FSDP2's dense embedding, so the comparison is the head's alone."""
+    monkeypatch.setenv("HALO_VOCAB_PARALLEL_EMBED", "0")
+
+
 @pytest.fixture(scope="module")
 def corpus(tmp_path_factory):
     return write_entry_corpus(tmp_path_factory.mktemp("corpus") / "rows")

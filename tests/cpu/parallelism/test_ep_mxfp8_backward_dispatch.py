@@ -92,10 +92,11 @@ def _combine_and_backward(dispatcher, handle, owner, *, under: bool, grad: bool 
     return combined
 
 
-def test_the_knob_is_off_by_default():
+def test_the_knob_is_on_by_default():
+    """On since run2 (+0.3% at 8192x6, +0.7% at 32768x1 on 8x B200); 0 sends the gradient as bf16 rows."""
     if "HALO_EP_MXFP8_BACKWARD_DISPATCH" in os.environ:
         pytest.skip("HALO_EP_MXFP8_BACKWARD_DISPATCH is set in this environment")
-    assert settings.EP_MXFP8_BACKWARD_DISPATCH is False
+    assert settings.EP_MXFP8_BACKWARD_DISPATCH is True
 
 
 @pytest.mark.parametrize("under", [False, True])

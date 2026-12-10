@@ -665,7 +665,8 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     )
     assert fingerprint["max_length"] == SEQ and fingerprint["num_layers"] == LAYERS
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
-    assert fingerprint["vocab_parallel_embed"] is False
+    # The plan keys on the knob's value (on by default since run2), so a plan made with it off is not reused.
+    assert fingerprint["vocab_parallel_embed"] is plan_callback.VOCAB_PARALLEL_EMBED
     refused = {
         # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
         "does not pack": build(sft(packing=True), packed_rows=False),
@@ -864,6 +865,8 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
         mock.patch.object(script_entry, "build_recompute_plan_callback", return_value=None) as recompute,
+        # The stand-in model has no modules for expert placement (on by default since run2) to look through.
+        mock.patch.object(script_entry, "build_expert_placement_callback", return_value=None),
     ):
         args = SimpleNamespace(gradient_checkpointing_plan="auto", save_sharded_ep=False)
         assert configure_balancing_and_build_callbacks(

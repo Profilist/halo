@@ -198,6 +198,8 @@ def _refusal(
         return "a multimodal config"
     if module.weight in ignored_params:
         return "FSDP2 leaves the weight out"
+    if dp_mesh is None:
+        return "no data-parallel mesh"
     if dp_mesh.ndim != 1:
         return f"the data-parallel mesh is {dp_mesh.ndim}-D (HSDP)"
     world = dp_mesh.size()
