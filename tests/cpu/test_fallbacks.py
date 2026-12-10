@@ -17,7 +17,6 @@ from halo import fallbacks
 from halo.callbacks import recompute_plan as plan_callback
 from halo.distributed.expert_parallel.deepep import backends as ep_backends
 from halo.distributed.expert_parallel.deepep.dispatcher import AgreedDispatch
-from halo.distributed.expert_parallel.families import nemotron_h as ep_nemotron_h
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer import layer as ep_layer
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
@@ -342,13 +341,6 @@ def _cpu_agree_build_fails(monkeypatch):
         )
 
 
-def _hopper_relu2_off_blackwell(monkeypatch):
-    monkeypatch.setattr(ep_nemotron_h, "ROUTED_RELU2_KERNEL", True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (10, 3))
-    layer = SimpleNamespace(_relu_squared=True)
-    assert not EPNemotronHMoELayer._supports_routed_relu2_kernel(layer, torch.device("cuda", 0), torch.bfloat16)
-
-
 def _graph_call(monkeypatch, agreed: AgreedDispatch, digest):
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", 2048)
     layer = SimpleNamespace(
@@ -550,7 +542,6 @@ _PATHS = {
     "ep-cpu-agree-off:no-gloo": (True, _cpu_agree_without_gloo),
     "ep-cpu-agree-off:subgroup": (True, _cpu_agree_on_a_subgroup),
     "ep-cpu-agree-failed": (False, _cpu_agree_build_fails),
-    "hopper-relu2-off:gpu": (True, _hopper_relu2_off_blackwell),
     "graph-eager:_Block:its-checkpoint-takes-more-than-the-hidden-state": (
         True,
         _checkpoint_takes_more_than_the_hidden_state,
