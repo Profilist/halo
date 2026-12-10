@@ -21,7 +21,8 @@ class _EPTrainer(GradientClippingMixin):
         self.accelerator = SimpleNamespace(clip_grad_norm_=None)
         self.parallelism_config = SimpleNamespace(is_tp_mode=False)
         self._ep_layers = lambda: [object()]
-        self._ep_config = SimpleNamespace()
+        # No post-backward sweep, so the clip installs no early expert norm (HALO_EP_CLIP_EARLY_EXPERT_NORM).
+        self._ep_config = SimpleNamespace(runs_post_backward_sweep=False, sweep_reduces_across_replicas=False)
         self._install_ep_clip()
 
     def _run_deferred_grad_sweep(self) -> None:
