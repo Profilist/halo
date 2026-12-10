@@ -59,8 +59,9 @@ _FLAT_SCALE_COLUMNS = 16384
 # The label count of the fused loss in flight, which the causal-LM forward starts copying to the host before its backbone
 # runs and the labelled-rows forward reads, as Liger's autograd function calls that forward with a fixed signature.
 _pending_label_count: ContextVar[_HostLabelCount | None] = ContextVar("pending_label_count", default=None)
-# The targets of the training causal-LM forward in flight while its backbone runs, read through get_scored_rows.
-_scored_targets: ContextVar[_ScoredTargets | None] = ContextVar("scored_targets", default=None)
+# The scored-row mask of the training causal-LM forward in flight while its backbone runs, read through
+# get_scored_rows: built on its first read, so a forward nothing asks builds none.
+_scored_rows: ContextVar[Callable[[], torch.Tensor] | None] = ContextVar("scored_rows", default=None)
 # Whether each model seen carries a multi-token head, whose drafts read the final hidden state at every row.
 _carries_mtp_head: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDictionary()
 
@@ -96,26 +97,13 @@ class _HostLabelCount:
         return self._count.read()
 
 
-class _ScoredTargets:
-    """A forward's targets, whose scored-row mask is built on its first read, so a forward nothing asks builds none."""
-
-    def __init__(self, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int):
-        self._targets = (labels, shift_labels, ignore_index)
-        self._rows: torch.Tensor | None = None
-
-    def rows(self) -> torch.Tensor:
-        if self._rows is None:
-            self._rows = _resolve_scored_rows(*self._targets)
-        return self._rows
-
-
 def get_scored_rows() -> torch.Tensor | None:
     """The ``[rows]`` bool mask of the rows the fused loss scores, flattened as the backbone flattens its tokens, while
     the backbone of a training causal-LM forward that returns no logits and no hidden states runs: only the head reads
     the final hidden state, and at an unscored row its value is never read and its gradient is zero. None elsewhere,
     and on a model carrying a multi-token head."""
-    targets = _scored_targets.get()
-    return None if targets is None else targets.rows()
+    rows = _scored_rows.get()
+    return None if rows is None else rows()
 
 
 def _has_no_mtp_head(model: nn.Module) -> bool:
@@ -603,22 +591,21 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
+        ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
         # Started before the backbone, whose forward its copy then runs beside.
         label_count = (
-            _HostLabelCount(labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
-            if skip_logits and SKIP_UNLABELLED_ROWS
-            else None
+            _HostLabelCount(labels, shift_labels, ignore_index) if skip_logits and SKIP_UNLABELLED_ROWS else None
         )
 
         returns_hidden_states = kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))
-        scored_targets = (
-            _ScoredTargets(labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+        scored_rows = (
+            functools.cache(functools.partial(_resolve_scored_rows, labels, shift_labels, ignore_index))
             if skip_logits and self.training and not returns_hidden_states and _has_no_mtp_head(self)
             else None
         )
 
         cache_name = resolve_cache_name(self.model.forward)
-        scope = _scored_targets.set(scored_targets)
+        scope = _scored_rows.set(scored_rows)
         try:
             outputs = self.model(
                 input_ids=input_ids,
@@ -630,7 +617,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 **kwargs,
             )
         finally:
-            _scored_targets.reset(scope)
+            _scored_rows.reset(scope)
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
