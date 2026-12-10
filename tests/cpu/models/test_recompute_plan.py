@@ -15,7 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from halo import fallbacks
 from halo.callbacks import recompute_plan as plan_callback
-from halo.callbacks.gradient_checkpointing_plan import MemoryReader
+from halo.callbacks.gradient_checkpointing_plan import MEASURE_STEP, MemoryReader
 from halo.callbacks.recompute_plan import RecomputePlanCallback, resolve_recompute_plan_refusal
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.gradient_checkpointing import (
@@ -365,6 +365,39 @@ class _Elapsed:
 
     def elapsed_time(self, _end) -> float:
         return self.milliseconds
+
+
+@pytest.mark.parametrize(
+    ("captured", "kind", "expected"),
+    [
+        ((True, True), "recompute-plan-off:all-graphed", True),
+        ((True, False), "recompute-plan-off:unread", False),
+        ((False, False), "recompute-plan-off:unread", False),
+    ],
+    ids=["every_layer_graphed", "one_layer_eager", "no_layer_graphed"],
+)
+def test_a_step_with_nothing_to_read_is_expected_only_where_every_layer_replays_as_graphs(
+    monkeypatch, captured, kind, expected
+):
+    """At short forwards every layer replays a recompute-free capture, which runs no recompute scope, so the measured
+    step reads nothing by design; a layer off the graphs that still read nothing is the plan turned off."""
+    monkeypatch.setattr(fallbacks, "_tallies", {})
+    layers = [nn.Linear(2, 2) for _ in captured]
+    for layer, live in zip(layers, captured, strict=True):
+        layer.gradient_checkpointing = True
+        if live:
+            layer._checkpoint_graphs = SimpleNamespace(captured=SimpleNamespace(dropped=False))
+    monkeypatch.setattr(plan_callback, "plan_layers", lambda _model: layers)
+    reader = _reader(peak=40 * GIB, reserved=50 * GIB, non_torch=4 * GIB)
+    callback = RecomputePlanCallback(expected_tokens=1024, total_device_bytes=100 * GIB, margin=0.1, reader=reader)
+    state = SimpleNamespace(global_step=0)
+    for _ in range(MEASURE_STEP):
+        callback.on_step_begin(None, state, None, model=None)
+        callback.on_pre_optimizer_step(None, state, None)
+        callback.on_step_end(None, state, None)
+    taken = fallbacks.taken_fallbacks()
+    assert list(taken) == [kind] and taken[kind].expected is expected
+    assert not callback.kept and not callback.unchecked, "a step that read nothing planned keeps"
 
 
 def _callback_worker(rank: int, out_dir: str, case: str):
