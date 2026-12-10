@@ -827,11 +827,12 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         bf16_count = sum(p.numel() for p in bf16_params)
         fp32_count = sum(p.numel() for g in grouped for p in g["params"] if p.dtype == torch.float32)
         launch_device = next((p.device for p in bf16_params if p.is_cuda), None)
-        bf16_step = (
-            "eager step"
-            if launch_device is None
-            else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
-        )
+        bf16_step = "eager step"
+        if launch_device is not None:
+            per_launch = _tensors_per_launch(launch_device)
+            if ADAMW_FAST_KERNEL and per_launch > 1:
+                per_launch = _FAST_MAX_TENSORS_PER_LAUNCH
+            bf16_step = f"fused Triton step, up to {per_launch} per launch"
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
