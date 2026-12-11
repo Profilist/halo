@@ -81,6 +81,9 @@ def _fence_outcomes(rank: int, tmp_dir: str) -> None:
     # Global rank 0 is the shared-filesystem writer, so the failure sits on the other rank.
     record("fs_aware_makedirs", lambda: fs_aware_makedirs(os.path.join(tmp_dir, BLOCKING_FILE, "cache")))
     record("barrier_on_exit", failing_write)
+    # The joined warm-up alone: an earlier test's run setup can leave FA4's cache variables set, which would add the
+    # ranks' split pass ahead of it.
+    whole_model.SPLIT_FA4_WARMUP = False
     whole_model.warm_fa4_kernels = _fa4_compile_failing_on_one_rank
     whole_model.warm_flex_sliding_kernels = _no_flex_compile
     whole_model._warm_frozen_bank_kernels = lambda model: None
