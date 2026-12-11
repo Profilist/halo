@@ -10,11 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from datasets import Dataset
 from torch import nn
 from transformers import TrainerState
 
 from halo import fallbacks
 from halo.callbacks import recompute_plan as plan_callback
+from halo.data.preprocessed import fast_text, preparation
+from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.distributed.expert_parallel.deepep import backends as ep_backends
 from halo.distributed.expert_parallel.deepep.dispatcher import AgreedDispatch
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
@@ -493,6 +496,31 @@ def _python_tokenizer(monkeypatch):
     assert resolve_tokenizer_backend(tokenizer, "hf") is tokenizer
 
 
+_RAW_TEXT = PreprocessingConfig(model_name_or_path="tiny", mode="text", text_field="text", pack_sequences=True)
+
+
+def _raw_text_column_not_strings(monkeypatch):
+    monkeypatch.setattr(fast_text, "FAST_TEXT_PREP", True)
+    split = Dataset.from_dict({"text": [1, 2]})
+    assert fast_text.try_fast_tokenize_text(split, SimpleNamespace(), _RAW_TEXT, "train") is None
+
+
+def _raw_text_ids_unverified(monkeypatch):
+    monkeypatch.setattr(fast_text, "FAST_TEXT_PREP", True)
+    monkeypatch.setattr(fast_text, "_verified_ids", lambda *args: fast_text._Decline("ids differ", expected=False))
+    split = Dataset.from_dict({"text": ["a", "b"]})
+    assert fast_text.try_fast_tokenize_text(split, SimpleNamespace(name_or_path="tiny"), _RAW_TEXT, "train") is None
+
+
+def _raw_text_pack_on_many_ranks(monkeypatch):
+    rows = Dataset.from_dict({"input_ids": [[1, 2]]})
+    monkeypatch.setattr(preparation, "FAST_TEXT_PREP", True)
+    monkeypatch.setattr(preparation, "is_multi_rank_run", lambda: True)
+    monkeypatch.setattr(preparation, "tokenize_dataset", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(preparation, "coordinated_pack", lambda dataset, **kwargs: dataset)
+    assert preparation._tokenize_splits({"train": rows}, None, _RAW_TEXT, None)["train"] is rows
+
+
 # kind -> (expected, trigger)
 _PATHS = {
     "kernel-off:the-Gluon-kernels": (False, _kernel_warm_up_raises),
@@ -538,6 +566,9 @@ _PATHS = {
     "adamw-bf16-per-tensor": (True, _adamw_one_tensor_per_launch),
     "muon-torch-newton-schulz": (False, _muon_without_its_kernels),
     "tokenizer-python-backend": (False, _python_tokenizer),
+    "fast-text-prep-gate": (True, _raw_text_column_not_strings),
+    "fast-text-prep-ids": (False, _raw_text_ids_unverified),
+    "fast-text-prep-pack": (True, _raw_text_pack_on_many_ranks),
 }
 
 

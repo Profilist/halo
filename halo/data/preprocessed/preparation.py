@@ -8,13 +8,16 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import coordinated_pack, pack_in_memory, resolve_map_num_proc
+from halo.data.preprocessed.fast_text import FAST_TEXT_PREP
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
+from halo.fallbacks import record_fallback
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +133,25 @@ def _tokenize_splits(
         if split_data is None:
             continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
-        if config.pack_sequences:
+        raw_text = FAST_TEXT_PREP and config.mode == "text" and not config.is_vlm
+        single = raw_text and not is_multi_rank_run()
+        if config.pack_sequences and raw_text and not single:
+            record_fallback(
+                "fast-text-prep-pack",
+                "packing '%s' with the rank-coordinated pack: a multi-rank run shares its cache file",
+                split,
+                expected=True,
+            )
+        if config.pack_sequences and single:
+            # One process packs every split alone, so the rank-coordinated cache file buys nothing.
+            rows = pack_in_memory(
+                rows,
+                config.max_length,
+                config.packing_strategy,
+                split=split,
+                num_proc=resolve_map_num_proc(config.num_proc),
+            )
+        elif config.pack_sequences:
             rows = coordinated_pack(
                 rows,
                 seq_length=config.max_length,

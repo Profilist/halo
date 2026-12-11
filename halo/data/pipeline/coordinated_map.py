@@ -1,6 +1,7 @@
 """Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
+import concurrent.futures
 import contextlib
 import functools
 import inspect
@@ -259,6 +260,16 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
+@contextlib.contextmanager
+def logged_operation(operation_name: str):
+    """The start and end lines a coordinated operation logs on its load rank, around work one process runs alone, so a
+    reader of those lines (the reference kit's stage clock) times it the same way."""
+    label = f"[{operation_name}] Main (rank {get_global_rank()})"
+    logger.info(f"{label}...")
+    yield
+    logger.info(f"{label} completed")
+
+
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
     """``(result, failure)``, any ``BaseException`` recorded: a rank-local raise would strand the peers in the join
     that follows, which raises it on every rank."""
@@ -428,6 +439,25 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+
+
+def pack_in_memory(
+    dataset: Dataset, seq_length: int, strategy: str = "bfd", split: str = "train", num_proc: int = DATASET_NUM_PROC
+) -> Dataset:
+    """:func:`coordinated_pack`'s rows for a single process, packed on ``num_proc`` threads into memory: the same
+    ``_PACK_BATCH_ROWS``-row batches through the same packers, joined in order, with no worker processes and no cache
+    file. Not collective: a multi-rank run packs with :func:`coordinated_pack`."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    if not len(dataset):
+        raise ValueError("Cannot pack a split with no rows.")
+    documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
+    rows, packer = documents.with_format("arrow"), _TRL_PACKERS[strategy]
+    starts = range(0, len(dataset), _PACK_BATCH_ROWS)
+    workers = max(1, min(num_proc, len(starts)))
+    with logged_operation(f"packing the {split} split"), concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        tables = list(pool.map(lambda start: packer(rows[start : start + _PACK_BATCH_ROWS], seq_length), starts))
+    return Dataset(pa.concat_tables(tables))
 
 
 def coordinated_pack(
