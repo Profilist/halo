@@ -92,7 +92,7 @@ def test_slices_and_the_p90_pool_every_ranks_episodes(monkeypatch):
     ]
     payloads = []
 
-    def keep_the_peers_states(records, layout, group, key_mismatch_error):
+    def keep_the_peers_states(records, layout, group, key_mismatch_error, ahead=None):
         payloads.append(rank_states(records))
         return payloads[-1], layout
 
@@ -101,7 +101,7 @@ def test_slices_and_the_p90_pool_every_ranks_episodes(monkeypatch):
     monkeypatch.setattr(
         world_metrics,
         "_world_states",
-        lambda records, layout, group, key_mismatch_error: (
+        lambda records, layout, group, key_mismatch_error, ahead=None: (
             pooled_states([rank_states(records), *payloads], key_mismatch_error),
             layout,
         ),

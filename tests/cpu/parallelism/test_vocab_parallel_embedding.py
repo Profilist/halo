@@ -29,7 +29,6 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed
 from halo.distributed.vocab_parallel_embedding import (
     find_vocab_parallel_embedding,
     install_vocab_parallel_embedding,
-    is_vocab_parallel_group,
 )
 from halo.fallbacks import taken_fallbacks
 from halo.models.introspection.module_tree import input_embedding_backbone
@@ -110,7 +109,7 @@ def _assert_never_gathered(model: nn.Module) -> None:
     embedding = model.get_input_embeddings()
     group = embedding._get_fsdp_state()._fsdp_param_group
     (fsdp_param,) = group.fsdp_params
-    assert is_vocab_parallel_group(group) and group.is_sharded
+    assert group.is_sharded
     assert not hasattr(fsdp_param, "_unsharded_param"), "the served embedding was all-gathered"
     assert embedding.weight is fsdp_param.sharded_param
     with pytest.raises(RuntimeError, match="never all-gathered"):

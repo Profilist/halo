@@ -347,42 +347,16 @@ def _sum_squares_kernel(
 
 def sum_of_squares(tensors: Sequence[Tensor]) -> Tensor:
     """The fp32 sum of every element's square over contiguous ``tensors`` of one dtype and device, 0-dim: one launch
-    per :data:`_MAX_TENSORS_PER_LAUNCH` tensors, each program a run of blocks of one tensor, then a fixed-order sum of
-    the programs' partials, so it repeats bit for bit. The clip's norm, at the bandwidth AdamWBF16's step reaches."""
+    per launch table of tensors, each program a run of blocks of one tensor, then a fixed-order sum of the programs'
+    partials, so it repeats bit for bit. The clip's norm, at the bandwidth AdamWBF16's step reaches."""
+    fast = ADAMW_FAST_KERNEL and bool(tensors) and tensors[0].is_cuda
+    table_size = _FAST_MAX_TENSORS_PER_LAUNCH if fast else _MAX_TENSORS_PER_LAUNCH
+    block_size = _SOS_FAST_BLOCK if fast else SR_BLOCK_SIZE
+    blocks_per_program = _SOS_FAST_BLOCKS_PER_PROGRAM if fast else _BLOCKS_PER_PROGRAM
+    per_program = block_size * blocks_per_program
     partials = []
-    if ADAMW_FAST_KERNEL and tensors and tensors[0].is_cuda:
-        per_program = _SOS_FAST_BLOCK * _SOS_FAST_BLOCKS_PER_PROGRAM
-        for start in range(0, len(tensors), _FAST_MAX_TENSORS_PER_LAUNCH):
-            chunk = [t for t in tensors[start : start + _FAST_MAX_TENSORS_PER_LAUNCH] if t.numel()]
-            if not chunk:
-                continue
-            base, size, firsts, programs = chunk[0], chunk[0].element_size(), [], 0
-            for tensor in chunk:
-                firsts.append(programs)
-                programs += -(-tensor.numel() // per_program)
-            rows = [firsts, [t.numel() for t in chunk], [(t.data_ptr() - base.data_ptr()) // size for t in chunk]]
-            index = _stage_to_device(rows, torch.int64, base.device)
-            out = torch.empty(programs, dtype=torch.float32, device=base.device)
-            aligned = all(t.data_ptr() % 16 == 0 and t.numel() % 16 == 0 for t in chunk)
-            _sum_squares_fast_kernel[(programs,)](
-                base,
-                index,
-                out,
-                len(chunk),
-                ALIGNED=aligned,
-                TABLE_SIZE=_FAST_MAX_TENSORS_PER_LAUNCH,
-                BLOCKS_PER_PROGRAM=_SOS_FAST_BLOCKS_PER_PROGRAM,
-                BLOCK_SIZE=_SOS_FAST_BLOCK,
-                num_warps=_SOS_FAST_NUM_WARPS,
-            )
-            partials.append(out)
-        if not partials:
-            return torch.zeros((), dtype=torch.float32)
-        return partials[0].sum() if len(partials) == 1 else torch.cat(partials).sum()
-
-    per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
-    for start in range(0, len(tensors), _MAX_TENSORS_PER_LAUNCH):
-        chunk = [t for t in tensors[start : start + _MAX_TENSORS_PER_LAUNCH] if t.numel()]
+    for start in range(0, len(tensors), table_size):
+        chunk = [t for t in tensors[start : start + table_size] if t.numel()]
         if not chunk:
             continue
         base, size, firsts, programs = chunk[0], chunk[0].element_size(), [], 0
@@ -390,17 +364,34 @@ def sum_of_squares(tensors: Sequence[Tensor]) -> Tensor:
             firsts.append(programs)
             programs += -(-tensor.numel() // per_program)
         rows = [firsts, [t.numel() for t in chunk], [(t.data_ptr() - base.data_ptr()) // size for t in chunk]]
-        index = torch.tensor(rows, dtype=torch.int64)
-        if base.is_cuda:
-            # A pageable copy would synchronize the stream.
-            index = index.pin_memory().to(base.device, non_blocking=True)
-        out = torch.empty(programs, dtype=torch.float32, device=base.device)
-        _sum_squares_kernel[(programs,)](
-            base, index, out, len(chunk), TABLE_SIZE=_MAX_TENSORS_PER_LAUNCH, BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
-            BLOCK_SIZE=SR_BLOCK_SIZE,
-        )  # fmt: skip
+        if fast:
+            index = _stage_to_device(rows, torch.int64, base.device)
+            out = torch.empty(programs, dtype=torch.float32, device=base.device)
+            _sum_squares_fast_kernel[(programs,)](
+                base,
+                index,
+                out,
+                len(chunk),
+                ALIGNED=all(t.data_ptr() % 16 == 0 and t.numel() % 16 == 0 for t in chunk),
+                TABLE_SIZE=table_size,
+                BLOCKS_PER_PROGRAM=blocks_per_program,
+                BLOCK_SIZE=block_size,
+                num_warps=_SOS_FAST_NUM_WARPS,
+            )
+        else:
+            index = torch.tensor(rows, dtype=torch.int64)
+            if base.is_cuda:
+                # A pageable copy would synchronize the stream.
+                index = index.pin_memory().to(base.device, non_blocking=True)
+            out = torch.empty(programs, dtype=torch.float32, device=base.device)
+            _sum_squares_kernel[(programs,)](
+                base, index, out, len(chunk), TABLE_SIZE=table_size, BLOCKS_PER_PROGRAM=blocks_per_program,
+                BLOCK_SIZE=block_size,
+            )  # fmt: skip
         partials.append(out)
-    return torch.cat(partials).sum() if partials else torch.zeros((), dtype=torch.float32)
+    if not partials:
+        return torch.zeros((), dtype=torch.float32)
+    return partials[0].sum() if len(partials) == 1 else torch.cat(partials).sum()
 
 
 class _FusedUpdate(NamedTuple):
@@ -463,9 +454,9 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
-    """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
-    argument) and the total program count. An empty update owns no program."""
+def _launch_rows(updates: Sequence[_FusedUpdate]) -> tuple[list[list[int]], list[tuple[float, ...]], int]:
+    """The index table's rows, the scalar table's rows and the total program count. An empty update owns no
+    program."""
     # One launch shares each role's dtype, so the first update's tensors give every role's base and element size.
     bases = [tensor.data_ptr() for tensor in updates[0].tensors]
     sizes = [tensor.element_size() for tensor in updates[0].tensors]
@@ -489,9 +480,14 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
                 )
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
-    index = torch.tensor(rows, dtype=torch.int64)
-    hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
-    return index, hparams, num_programs
+    return rows, list(zip(*(update.hparams for update in updates), strict=True)), num_programs
+
+
+def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
+    """:func:`_launch_rows` as the int64 index table, the fp32 scalar table (rounded from Python floats as the launcher
+    rounds a float argument) and the total program count."""
+    rows, hparam_rows, num_programs = _launch_rows(updates)
+    return torch.tensor(rows, dtype=torch.int64), torch.tensor(hparam_rows, dtype=torch.float32), num_programs
 
 
 def _launch_fused(
@@ -554,29 +550,7 @@ def _fused_adam_bf16_step_fast(
 ) -> None:
     """Fast multi-tensor AdamWBF16 launch: 128-bit 1D vectorization, per-tensor power-of-two divisor in row 8, and
     reusable pinned host staging."""
-    bases = [tensor.data_ptr() for tensor in updates[0].tensors]
-    sizes = [tensor.element_size() for tensor in updates[0].tensors]
-    per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
-    rows: list[list[int]] = [[] for _ in range(_INDEX_ROWS)]
-    first_programs, numels, seeds = rows[_ROW_FIRST_PROGRAM], rows[_ROW_NUMEL], rows[_ROW_SEED]
-    offsets = [rows[row] for row in _ROLE_ROWS]
-    num_programs = 0
-    for update in updates:
-        n = update.tensors[0].numel()
-        first_programs.append(num_programs)
-        numels.append(n)
-        seeds.append(update.seed)
-        for column, tensor, base, size in zip(offsets, update.tensors, bases, sizes, strict=True):
-            byte_offset = tensor.data_ptr() - base
-            if tensor.numel() != n or not tensor.is_contiguous() or byte_offset % size:
-                raise ValueError(
-                    f"AdamWBF16 steps contiguous, element-aligned local shards: got a {tuple(tensor.shape)} "
-                    f"tensor with strides {tensor.stride()} at byte offset {byte_offset} beside a "
-                    f"{n}-element parameter"
-                )
-            column.append(byte_offset // size)
-        num_programs += (n + per_program - 1) // per_program
-    hparam_rows = list(zip(*(update.hparams for update in updates), strict=True))
+    rows, hparam_rows, num_programs = _launch_rows(updates)
     hparam_rows.append(tuple(1.0 / d for d in divisors))
     device = updates[0].tensors[0].device
     index = _stage_to_device(rows, torch.int64, device)
@@ -662,7 +636,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_90/100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     _STEP_SKIP_STEP_ONLY = True
 
@@ -743,13 +717,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             return scales[divisor]
 
         skip = self._take_step_skip(self.param_groups)
+
+        def launch_fused(updates: list[_FusedUpdate]) -> None:
+            if ADAMW_FAST_KERNEL and _tensors_per_launch(updates[0].tensors[0].device) > 1:
+                _fused_adam_bf16_step_fast(updates, [divisors.get(id(u.param), 1) for u in updates], grad_scale, skip)
+            else:
+                _fused_adam_bf16_step(updates, scale_of(updates[0].param), skip)
+
         lead, after_lead = self._lead if self._lead is not None else (None, None)
         fused_params = []
         # The lead's launches, then its hook, then every other parameter's.
         for leading in (True, False) if lead is not None else (None,):
             # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
             pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-            pending_fast: dict[tuple, tuple[list[_FusedUpdate], list[int]]] = {}
             for group in self.param_groups:
                 # They carry the group's hyperparameters, so they live per group (and dtype).
                 flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -773,21 +753,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         if not update.tensors[0].numel():
                             continue
                         device = update.tensors[0].device
-                        if ADAMW_FAST_KERNEL and _tensors_per_launch(device) > 1:
-                            bucket = pending_fast.get(update.group_key)
-                            if bucket is None:
-                                bucket = pending_fast[update.group_key] = ([], [])
-                            bucket[0].append(update)
-                            bucket[1].append(divisors.get(id(p), 1))
-                            if len(bucket[0]) == _FAST_MAX_TENSORS_PER_LAUNCH:
-                                _fused_adam_bf16_step_fast(bucket[0], bucket[1], grad_scale, skip)
-                                bucket[0].clear()
-                                bucket[1].clear()
-                            continue
-                        launch = pending[(update.group_key, divisors.get(id(p), 1))]
+                        fast = ADAMW_FAST_KERNEL and _tensors_per_launch(device) > 1
+                        # The fast kernel reads each tensor's divisor from its table; the other takes one scale.
+                        launch = pending[update.group_key if fast else (update.group_key, divisors.get(id(p), 1))]
                         launch.append(update)
-                        if len(launch) == _tensors_per_launch(device):
-                            _fused_adam_bf16_step(launch, scale_of(p), skip)
+                        if len(launch) == (_FAST_MAX_TENSORS_PER_LAUNCH if fast else _tensors_per_launch(device)):
+                            launch_fused(launch)
                             launch.clear()
                         continue
                     beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -831,12 +802,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                     p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-            for launch_updates, launch_divisors in pending_fast.values():
-                if launch_updates:
-                    _fused_adam_bf16_step_fast(launch_updates, launch_divisors, grad_scale, skip)
             for launch in pending.values():
                 if launch:
-                    _fused_adam_bf16_step(launch, scale_of(launch[0].param), skip)
+                    launch_fused(launch)
             if leading:
                 after_lead()
         if fused_params:
@@ -859,11 +827,12 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         bf16_count = sum(p.numel() for p in bf16_params)
         fp32_count = sum(p.numel() for g in grouped for p in g["params"] if p.dtype == torch.float32)
         launch_device = next((p.device for p in bf16_params if p.is_cuda), None)
-        bf16_step = (
-            "eager step"
-            if launch_device is None
-            else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
-        )
+        bf16_step = "eager step"
+        if launch_device is not None:
+            per_launch = _tensors_per_launch(launch_device)
+            if ADAMW_FAST_KERNEL and per_launch > 1:
+                per_launch = _FAST_MAX_TENSORS_PER_LAUNCH
+            bf16_step = f"fused Triton step, up to {per_launch} per launch"
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"

@@ -168,7 +168,7 @@ def test_drain_folds_once_per_log_on_every_rank_however_many_microbatches(cp):
         with mock.patch.object(
             world_metrics,
             "_world_states",
-            side_effect=lambda records, layout, group, key_mismatch_error: (rank_states(records), layout),
+            side_effect=lambda records, layout, group, key_mismatch_error, ahead=None: (rank_states(records), layout),
         ) as fold:
             rank._drain_loss_metrics()
         assert fold.call_count == 1

@@ -21,9 +21,9 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.env import env_flag, env_str
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
-from halo.kernels.lowp.mxfp8_linear import input_grad_operand, mxfp8_mm, supports_mxfp8_linear
+from halo.kernels.pinned_staging import PendingRead
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -35,20 +35,14 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Liger's own fused-loss forward, for the options :func:`_fused_loss_forward` leaves to it.
 _LIGER_FLCE_FORWARD = liger_flce_ops.fused_linear_cross_entropy_forward
-# Liger's cross-entropy kernel takes each rank's label count as an int, which Triton specializes on divisibility by 16:
-# the first step whose count turns divisible compiles a second binary mid-run. This copy never specializes on it.
+# Liger's cross-entropy kernel takes each rank's label count as an int, which Triton specializes on divisibility by
+# 16: the first step whose count turns divisible compiles a second binary mid-run. This copy never specializes on it.
 _CROSS_ENTROPY_KERNEL = triton.jit(do_not_specialize=["n_non_ignore", "sum_non_ignore_weight"])(
     liger_ce_ops.liger_cross_entropy_kernel.fn
 )
 # The fused loss runs its head GEMMs and cross-entropy over the labelled rows only, its gradient zero elsewhere as the
 # kernel writes it; off, over every row as Liger does.
 SKIP_UNLABELLED_ROWS = env_flag("HALO_FUSED_LOSS_SKIP_UNLABELLED", True)
-# The fused loss's input-gradient GEMM on MXFP8 at >= 4,096 scored rows, its weight operand quantized once a call: "dx"
-# on, so the loss still reads bf16 logits; "0" off. The weight gradient stays bf16.
-FLCE_MXFP8 = env_str("HALO_FLCE_MXFP8", "dx")
-if FLCE_MXFP8 not in ("0", "dx"):
-    raise ValueError(f"HALO_FLCE_MXFP8={FLCE_MXFP8!r} is not one of '0', 'dx'")
-_FLCE_MXFP8_MIN_ROWS = 4096
 # The labelled rows round up to a multiple of this many, unlabelled rows filling the rest, so the head GEMMs take one of
 # the few row counts the load-time warm-up ran: a new count each step makes cuBLAS choose, and at some counts load
 # (~0.35 s once on one B200), a kernel mid-run.
@@ -65,8 +59,9 @@ _FLAT_SCALE_COLUMNS = 16384
 # The label count of the fused loss in flight, which the causal-LM forward starts copying to the host before its backbone
 # runs and the labelled-rows forward reads, as Liger's autograd function calls that forward with a fixed signature.
 _pending_label_count: ContextVar[_HostLabelCount | None] = ContextVar("pending_label_count", default=None)
-# The targets of the training causal-LM forward in flight while its backbone runs, read through get_scored_rows.
-_scored_targets: ContextVar[_ScoredTargets | None] = ContextVar("scored_targets", default=None)
+# The scored-row mask of the training causal-LM forward in flight while its backbone runs, read through
+# get_scored_rows: built on its first read, so a forward nothing asks builds none.
+_scored_rows: ContextVar[Callable[[], torch.Tensor] | None] = ContextVar("scored_rows", default=None)
 # Whether each model seen carries a multi-token head, whose drafts read the final hidden state at every row.
 _carries_mtp_head: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDictionary()
 
@@ -89,15 +84,7 @@ class _HostLabelCount:
 
     def __init__(self, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int):
         self.rows = (shift_labels if shift_labels is not None else labels).numel()
-        count = _resolve_scored_rows(labels, shift_labels, ignore_index).sum()
-        self._landed = None
-        if count.is_cuda:
-            self._host = torch.empty((), dtype=count.dtype, pin_memory=True)
-            self._host.copy_(count, non_blocking=True)
-            self._landed = torch.cuda.Event()
-            self._landed.record()
-        else:
-            self._host = count
+        self._count = PendingRead(_resolve_scored_rows(labels, shift_labels, ignore_index).sum())
 
     def count_for(self, target: torch.Tensor) -> int:
         """The count, once its copy lands; raises where ``target`` is not the flattened targets it counted."""
@@ -107,22 +94,7 @@ class _HostLabelCount:
                 f"{self.rows}: _fused_causal_lm_loss scopes the count to its one Liger call, so another fused loss "
                 f"ran inside that scope."
             )
-        if self._landed is not None:
-            self._landed.synchronize()
-        return int(self._host)
-
-
-class _ScoredTargets:
-    """A forward's targets, whose scored-row mask is built on its first read, so a forward nothing asks builds none."""
-
-    def __init__(self, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int):
-        self._targets = (labels, shift_labels, ignore_index)
-        self._rows: torch.Tensor | None = None
-
-    def rows(self) -> torch.Tensor:
-        if self._rows is None:
-            self._rows = _resolve_scored_rows(*self._targets)
-        return self._rows
+        return self._count.read()
 
 
 def get_scored_rows() -> torch.Tensor | None:
@@ -130,8 +102,8 @@ def get_scored_rows() -> torch.Tensor | None:
     the backbone of a training causal-LM forward that returns no logits and no hidden states runs: only the head reads
     the final hidden state, and at an unscored row its value is never read and its gradient is zero. None elsewhere,
     and on a model carrying a multi-token head."""
-    targets = _scored_targets.get()
-    return None if targets is None else targets.rows()
+    rows = _scored_rows.get()
+    return None if rows is None else rows()
 
 
 def _has_no_mtp_head(model: nn.Module) -> bool:
@@ -287,21 +259,8 @@ def _fused_loss_forward(**options):
     if not _takes_labelled_rows(options):
         return _LIGER_FLCE_FORWARD(**options)
     pending = _pending_label_count.get()
-    return _labelled_rows_forward(
-        options["_input"],
-        options["weight"],
-        options["target"],
-        ignore_index=options.get("ignore_index", LABEL_IGNORE_INDEX),
-        lse_square_scale=options.get("lse_square_scale", 0.0),
-        label_smoothing=options.get("label_smoothing", 0.0),
-        reduction=options.get("reduction", "mean"),
-        softcap=options.get("softcap"),
-        accum_dtype=options.get("accum_dtype"),
-        return_token_accuracy=options.get("return_token_accuracy", False),
-        return_predicted_tokens=options.get("return_predicted_tokens", False),
-        chunk_mem_const=options.get("chunk_mem_const", 1),
-        labelled_count=None if pending is None else pending.count_for(options["target"]),
-    )
+    labelled_count = None if pending is None else pending.count_for(options["target"])
+    return _labelled_rows_forward(options.pop("_input"), **options, labelled_count=labelled_count)
 
 
 def _labelled_rows_forward(
@@ -309,21 +268,23 @@ def _labelled_rows_forward(
     weight: torch.Tensor,
     target: torch.Tensor,
     *,
-    ignore_index: int,
-    lse_square_scale: float,
-    label_smoothing: float,
-    reduction: str,
-    softcap: float | None,
-    accum_dtype: torch.dtype | None,
-    return_token_accuracy: bool,
-    return_predicted_tokens: bool,
-    chunk_mem_const: int,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    lse_square_scale: float = 0.0,
+    label_smoothing: float = 0.0,
+    reduction: str = "mean",
+    softcap: float | None = None,
+    accum_dtype: torch.dtype | None = None,
+    return_token_accuracy: bool = False,
+    return_predicted_tokens: bool = False,
+    chunk_mem_const: int = 1,
     labelled_count: int | None = None,
+    **unused,
 ):
     """Liger's forward contract, ``(loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight,
     grad_bias)``, over the rows of ``hidden`` whose ``target`` is not ``ignore_index``, chunked as Liger chunks that
     many rows. Each operand that needs a gradient gets one: the head's under a frozen ``hidden`` too, which Liger
-    leaves None. ``labelled_count``, the count of those rows already on the host, spares reading it off the device."""
+    leaves None. ``labelled_count``, the count of those rows already on the host, spares reading it off the device.
+    The defaults are Liger's; ``unused`` takes its other options, at the values :func:`_takes_labelled_rows` admits."""
     device = hidden.device
     rows, width = hidden.shape
     vocab = weight.shape[0]
@@ -359,8 +320,6 @@ def _labelled_rows_forward(
     scored = rows if kept is None else padded
     # Every row's gradient is written below when every row is scored.
     grad_input = torch.empty_like(hidden) if kept is None and input_needs_grad else torch.zeros_like(hidden)
-    mxfp8 = FLCE_MXFP8 != "0" and scored >= _FLCE_MXFP8_MIN_ROWS and supports_mxfp8_linear(kept_hidden, weight)
-    grad_operand = input_grad_operand(weight) if mxfp8 and input_needs_grad else None
 
     inc_factor = triton.cdiv(vocab, chunk_mem_const * width)
     chunk_size = min(triton.next_power_of_2(triton.cdiv(scored, inc_factor)), scored)
@@ -409,9 +368,7 @@ def _labelled_rows_forward(
         )
         # The kernel wrote the logits' gradient over them.
         rows_grad = grad_input[start:end] if kept is None else grad_rows[: end - start]
-        if grad_operand is not None:
-            mxfp8_mm(logits_chunk, grad_operand, out=rows_grad)
-        elif input_needs_grad:
+        if input_needs_grad:
             torch.mm(logits_chunk, weight, out=rows_grad)
         if input_needs_grad and kept is not None:
             grad_input.index_copy_(0, kept[start:end], rows_grad)
@@ -437,9 +394,9 @@ def _labelled_rows_forward(
 
 
 def _warm_head_gemms(weight: torch.Tensor) -> None:
-    """Launch the head GEMMs :func:`_labelled_rows_forward` runs, logits, input gradient (an MXFP8 one too under
-    ``HALO_FLCE_MXFP8``) and both weight-gradient accumulators, at every row count a chunk of padded labelled rows can
-    take, then the forward itself once, and the backward's flat gradient scale over a whole run and a remainder."""
+    """Launch the head GEMMs :func:`_labelled_rows_forward` runs, logits, input gradient and both weight-gradient
+    accumulators, at every row count a chunk of padded labelled rows can take, then the forward itself once, and the
+    backward's flat gradient scale over a whole run and a remainder."""
     vocab, width = weight.shape
     widest = FUSED_LOSS_CHUNK_LOGITS // vocab
     if widest < LABELLED_ROW_GRANULE:
@@ -448,13 +405,10 @@ def _warm_head_gemms(weight: torch.Tensor) -> None:
     logits = torch.zeros((widest, vocab), device=weight.device, dtype=weight.dtype)
     grad_rows = torch.empty_like(hidden)
     grad_weight, grad_weight_fp32 = torch.zeros_like(weight), torch.zeros_like(weight, dtype=torch.float32)
-    grad_operand = input_grad_operand(weight) if FLCE_MXFP8 != "0" and supports_mxfp8_linear(hidden, weight) else None
     with torch.no_grad():
         for rows in range(LABELLED_ROW_GRANULE, widest + 1, LABELLED_ROW_GRANULE):
             torch.mm(hidden[:rows], weight.t(), out=logits[:rows])
             torch.mm(logits[:rows], weight, out=grad_rows[:rows])
-            if grad_operand is not None:
-                mxfp8_mm(logits[:rows], grad_operand, out=grad_rows[:rows])
             torch.addmm(grad_weight, logits[:rows].t(), hidden[:rows], out=grad_weight)
             torch.addmm(
                 grad_weight_fp32, logits[:rows].t(), hidden[:rows], out_dtype=torch.float32, out=grad_weight_fp32
@@ -470,25 +424,12 @@ def _warm_head_gemms(weight: torch.Tensor) -> None:
             hidden[:rows].clone().requires_grad_(True),
             weight.detach().requires_grad_(True),
             target,
-            ignore_index=LABEL_IGNORE_INDEX,
-            lse_square_scale=0.0,
-            label_smoothing=0.0,
             reduction="sum",
-            softcap=None,
-            accum_dtype=None,
             return_token_accuracy=True,
-            return_predicted_tokens=False,
             chunk_mem_const=fused_loss_chunk_budget(rows, weight),
         )
     unit = torch.ones((), device=weight.device, dtype=torch.float32)
     _scale_flce_gradients(unit, hidden[: _FLAT_SCALE_COLUMNS // width + 1], None, None)
-
-
-def disable_flce_mxfp8() -> None:
-    """The fused loss's MXFP8 input gradient off for the rest of the process: the fallback of a warm-up that cannot build
-    or load its kernels. Rank-local, as the head's GEMMs are."""
-    global FLCE_MXFP8
-    FLCE_MXFP8 = "0"
 
 
 def warm_labelled_rows_loss(model: nn.Module) -> None:
@@ -516,7 +457,7 @@ def patch_liger_flce() -> None:
     liger_flce_ops.fused_linear_cross_entropy_forward = _fused_loss_forward
     liger_flce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
     liger_ce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
-    register_kernel_warmup(warm_labelled_rows_loss, fallback=disable_flce_mxfp8)
+    register_kernel_warmup(warm_labelled_rows_loss)
 
 
 def fused_loss_chunk_budget(rows: int, weight: torch.Tensor, *, token_scaling: bool = False) -> int:
@@ -650,22 +591,21 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
+        ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
         # Started before the backbone, whose forward its copy then runs beside.
         label_count = (
-            _HostLabelCount(labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
-            if skip_logits and SKIP_UNLABELLED_ROWS
-            else None
+            _HostLabelCount(labels, shift_labels, ignore_index) if skip_logits and SKIP_UNLABELLED_ROWS else None
         )
 
         returns_hidden_states = kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))
-        scored_targets = (
-            _ScoredTargets(labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+        scored_rows = (
+            functools.cache(functools.partial(_resolve_scored_rows, labels, shift_labels, ignore_index))
             if skip_logits and self.training and not returns_hidden_states and _has_no_mtp_head(self)
             else None
         )
 
         cache_name = resolve_cache_name(self.model.forward)
-        scope = _scored_targets.set(scored_targets)
+        scope = _scored_rows.set(scored_rows)
         try:
             outputs = self.model(
                 input_ids=input_ids,
@@ -677,7 +617,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 **kwargs,
             )
         finally:
-            _scored_targets.reset(scope)
+            _scored_rows.reset(scope)
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]

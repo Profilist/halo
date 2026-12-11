@@ -32,9 +32,6 @@ VOCAB_PARALLEL_EMBED = env_flag("HALO_VOCAB_PARALLEL_EMBED", True)
 # reduce-scatter.
 VOCAB_PARALLEL_EMBED_MAX_TOKENS = env_positive_int("HALO_VOCAB_PARALLEL_EMBED_MAX_TOKENS", 8192)
 
-# Set on the FSDP2 parameter group of a served embedding, which nothing may all-gather.
-_GROUP_MARK = "halo_vocab_parallel_embedding"
-
 
 class _VocabShard:
     """This rank's rows of the embedding: its FSDP2 parameter, the process group its lookups travel on, and the static
@@ -157,8 +154,8 @@ def _lookup(shard: _VocabShard, ids: torch.Tensor) -> torch.Tensor:
 def _refuse_gather(group: FSDPParamGroup, *unused, **unused_kwargs) -> None:
     raise RuntimeError(
         f"FSDP2 group {group!r} serves the input embedding vocab-parallel (HALO_VOCAB_PARALLEL_EMBED) from its shards "
-        f"and is never all-gathered, but something asked to unshard it. Skip the groups is_vocab_parallel_group "
-        f"marks, or unset HALO_VOCAB_PARALLEL_EMBED."
+        f"and is never all-gathered, but something asked to unshard it. Skip that group, or unset "
+        f"HALO_VOCAB_PARALLEL_EMBED."
     )
 
 
@@ -251,24 +248,16 @@ def find_vocab_parallel_embedding(
     return module
 
 
-def is_vocab_parallel_group(group: FSDPParamGroup) -> bool:
-    """Whether ``group`` holds an embedding :func:`install_vocab_parallel_embedding` serves, which is never gathered."""
-    return getattr(group, _GROUP_MARK, False)
-
-
 def install_vocab_parallel_embedding(module: nn.Embedding, dp_mesh: DeviceMesh, forward_tokens: int) -> None:
     """COLLECTIVE over ``dp_mesh``, which spans the world and builds the embedding's own process group, so its lookups
     never queue behind FSDP2's gathers and reduces. Serve ``module``, which ``fully_shard`` just wrapped alone and
     :func:`find_vocab_parallel_embedding` admitted, vocab-parallel from its shard at ``forward_tokens`` per forward:
     its FSDP2 forward hooks go, so nothing gathers it or registers its backward hooks, its group refuses an unshard,
-    and the parameter stays FSDP2's sharded one for the optimizer, the clip and checkpoints. Idempotent."""
-    if getattr(module.forward, "func", None) is _lookup:
-        return
+    and the parameter stays FSDP2's sharded one for the optimizer, the clip and checkpoints."""
     state = module._get_fsdp_state()
     group = state._fsdp_param_group
     state._pre_forward_hook_handle.remove()
     state._post_forward_hook_handle.remove()
-    setattr(group, _GROUP_MARK, True)
     group.unshard = functools.partial(_refuse_gather, group)
     group.post_backward = _skip_post_backward
     process_group = dist.new_group(dp_mesh.mesh.flatten().tolist(), timeout=nccl_timeout())

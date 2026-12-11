@@ -351,8 +351,16 @@ def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major
 @pytest.mark.parametrize(
     ("parameter", "major_minor", "named_step"),
     [
-        (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
+        (
+            _CudaParameter,
+            (10, 3),
+            f"(SR, fused Triton step, up to {adamw_bf16._FAST_MAX_TENSORS_PER_LAUNCH} per launch)",
+        ),
+        (
+            _CudaParameter,
+            (9, 0),
+            f"(SR, fused Triton step, up to {adamw_bf16._FAST_MAX_TENSORS_PER_LAUNCH} per launch)",
+        ),
         (_CudaParameter, (12, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],

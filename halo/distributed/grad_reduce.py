@@ -25,14 +25,14 @@ BUCKET_MAX_INFLIGHT = 2
 # gradient with its own copy, zero, divide and add.
 GRAD_HOOK_BUCKETS = env_flag("HALO_GRAD_HOOK_BUCKETS", True)
 # The EP router and shared-expert hooks reduce without blocking, overlapping the rest of the backward (on); 0 runs each
-# hook's reduce_grad in place, as before the hooks overlapped.
+# hook's reduce_grad in place, blocking the backward.
 GRAD_HOOK_ASYNC = env_flag("HALO_GRAD_HOOK_ASYNC", True)
 # Hook buckets reducing while the next one fills: the hooks hold at most two buckets' worth beyond the gradients.
 HOOK_BUCKETS_IN_FLIGHT = 1
 # An fp32 hook bucket takes a bf16 gradient in one Triton pass, and writes its reduced value back by a cast copy where
 # nothing accumulated into the gradient since its take (dividing in the same pass where all of the bucket's do), in
-# place of torch's divide, unvectorized casting copy and mixed-dtype add. The same values (a zero gradient plus x is x; the copy keeps the sign of a -0.0 the add would make +0.0) (on);
-# 0 keeps torch's.
+# place of torch's divide, unvectorized casting copy and mixed-dtype add. The same values (a zero gradient plus x is x;
+# the copy keeps the sign of a -0.0 the add would make +0.0) (on); 0 keeps torch's.
 GRAD_HOOK_FUSED = env_flag("HALO_GRAD_HOOK_FUSED", True)
 
 # The all-reduces started inside the running backward and finished as it ends, oldest first.
@@ -44,10 +44,10 @@ _reducing_buckets: list[_HookBucket] = []
 # Elements of each gradient the hooks took per key since the last finish, in order, and in the window before it, which
 # sizes and starts the next window's buckets: a window's hooked gradients are the same from step to step.
 _window_takes: dict[tuple, list[int]] = defaultdict(list)
+_last_window_takes: dict[tuple, list[int]] = {}
 # The gradients a fused take zeroed, by id, with their version counter just after it. One whose version has moved since
 # (autograd accumulated a later microbatch into it, as a deferred bucket allows) takes the add-back; the rest a copy.
 _zeroed: dict[int, int] = {}
-_last_window_takes: dict[tuple, list[int]] = {}
 # Open deferred_grad_reductions() contexts: inside one, a backward's end leaves its hook reduces in flight.
 _deferring = 0
 
@@ -275,9 +275,9 @@ def reduce_grad_after_backward(
 
     Under ``HALO_GRAD_HOOK_BUCKETS`` the copies pack into flat buffers of that size, each reduced in one collective
     once full, or once the last window's next gradient would not fit, or as the backward ends (inside
-    :func:`deferred_grad_reductions`, as it exits), with
-    :data:`HOOK_BUCKETS_IN_FLIGHT` in flight: the same divides per element, and on two ranks the same sums. Every rank
-    must hook the same gradients in the same order, as a bucket's boundaries follow them."""
+    :func:`deferred_grad_reductions`, as it exits), with :data:`HOOK_BUCKETS_IN_FLIGHT` in flight: the same divides per
+    element, and on two ranks the same sums. Every rank must hook the same gradients in the same order, as a bucket's
+    boundaries follow them."""
     if not GRAD_HOOK_ASYNC or not in_backward_pass():
         reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
         return

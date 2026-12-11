@@ -60,7 +60,7 @@ class PendingRead:
             self._landed = torch.cuda.Event()
             self._landed.record()
 
-    def read(self) -> list[float]:
+    def read(self) -> list[float] | float:
         if self._landed is not None:
             self._landed.synchronize()
         return self._host.tolist()

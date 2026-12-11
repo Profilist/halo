@@ -24,7 +24,7 @@ forwards, experts placed by step 1's routed load, and the shared expert and expe
 all-to-alls. At short forwards the Mamba, attention and MoE blocks replay forward and backward as CUDA graphs without
 recompute; elsewhere a recompute plan measured at step 2 keeps forward tensors, or leaves layers unchecked, within the
 memory left. Past set token counts the expert GEMMs, the dispatch, the Mamba projections and the shared experts take
-MXFP8 operands, and attention's, the MLPs' and the LM head's input gradients do. FSDP2's units and gathers, the
+MXFP8 operands, and attention's and the MLPs' input gradients do. FSDP2's units and gathers, the
 embedding, the LM head's loss, the optimizer step and the step's host work are trimmed around all of this. Each change
 is on by default behind a `HALO_*` switch that turns it off, a kernel that fails to build on another GPU falls back
 with a logged warning, and the row's config, data and loss checks are unchanged.

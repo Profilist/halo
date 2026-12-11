@@ -28,21 +28,12 @@ def product_operand(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q.t(), scales.view(-1)
 
 
-def input_grad_operand(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``weight`` ``[N, K]`` as the MXFP8 operand of ``grad @ weight``: quantized along ``N``, stored transposed so it is
-    ``[N, K]`` contraction-major, with its scales, for :func:`mxfp8_mm`."""
-    q, scales = quantize_weights(weight.unsqueeze(0), dim=-2, transposed=True)
-    return q[0].t(), scales.view(-1)
-
-
-def mxfp8_mm(
-    a: torch.Tensor, operand: tuple[torch.Tensor, torch.Tensor], out: torch.Tensor | None = None
-) -> torch.Tensor:
-    """``a @ b`` for ``a`` ``[M, K]`` quantized along ``K`` and ``operand`` a weight's (:func:`product_operand`,
-    :func:`input_grad_operand`), quantized once for any number of products, in ``a``'s dtype (into ``out``)."""
+def mxfp8_mm(a: torch.Tensor, operand: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """``a @ b`` for ``a`` ``[M, K]`` quantized along ``K`` and ``operand`` a weight's MXFP8 operand, contraction-major
+    with its scales, in ``a``'s dtype."""
     rows, rows_scales = quantize_rows(a)
     b, b_scales = operand
-    return torch._scaled_mm(rows, b, rows_scales.view(-1), b_scales, out_dtype=a.dtype, out=out)
+    return torch._scaled_mm(rows, b, rows_scales.view(-1), b_scales, out_dtype=a.dtype)
 
 
 def mxfp8_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -52,8 +43,9 @@ def mxfp8_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 def mxfp8_input_grad(grad: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``grad @ weight`` for ``grad`` ``[M, N]`` and ``weight`` ``[N, K]``, both quantized along ``N``, in ``grad``'s
-    dtype: the input gradient of ``x @ weight.T``."""
-    return mxfp8_mm(grad, input_grad_operand(weight))
+    dtype: the input gradient of ``x @ weight.T``. The weight is stored transposed, so it is ``[N, K]`` contraction-major."""
+    q, scales = quantize_weights(weight.unsqueeze(0), dim=-2, transposed=True)
+    return mxfp8_mm(grad, (q[0].t(), scales.view(-1)))
 
 
 class _MXFP8Linear(torch.autograd.Function):

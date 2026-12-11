@@ -21,7 +21,7 @@ def test_training_gc_callback_disables_after_warmup_and_restores():
     was = gc.isenabled()
     gc.enable()
     try:
-        cb = TrainingGCCallback(freeze_step=2, collect_interval=100)
+        cb = TrainingGCCallback()
         cb.on_step_end(None, SimpleNamespace(global_step=1), None)
         assert gc.isenabled()
         cb.on_step_end(None, SimpleNamespace(global_step=2), None)

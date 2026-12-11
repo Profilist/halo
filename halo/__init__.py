@@ -2,15 +2,11 @@
 
 import os
 
-from halo.env import env_int, env_positive_int
+from halo.env import env_positive_int
 from halo.log import configure_root_logging
 
 # Tokenizer parallelism deadlocks against dataset multiprocessing; setdefault so a user export wins.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-# Optional override of the image's baked CUDA_DEVICE_MAX_CONNECTIONS=1 before torch/trl initialize CUDA, unlocking
-# concurrent multi-queue overlap for FSDP2 OPT_OVERLAP and STEP_TAIL_READS (-2.3 ms median / -5.0 ms mean at 1024x1).
-if (_cuda_conns := env_int("HALO_CUDA_MAX_CONNECTIONS", None)) is not None and _cuda_conns > 0:
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = str(_cuda_conns)
 configure_root_logging()
 
 import torch  # noqa: E402  after the logging setup above

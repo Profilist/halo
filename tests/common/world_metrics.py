@@ -56,6 +56,9 @@ def fake_world(*ranks: WorldMetrics):
     with patch.object(
         world_metrics,
         "_world_states",
-        lambda records, layout, group, key_mismatch_error: (pooled_states(payloads, key_mismatch_error), layout),
+        lambda records, layout, group, key_mismatch_error, ahead=None: (
+            pooled_states(payloads, key_mismatch_error),
+            layout,
+        ),
     ):
         yield

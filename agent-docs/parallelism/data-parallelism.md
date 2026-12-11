@@ -190,7 +190,7 @@ Two setups raise rather than wrap:
 
 ### The vocab-parallel input embedding
 
-`HALO_VOCAB_PARALLEL_EMBED=1` (off) serves the input embedding from FSDP2's row shards instead of gathering it
+`HALO_VOCAB_PARALLEL_EMBED` (on by default; `0` turns it off) serves the input embedding from FSDP2's row shards instead of gathering it
 (`halo/distributed/vocab_parallel_embedding.py`). The dense path all-gathers the `[vocab, hidden]` table at the step's
 start and reduce-scatters a mostly-zero gradient of the same size as the backward's last collective (Lightning: 0.70 GB
 of bf16 gather and a 1.41 GB fp32 reduce-scatter per step), and ZeRO-2 holds the gathered table through the
