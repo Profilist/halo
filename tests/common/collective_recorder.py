@@ -1,6 +1,8 @@
 """A recording ``torch.distributed`` for one simulated rank of a CPU-only job, on torch's fake backend. Functions are
 replaced by identity under every name a loaded module holds them by; an unmodeled collective raises. A peer's value is
-taken to be this rank's own, except object broadcasts from rank 0, replayed from rank 0's trace."""
+taken to be this rank's own, except object broadcasts from rank 0, replayed from rank 0's trace. Halo's
+``gather_on_rank0`` is one event: its windowed SUM-reduce of pickles laid end to end has no per-collective model under
+which a peer's value is this rank's own."""
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import torch.distributed._functional_collectives as funcol
 from torch.distributed import device_mesh
 from torch.distributed import distributed_c10d as c10d
 
+from halo.runtime import collectives as halo_collectives
 from tests.common.distributed import fake_process_group, reset_shared_filesystem_consensus
 
 _WORLD = "world"
@@ -49,8 +52,16 @@ _NON_COLLECTIVES = frozenset(
         "supports_complex",
     }
 )
-# A recording sees only the ones it sets itself.
-_LAUNCH_VARIABLE_PREFIXES = ("ACCELERATE_", "DIST_", "HALO_", "NVLINK_", "SLURM_", "TORCHELASTIC_")
+# A recording sees only the ones it sets itself. FA4's cache variables decide whether the load splits FA4's warm-up.
+_LAUNCH_VARIABLE_PREFIXES = (
+    "ACCELERATE_",
+    "DIST_",
+    "FLASH_ATTENTION_CUTE_DSL_CACHE_",
+    "HALO_",
+    "NVLINK_",
+    "SLURM_",
+    "TORCHELASTIC_",
+)
 _LAUNCH_VARIABLES = frozenset(
     {
         "GROUP_RANK",
@@ -180,9 +191,11 @@ class _ModeledCalls:
             c10d.broadcast_object_list: self.broadcast_object_list,
             c10d.all_gather: self.all_gather,
             c10d.all_gather_object: self.all_gather_object,
+            c10d.all_gather_into_tensor: self.all_gather_into_tensor,
             c10d.barrier: self.barrier,
             c10d.scatter: self.scatter,
             device_mesh.init_device_mesh: self.init_device_mesh,
+            halo_collectives.gather_on_rank0: self.gather_on_rank0,
         }
         return modeled | {real: self._refusal(name, real) for name, real in collectives_except(modeled).items()}
 
@@ -225,6 +238,16 @@ class _ModeledCalls:
     def all_gather_object(self, object_list, obj, group=None):
         self._trace.record("all_gather_object", f"object[{len(object_list)}]", _group_label(group))
         object_list[:] = [obj] * len(object_list)
+
+    def all_gather_into_tensor(self, output_tensor, input_tensor, group=None, async_op=False):
+        _blocking("all_gather_into_tensor", async_op)
+        self._trace.record("all_gather_into_tensor", _tensor_label(input_tensor), _group_label(group))
+        output_tensor.view(dist.get_world_size(group), -1).copy_(input_tensor.reshape(1, -1))
+
+    def gather_on_rank0(self, payload):
+        world = dist.get_world_size()
+        self._trace.record("gather_on_rank0", f"object[{world}]", _WORLD)
+        return [copy.deepcopy(payload) for _ in range(world)] if dist.get_rank() == 0 else None
 
     def barrier(self, group=None, async_op=False, device_ids=None):
         _blocking("barrier", async_op)

@@ -10,7 +10,7 @@ from torch.distributed import distributed_c10d as c10d
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
-from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks, gather_on_rank0
 from tests.common.collective_recorder import recording_rank
 
 
@@ -56,6 +56,33 @@ def test_a_sum_counts_every_rank_and_a_maximum_none_twice():
         dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
     assert (total.item(), maximum.item()) == (4.0, 1.0)
     assert trace.events == ["all_reduce SUM float32[1] world", "all_reduce MAX float32[1] world"]
+
+
+def test_an_all_gather_into_a_tensor_holds_this_ranks_value_in_every_slot():
+    with recording_rank(1, 4, 2) as trace:
+        gathered = torch.zeros(4, 2)
+        dist.all_gather_into_tensor(gathered, torch.tensor([1.0, 2.0]))
+    assert gathered.tolist() == [[1.0, 2.0]] * 4
+    assert trace.events == ["all_gather_into_tensor float32[2] world"]
+
+
+def test_a_rank0_gather_is_one_event_and_rank_0s_combine_reaches_every_rank():
+    """Every rank's payload is this rank's own on rank 0; the combine's verdict is rank 0's broadcast."""
+    with recording_rank(0, 2, 2) as rank0:
+        assert gather_on_rank0("mine") == ["mine", "mine"]
+        assert combine_across_ranks(1, sum, what="the ranks") == 2
+    with recording_rank(1, 2, 2, rank0=rank0) as rank1:
+        assert gather_on_rank0("mine") is None
+        assert combine_across_ranks(5, sum, what="the ranks") == 2
+    assert (
+        rank0.events
+        == rank1.events
+        == [
+            "gather_on_rank0 object[2] world",
+            "gather_on_rank0 object[2] world",
+            "broadcast_object_list src=0 world [2]",
+        ]
+    )
 
 
 if __name__ == "__main__":

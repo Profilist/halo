@@ -21,6 +21,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -45,6 +47,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -69,6 +73,8 @@
       "store wait _halo_phase/reject/node_load/world/p1/all_arrived",
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -92,6 +98,8 @@
       "store wait _halo_phase/reject/node_load/world/p1/all_arrived",
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -118,6 +126,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -143,6 +153,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -168,6 +180,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -192,6 +206,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -219,8 +235,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/shared/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -246,8 +267,13 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -275,8 +301,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/node0/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/node0/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -302,8 +333,13 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/node0/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 2": [
@@ -329,8 +365,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/node1/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/node1/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -365,6 +406,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -398,6 +441,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -431,6 +476,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -463,6 +510,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -491,8 +540,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/shared/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -519,8 +573,13 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -551,8 +610,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/shared/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -581,8 +645,13 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -608,6 +677,9 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/shared/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
       "init_device_mesh cuda (2, 2) ('dp', 'tp')",
@@ -643,6 +715,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -666,6 +740,9 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
       "init_device_mesh cuda (2, 2) ('dp', 'tp')",
@@ -701,6 +778,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -766,6 +845,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -830,6 +911,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -894,6 +977,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -957,6 +1042,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -983,6 +1070,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1008,6 +1097,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1068,6 +1159,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1127,6 +1220,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1155,6 +1250,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1182,6 +1279,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1211,6 +1310,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1239,6 +1340,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1269,6 +1372,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1297,6 +1402,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1332,6 +1439,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1365,6 +1474,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1386,6 +1497,8 @@
       "store wait _halo_phase/reject/node_load/world/p1/all_arrived",
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1405,6 +1518,8 @@
       "store wait _halo_phase/reject/node_load/world/p1/all_arrived",
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1432,6 +1547,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1458,6 +1575,8 @@
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1487,8 +1606,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/shared/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1516,8 +1640,13 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1547,8 +1676,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/node0/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/node0/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1576,8 +1710,13 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/node0/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 2": [
@@ -1605,8 +1744,13 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/node1/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/node1/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1643,6 +1787,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1678,6 +1824,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1705,6 +1853,9 @@
       "store set _halo_phase/main_first/ep_lazy_meta_init/shared/p1/done",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
       "init_device_mesh cuda (2, 2) ('dp', 'tp')",
@@ -1740,6 +1891,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1765,6 +1918,9 @@
       "from_config",
       "store add _halo_phase/main_first/ep_lazy_meta_init/shared/p1/exited",
       "all_reduce MAX int64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [True]",
+      "barrier world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
       "init_device_mesh cuda (2, 2) ('dp', 'tp')",
@@ -1800,6 +1956,8 @@
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[64, 256] [0, 1]",
       "scatter group_src=0 bfloat16[256, 128] [0, 1]",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1832,6 +1990,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1862,6 +2022,8 @@
       "all_reduce MAX int64[1] world",
       "all_reduce MIN float64[1] world",
       "all_reduce MAX float64[1] world",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   },
@@ -1885,6 +2047,8 @@
       "store wait _halo_phase/reject/node_load/world/p1/all_arrived",
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ],
     "rank 1": [
@@ -1906,6 +2070,8 @@
       "store wait _halo_phase/reject/node_load/world/p1/all_arrived",
       "store add _halo_phase/reject/node_load/world/p1/failures",
       "store add _halo_phase/reject/node_load/world/p1/exited",
+      "gather_on_rank0 object[4] world",
+      "broadcast_object_list src=0 world [False]",
       "all_reduce MAX int64[1] world"
     ]
   }
