@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 """Nemotron-H's EP layers on the MXFP8 expert FFN, their tokens dispatched as MXFP8 rows (HALO_EP_MXFP8_DISPATCH): each
 layer's forward dispatch carries e4m3 rows with packed scales instead of bf16 rows (the output gradient's dispatch stays
-bf16), and since the up projection quantizes the received rows alike either way, the loss and every gradient but the
-up projection's weight (whose GEMM reads the rounded rows) are the same bits as with a bf16 dispatch, without
-checkpointing and under a reentrant one. The up weight's gradient stays within fp8's error of the bf16 dispatch's.
-Widths are multiples of 128, as the MXFP8 path quantizes in atoms of 128."""
+bf16: HALO_EP_MXFP8_BACKWARD_DISPATCH is held off here, test_ep_mxfp8_backward_dispatch covers it on), and since the up
+projection quantizes the received rows alike either way, the loss and every gradient but the up projection's weight
+(whose GEMM reads the rounded rows) are the same bits as with a bf16 dispatch, without checkpointing and under a
+reentrant one. The up weight's gradient stays within fp8's error of the bf16 dispatch's. Widths are multiples of 128,
+as the MXFP8 path quantizes in atoms of 128."""
 
 import contextlib
 from unittest import mock
@@ -73,6 +74,8 @@ def _step(ctx, mxfp8_dispatch: bool, reentrant: bool | None):
         stack.enter_context(mock.patch.object(compute, "EXPERT_FFN_MXFP8_MIN_ROWS", 0))
         stack.enter_context(mock.patch.object(ep_dispatcher, "EP_MXFP8_DISPATCH", mxfp8_dispatch))
         stack.enter_context(mock.patch.object(ep_dispatcher, "EP_MXFP8_DISPATCH_MIN_TOKENS", 0))
+        # On by default, it would send the output gradient as MXFP8 rows too, rounding every expert gradient.
+        stack.enter_context(mock.patch.object(ep_dispatcher, "EP_MXFP8_BACKWARD_DISPATCH", False))
         # The sync-free path never takes MXFP8 rows; keep these tokens on the host-counted one.
         stack.enter_context(mock.patch.object(ep_layer, "EP_SYNC_FREE_DISPATCH", False))
         for recorded in (False, True):
