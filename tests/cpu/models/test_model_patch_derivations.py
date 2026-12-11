@@ -14,6 +14,7 @@ from transformers.models.zaya import modeling_zaya
 from halo.distributed.fsdp import _should_cast_forward_inputs
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.parallel.peft_setup import _peft_module_casting_to_bf16
+from halo.models import kernel_warmups
 from halo.models.attention.layout import resolve_qk_v_head_dims
 from halo.models.attention.selection import supports_fa4_backward
 from halo.models.families.zaya import patch_zaya_fp32_interlayer_residual
@@ -172,6 +173,15 @@ class _PerLayerTypeRotary(nn.Module):
         return torch.full((4,), 3.0, device=device), 2.0
 
 
+@pytest.fixture
+def no_registered_warmups(monkeypatch):
+    """The stub modules' finalization runs no kernel warm-up an earlier test's family patch registered (the process
+    keeps one registry): those warm-ups take a loaded ``PreTrainedModel``, which a stub is not."""
+    monkeypatch.setattr(kernel_warmups, "_warmups", {})
+    monkeypatch.setattr(kernel_warmups, "_parts", {})
+
+
+@pytest.mark.usefixtures("no_registered_warmups")
 def test_the_per_layer_type_rotary_recompute_rebuilds_only_the_buffers_that_exist():
     """Inventing a buffer would add a table the modeling never reads. A real one left at bf16 silently collapses
     adjacent RoPE positions past a few thousand tokens."""
@@ -206,6 +216,7 @@ class _LayerTypesRotary(nn.Module):
         return torch.full((4,), config.rope_parameters[layer_type]["rope_theta"], device=device), 2.0
 
 
+@pytest.mark.usefixtures("no_registered_warmups")
 def test_the_layer_types_rotary_recompute_skips_a_type_the_family_does_not_rotate():
     """Recomputing a null-entry layer type would call the family's init fn on it, turning a supported config (Laguna
     with a non-rotated layer type) into a load-time crash."""

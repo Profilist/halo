@@ -15,6 +15,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
 
 from halo.cli import BENCHMARK_HARNESS_ROOT
 from halo.model_loading.finalization import finalize_loaded_model
+from halo.models import kernel_warmups
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.repo import REPO_ROOT
 from tests.common.source_sweep import (
@@ -124,6 +125,15 @@ class _LoadedShell(nn.Module):
         self.tied += 1
 
 
+@pytest.fixture
+def no_registered_warmups(monkeypatch):
+    """The stub modules' finalization runs no kernel warm-up an earlier test's family patch registered (the process
+    keeps one registry): those warm-ups take a loaded ``PreTrainedModel``, which a stub is not."""
+    monkeypatch.setattr(kernel_warmups, "_warmups", {})
+    monkeypatch.setattr(kernel_warmups, "_parts", {})
+
+
+@pytest.mark.usefixtures("no_registered_warmups")
 def test_seam_recomputes_a_meta_inv_freq():
     """The buffer never materialized, so values must be recomputed from the config, on a real device, in fp32."""
     shell = _LoadedShell()
@@ -143,6 +153,7 @@ def test_seam_recomputes_a_meta_inv_freq():
     )
 
 
+@pytest.mark.usefixtures("no_registered_warmups")
 def test_seam_materializes_non_rotary_buffer_families():
     """Dropping the ``_NON_PERSISTENT_FIXERS`` leg would strand Bailing slopes and Gemma4 embed_scale on meta."""
     shell = _LoadedShell()
@@ -155,6 +166,7 @@ def test_seam_materializes_non_rotary_buffer_families():
     assert (slope < 0).all(), "ALiBi slopes are strictly negative by construction"
 
 
+@pytest.mark.usefixtures("no_registered_warmups")
 def test_seam_reties_shared_weights():
     """The EP/PP loaders delegate re-tying to the seam; without it the meta lm_head crashes their first backward."""
     shell = _LoadedShell()
