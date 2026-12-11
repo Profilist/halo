@@ -906,8 +906,8 @@ def uses_fsdp_replicated_sync(model: nn.Module) -> bool:
 
 def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None) -> None:
     """Each CUDA EP layer's expert kernels, as its first forward warms them (and latches), and the hooks' fused take.
-    Rank-local, no collective. ``part`` ``(i, 3)``: only the first CUDA layer's ``i``-th kernel family (every layer
-    shares them), unlatched, for the ranks' split warm-up; the hooks' take rides family 2."""
+    Rank-local, no collective. ``part`` ``(i, 6)``: only the first CUDA layer's ``i``-th kernel family (every layer
+    shares them), unlatched, for the ranks' split warm-up; the hooks' take rides family 5."""
     candidates = [(layer, _half_param(layer)) for _, layer in named_ep_layers(model)] if WARM_EP_AT_LOAD else []
     layers = [(layer, param) for layer, param in candidates if param is not None]
     for layer, param in layers if part is None else layers[:1]:
@@ -918,7 +918,7 @@ def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None)
     if layers and part is None and EP_SYNC_FREE_DISPATCH:
         # Read at load, so a GPU that cannot hold the sync-free receive reports it before the first step.
         layers[0][0]._dispatch_stays_on_device()
-    if layers and (part is None or part[0] == 2) and GRAD_HOOK_FUSED and torch.cuda.is_available():
+    if layers and (part is None or part[0] == 5) and GRAD_HOOK_FUSED and torch.cuda.is_available():
         warm_hook_casts(current_device())
 
 
@@ -926,4 +926,6 @@ def _half_param(layer: nn.Module):
     return next((p for p in layer.parameters() if p.is_cuda and p.dtype in (torch.bfloat16, torch.float16)), None)
 
 
-register_kernel_warmup(warm_ep_layer_kernels, parts=3)
+# Cold compile seconds per family on 8x B200, read off the split's share lines; families 2-5, measured as one, share
+# their ~45 s evenly.
+register_kernel_warmup(warm_ep_layer_kernels, parts=6, costs=(10.0, 10.0, 12.0, 12.0, 12.0, 12.0))

@@ -314,9 +314,10 @@ class EPExpertComputeMixin:
     def _warm_expert_kernel_family(
         self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int, family: int
     ) -> None:
-        """One disjoint family of the kernels :meth:`_warm_expert_kernels` compiles, for the ranks' split warm-up: 0
-        the quack expert FFN, 1 its MXFP8 path, 2 the grouped GEMM, routing, permute, activation, combine-sum and load
-        histogram kernels. It latches and falls back nothing: the whole warm-up still runs after it, as cache hits."""
+        """One family of the kernels :meth:`_warm_expert_kernels` compiles, for the ranks' split warm-up: 0 the quack
+        expert FFN, 1 its MXFP8 path, 2 the grouped GEMM, 3 the routing sort and the load histogram, 4 the permutes, 5
+        the activation and the combine-sum. It latches and falls back nothing: the whole warm-up still runs after it,
+        as cache hits."""
         grouped, dispatched = self._use_grouped_mm, self.ep_size > 1
         width = 2 * self._expert_intermediate_width()
         hooks = torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t)
@@ -329,16 +330,18 @@ class EPExpertComputeMixin:
                 )  # fmt: skip
             if family == 2 and grouped:
                 self._warm_expert_gemm(device, dtype, hidden)
+            if family == 3 and grouped:
                 warm_route_sort_kernels(top_k, self.experts_per_rank, device)
+            if family == 3 and device.type == "cuda":
+                warm_bincount(self.num_experts, device)
+            if family == 4 and grouped:
                 warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
-            if family == 2 and dispatched:
+            if family == 5 and dispatched:
                 gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                 torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
                 warm_row_sum(device, dtype, hidden, padded_wire_hidden(hidden))
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
-            if family == 2 and device.type == "cuda":
-                warm_bincount(self.num_experts, device)
 
     def _takes_quack_expert_ffn(self, device: torch.device, dtype: torch.dtype) -> bool:
         """Whether the grouped path may run on :func:`expert_ffn`: bf16, the experts out of FSDP2, a GPU and activation

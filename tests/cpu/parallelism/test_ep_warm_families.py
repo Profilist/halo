@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """The EP layer's warm-up families (``_warm_expert_kernel_family``), each the kernels of one disjoint slice of
 ``_warm_expert_kernels``: 0 the quack expert FFN in bf16, 1 its MXFP8 path behind the knob and the width gate, 2 the
-grouped GEMM, routing, permute, activation, combine-sum and load-histogram kernels."""
+grouped GEMM, 3 the routing sort and load histogram, 4 the permutes, 5 the activation and combine-sum kernels."""
 
 from types import SimpleNamespace
 
@@ -37,6 +37,12 @@ def calls(monkeypatch):
     return calls
 
 
+def _activation_layer(calls: list, *, widths: bool = True):
+    layer = _layer(calls, widths=widths)
+    layer._warm_expert_activation = lambda t: (calls.append(("activation", None)), t * 1.0)[1]
+    return layer
+
+
 @pytest.mark.parametrize(
     ("family", "mxfp8", "widths", "expected"),
     [
@@ -44,18 +50,20 @@ def calls(monkeypatch):
         (1, True, True, [("warm_expert_ffn", (True,))]),
         (1, False, True, []),
         (1, True, False, []),
-        (2, False, True, ["gemm", "warm_route_sort_kernels", "warm_permute_kernels", "warm_row_sum", "warm_bincount"]),
+        (2, False, True, ["gemm"]),
+        (3, False, True, ["warm_route_sort_kernels"]),
+        (4, False, True, ["warm_permute_kernels"]),
+        (5, False, True, ["activation", "warm_row_sum", "activation"]),
     ],
-    ids=["ffn", "mxfp8", "mxfp8_off", "mxfp8_widths_off", "routing"],
+    ids=["ffn", "mxfp8", "mxfp8_off", "mxfp8_widths_off", "gemm", "sort", "permute", "activation"],
 )
 def test_each_family_warms_only_its_kernels(calls, monkeypatch, family, mxfp8, widths, expected):
     monkeypatch.setattr(compute, "EXPERT_FFN_MXFP8", mxfp8)
     EPExpertComputeMixin._warm_expert_kernel_family(
-        _layer(calls, widths=widths), torch.device("cpu"), torch.float32, 64, 6, family
+        _activation_layer(calls, widths=widths), torch.device("cpu"), torch.float32, 64, 6, family
     )
-    names = [call if family < 2 else call[0] for call in calls]
-    # The bincount warm-up is CUDA-only; on CPU family 2 stops before it.
-    assert names == (expected if family < 2 else expected[:-1])
+    # The bincount warm-up is CUDA-only, so on CPU family 3 warms the sort alone.
+    assert [call if family < 2 else call[0] for call in calls] == expected
 
 
 if __name__ == "__main__":
