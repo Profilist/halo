@@ -217,8 +217,7 @@ class EPExpertComputeMixin:
             record_fallback(
                 "mxfp8-experts-off:widths",
                 "%s keeps its expert GEMMs bf16: a width they contract over (hidden %d, expert %d, combine %s) is not "
-                "a "
-                "multiple of 32",
+                "a multiple of 32",
                 type(self).__name__,
                 hidden,
                 self._expert_intermediate_width(),
@@ -553,8 +552,7 @@ class EPExpertComputeMixin:
             record_fallback(
                 "mxfp8-experts-off:rows",
                 "A receive of %d expert slots, below %d per local expert (HALO_EP_QUACK_EXPERT_FFN_MXFP8_MIN_ROWS), "
-                "runs "
-                "its expert GEMMs bf16",
+                "runs its expert GEMMs bf16",
                 slots,
                 EXPERT_FFN_MXFP8_MIN_ROWS,
                 expected=True,
@@ -664,12 +662,12 @@ class EPExpertComputeMixin:
         pass's ids stay held, so the same storage is the same ids."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 and valid_rows is None else None
         scope = active_recompute_scope()
-        if not (ROUTING_SORT_REPLAY and scope is not None and scope.is_reentrant):
-            return sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts, valid_rows, zero_tail=zero_tail
-            )
-        slot = scope.slot(self, "routing_sort")
-        if scope.is_recompute:
+        slot = (
+            scope.slot(self, "routing_sort")
+            if ROUTING_SORT_REPLAY and scope is not None and scope.is_reentrant
+            else None
+        )
+        if slot is not None and scope.is_recompute:
             first = slot["experts"]
             if (
                 experts.data_ptr() == first.data_ptr()
@@ -677,11 +675,10 @@ class EPExpertComputeMixin:
                 and experts.stride() == first.stride()
             ):
                 return replay_routing_sort(slot["sort"], weights)
-            return sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts, valid_rows, zero_tail=zero_tail
-            )
+            slot = None
         sort = sort_routing_by_expert(experts, weights, self.experts_per_rank, counts, valid_rows, zero_tail=zero_tail)
-        slot.update(experts=experts, sort=sort._replace(sorted_weights=None))
+        if slot is not None:
+            slot.update(experts=experts, sort=sort._replace(sorted_weights=None))
         return sort
 
     def _sort_tokens_for_grouped_mm(

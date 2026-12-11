@@ -292,8 +292,8 @@ sync-free:
   between the expert output and the combine's node, in the first pass, the recompute and an unchecked layer alike, so
   backward reaches the combine first: its backward, the dispatch of the output gradient, starts asynchronously, the
   shared expert's backward runs while it transfers, and the expert output's gradient waits for it
-  (`OverlappedCombineFunction`). The input's gradient sums in the plain path's order, and nothing allocates on a second
-  stream. `HALO_EP_SHARED_UNDER_COMBINE=0` runs the shared expert on a side stream instead, launched before the
+  (`ReplayCombineFunction` with a pending transfer). The input's gradient sums in the plain path's order, and nothing
+  allocates on a second stream. `HALO_EP_SHARED_UNDER_COMBINE=0` runs the shared expert on a side stream instead, launched before the
   forward dispatch, whose host wait for the receive counts lets nothing launched after it overlap; its backward runs
   on that stream, and in a reentrant recompute it is built after the routed output so its gradient GEMMs queue beside
   the combine's backward. Without a checkpoint, or where a branch applies a live dropout, the side stream builds it

@@ -240,35 +240,19 @@ class ReplayDispatchFunction(torch.autograd.Function):
 
 
 class ReplayCombineFunction(torch.autograd.Function):
-    """A combine replayed from its cached result during the GC recompute; its backward is the dispatch, in the format
-    its first pass chose."""
+    """A combine replayed from its cached result during the GC recompute, or one whose rows already transferred with
+    compute under it; its backward is the dispatch, in the format its first pass chose. With ``pending`` that dispatch
+    is left transferring for ``pending``: built after the compute, the node is reached first in backward, and the
+    compute's own backward, which sits between it and ``pending``'s wait, runs under the dispatch."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x, mxfp8_gradient):
+    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x, mxfp8_gradient, pending):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         ctx.mxfp8_gradient = mxfp8_gradient
-        return cached_combined_x
-
-    @staticmethod
-    def backward(ctx, grad_combined_x):
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None, None
-
-
-class OverlappedCombineFunction(torch.autograd.Function):
-    """A combine whose rows already transferred with compute under it, or a recompute's replay of one; its backward is
-    the dispatch of the gradient, left transferring for ``pending``. Built after that compute, so backward reaches it
-    first and the compute's own backward, which sits between it and ``pending``'s wait, runs under the dispatch."""
-
-    @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, combined_x, pending, mxfp8_gradient):
-        ctx.dispatcher = dispatcher
-        ctx.handle = handle
-        ctx.input_dtype = x.dtype
         ctx.pending = pending
-        ctx.mxfp8_gradient = mxfp8_gradient
-        return combined_x
+        return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
@@ -454,8 +438,7 @@ class DeepEPDispatcher:
         if EP_CAPACITY_DEDUP and agreed is not None and agreed[0] == key and agreed[1].buffer is self.backend.buffer:
             return agreed[1]
         self._ensure_buffer(num_tokens, num_topk, call_digest)
-        backend = self.backend
-        answer = AgreedDispatch(backend.buffer, backend.capacity_needed, backend.tokens_uniform, backend.call_digest)
+        answer = AgreedDispatch(self.backend.buffer, *self.backend.agreement)
         self._agreed = (key, answer)
         return answer
 
@@ -492,7 +475,7 @@ class DeepEPDispatcher:
             cached = (
                 _unused_combined_placeholder(slot["combined_spec"]) if "combined_spec" in slot else slot["combined"]
             )
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached, slot["mxfp8_gradient"])
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached, slot["mxfp8_gradient"], None)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self, self._sends_mxfp8_gradient(handle, slot))
         if EP_DROP_DEAD_COMBINED and output_unused_in_recompute and scope.is_reentrant:
             slot["combined_spec"] = (combined.shape, combined.dtype, combined.device)
@@ -527,15 +510,13 @@ class DeepEPDispatcher:
                 _unused_combined_placeholder(slot["combined_spec"]) if "combined_spec" in slot else slot["combined"]
             )
             mxfp8_gradient = slot["mxfp8_gradient"]
-            return OverlappedCombineFunction.apply(
-                x, topk_weights, handle, self, cached, pending, mxfp8_gradient
-            ), result
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached, mxfp8_gradient, pending), result
         mxfp8_gradient = self._sends_mxfp8_gradient(handle, slot)
         results: list[torch.Tensor] = []
         combined_x = self.backend.combine_forward_under(
             self.backend.wire_rows(x.detach()), handle, lambda: results.append(under())
         )
-        combined = OverlappedCombineFunction.apply(x, topk_weights, handle, self, combined_x, pending, mxfp8_gradient)
+        combined = ReplayCombineFunction.apply(x, topk_weights, handle, self, combined_x, mxfp8_gradient, pending)
         if slot is not None:
             if EP_DROP_DEAD_COMBINED and output_unused_in_recompute and scope.is_reentrant:
                 slot["combined_spec"] = (combined.shape, combined.dtype, combined.device)
