@@ -16,7 +16,7 @@ from triton.experimental.gluon.language.nvidia.ampere import async_copy
 
 from halo.hardware import multiprocessor_count
 from halo.kernels.gpu_fallback import supports_gluon
-from halo.kernels.row_sum import unit_rows
+from halo.kernels.row_sum import contiguous_rows, unit_rows
 
 # Backward programs per streaming multiprocessor: each walks a strip of rows and keeps one fp32 row of weight-gradient
 # partials, enough strips in flight to hide each row's loads behind the others'.
@@ -28,9 +28,10 @@ _GLUON_FWD_PROGRAMS_PER_SM = 12
 _GLUON_BWD_RING = 3
 
 
-@triton.jit(do_not_specialize=["rows"])
-def _rms_norm_fwd_kernel(x_ptr, weight_ptr, out_ptr, rstd_ptr, rows, stride_x, eps, HIDDEN: tl.constexpr,
-                         BLOCK: tl.constexpr):  # fmt: skip
+@triton.jit
+def _rms_norm_fwd_kernel(
+    x_ptr, weight_ptr, out_ptr, rstd_ptr, stride_x, eps, HIDDEN: tl.constexpr, BLOCK: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     in_col = col < HIDDEN
@@ -289,17 +290,11 @@ def _uses_gluon(*rows: torch.Tensor) -> bool:
     )
 
 
-def _rows_of(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
-    """``[rows, hidden]`` with a contiguous last axis, a view where the leading axes merge."""
-    rows = tensor.reshape(-1, hidden)
-    return rows if rows.stride(-1) == 1 else rows.contiguous()
-
-
 class _ResidualRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps):
         hidden = x.shape[-1]
-        x_rows = _rows_of(x, hidden)
+        x_rows = contiguous_rows(x, hidden)
         rows = x_rows.shape[0]
         out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         rstd = torch.empty(rows, device=x.device, dtype=torch.float32)
@@ -312,7 +307,7 @@ class _ResidualRMSNorm(torch.autograd.Function):
             )  # fmt: skip
         elif rows:
             _rms_norm_fwd_kernel[(rows,)](
-                x_rows, weight, out, rstd, rows, x_rows.stride(0), eps, HIDDEN=hidden, BLOCK=block,
+                x_rows, weight, out, rstd, x_rows.stride(0), eps, HIDDEN=hidden, BLOCK=block,
                 num_warps=_warps(block),
             )  # fmt: skip
         ctx.save_for_backward(x_rows, weight, rstd)
@@ -326,8 +321,8 @@ class _ResidualRMSNorm(torch.autograd.Function):
     def backward(ctx, dout, dresidual):
         x_rows, weight, rstd = ctx.saved_tensors
         rows, hidden = x_rows.shape
-        dout = None if dout is None else _rows_of(dout, hidden)
-        dresidual = None if dresidual is None else _rows_of(dresidual, hidden)
+        dout = None if dout is None else contiguous_rows(dout, hidden)
+        dresidual = None if dresidual is None else contiguous_rows(dresidual, hidden)
         dx = torch.empty(ctx.x_shape, device=x_rows.device, dtype=x_rows.dtype)
         if rows == 0:
             return dx, torch.zeros_like(weight) if dout is not None and ctx.needs_input_grad[1] else None, None

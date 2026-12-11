@@ -109,8 +109,7 @@ def _projection_kernels_knob(name: str, default: str) -> LinearKernels | None:
 
 # MXFP8 operands for the Mamba mixers' in and out projections on forwards of at least HALO_MAMBA_MXFP8_MIN_TOKENS
 # tokens, in every Mamba layer but the first and last HALO_MAMBA_MXFP8_EDGE_LAYERS of the model, where low precision
-# costs the most. The threshold is 8,192: on 8x B200 Lightning gained 2.4% at 8192x1 and 2.8% at 16384x1 with them on
-# (run2, Dec 10; the Dec 7 loss of 1.66% at 8192x1 came with the MXFP8 experts and dispatch on too).
+# costs the most. From 8,192 tokens they gain on 8x B200 (Lightning, 2.4% at 8192x1 and 2.8% at 16384x1).
 MAMBA_MXFP8_PROJECTIONS = _projection_kernels_knob("HALO_MAMBA_MXFP8_PROJECTIONS", "1")
 MAMBA_MXFP8_MIN_TOKENS = env_non_negative_int("HALO_MAMBA_MXFP8_MIN_TOKENS", 8192)
 MAMBA_MXFP8_EDGE_LAYERS = env_non_negative_int("HALO_MAMBA_MXFP8_EDGE_LAYERS", 1)
@@ -273,16 +272,11 @@ def _is_saved_state_discarded(*values) -> bool:
     )
 
 
-def _triton_scan(*arguments):
-    cache, output = _replay_slot(_triton_scan)
-    scanned, final_state = mamba2_chunk_scan(
-        *arguments, output=output, discards_saved=_is_saved_state_discarded(*arguments)
-    )
+def _keep_for_replay(cache: dict | None, output: torch.Tensor) -> None:
+    """Fills the slot :func:`_replay_slot` gave a first pass. Detached: the first pass's output becomes the
+    checkpoint's own, and a replay linked to its graph would run the checkpoint's backward again from inside itself."""
     if cache is not None:
-        # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
-        # the checkpoint's backward again from inside itself.
-        cache["output"] = scanned.detach()
-    return scanned, final_state
+        cache["output"] = output.detach()
 
 
 def _chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -290,9 +284,12 @@ def _chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_stat
     off, as it would run that body's state contractions in bf16."""
     if uses_mamba2_kernels():
         if supports_triton_chunk_scan(hidden_states, B, chunk_size):
-            return _triton_scan(
-                hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit
-            )
+            arguments = (hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit)
+            cache, output = _replay_slot(_chunk_scan)
+            discards_saved = _is_saved_state_discarded(*arguments)
+            scanned, final_state = mamba2_chunk_scan(*arguments, output=output, discards_saved=discards_saved)
+            _keep_for_replay(cache, scanned)
+            return scanned, final_state
         record_fallback(
             "mamba-scan-torch",
             "The Mamba scan runs its fp32 torch body: the Triton scan does not take %s %s with chunk %d on this GPU",
@@ -554,10 +551,7 @@ def _fused_forward(mixer: nn.Module, hidden_states: torch.Tensor) -> torch.Tenso
         flops = 2 * states.entering.numel() * mixer.chunk_size
         nbytes = states.entering.untyped_storage().nbytes() + states.final.untyped_storage().nbytes()
         keep.hold(states, nbytes=nbytes, flops=flops)
-    if cache is not None:
-        # Detached: the first pass's output becomes the checkpoint's own, and a replay linked to its graph would run
-        # the checkpoint's backward again from inside itself.
-        cache["output"] = scanned.detach()
+    _keep_for_replay(cache, scanned)
     normed = mixer.norm(scanned.reshape(batch, length, -1), gate)
     return output_projection(mixer.out_proj, normed.to(hidden_states.dtype), kernels)
 
@@ -827,7 +821,7 @@ def _mxfp8_products(module: nn.Module) -> tuple[tuple[nn.Linear, ...], ...]:
 
 def _takes_no_mxfp8_forward(module: nn.Module) -> bool:
     """Whether the run declares fewer tokens per forward than a Mamba mixer's or a shared expert's MXFP8 threshold, so
-    no forward of ``module`` takes its MXFP8 products (a Mamba mixer at every shape below 32k tokens)."""
+    no forward of ``module`` takes its MXFP8 products."""
     budget = forward_token_budget()
     if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
         return 0 < budget < MAMBA_MXFP8_MIN_TOKENS

@@ -23,11 +23,9 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from halo.hardware import multiprocessor_count
-from halo.kernels.mamba2_state_walk import uses_state_walk
+from halo.kernels.mamba2_state_walk import cta_barrier, uses_state_walk
 from halo.kernels.mamba2_time_step import exclusive_sum
 from halo.kernels.tma_descriptors import build_row_descriptor, shared_layout, tma_rows
-
-_cta_barrier = getattr(gl, "thread_barrier", None) or gl.barrier
 
 # One target row per thread over four warps: the 128-step chunk, whose 32-row blocks are the mask group's row tiles.
 _CHUNK = 128
@@ -344,7 +342,7 @@ def _fused_epilogue_partition(
                 )  # fmt: skip
                 ddt += gl.sum(dxdt * x, 1)
                 dstate += gl.sum(through_state * x, 1)
-            _cta_barrier()
+            cta_barrier()
             mbarrier.arrive(dx_free)
             mbarrier.arrive(stage_free.index(slot))
             if HAS_D:
@@ -425,7 +423,7 @@ def _fused_mask_partition(
                 mbarrier.wait(g_ready.index(quarter), k & 1)
                 product_dy_x = gl.convert_layout(g_tmem.index(quarter).load(tmem_layout), layout)
                 cb = gl.convert_layout(cb_tmem.index(quarter).load(tmem_layout), layout)
-                _cta_barrier()
+                cta_barrier()
                 mbarrier.arrive(g_free.index(quarter))
                 between = gl.convert_layout(
                     gl.reshape(gl.broadcast(between[:, :, None], widths)[0], [CHUNK, QUARTER]), layout
@@ -465,7 +463,7 @@ def _fused_mask_partition(
                     preceding = carry[:, None] + preceding
                     carry = carry + gl.sum(product, 1)
                     transposed.store(gl.where(targets[:, None] >= source[None, :], preceding, 0.0))
-                    _cta_barrier()
+                    cta_barrier()
                     by_column = transposed.load(column_layout)
                     per_block = gl.sum(gl.reshape(by_column, [num_warps, CHUNK // num_warps, QUARTER]), 1)
                     gl.store(
@@ -475,7 +473,7 @@ def _fused_mask_partition(
             if STRICT:
                 gl.store(dintra_ptr + plane + sequence + targets, -carry)
             fence_async_shared()
-            _cta_barrier()
+            cta_barrier()
             mbarrier.arrive(w_ready)
         mbarrier.arrive(cb_free)
         cb_offset = ((batch * chunks + chunk) * groups + group) * CHUNK * CHUNK
@@ -573,7 +571,7 @@ def _fused_dx_dcb_kernel(
         [4, 1, 1],
         [EPILOGUE_REGS, WORKER_REGS, WORKER_REGS],
     )  # fmt: skip
-    _cta_barrier()
+    cta_barrier()
     for i in gl.static_range(8):
         mbarrier.invalidate(singles.index(i))
     for i in gl.static_range(2):
@@ -678,8 +676,7 @@ def _out_mma_partition(
 @gluon.jit
 def _out_weight_partition(
     cb_tmem, w_bufs, vec_bufs, within_bufs, between_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free, tiles,
-    groups, chunks, heads, pid, nprog,
-    HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr,
+    pid, nprog, HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, QUARTER: gl.constexpr, GROUP: gl.constexpr,
 ):  # fmt: skip
     num_warps: gl.constexpr = gl.num_warps()
     QUARTERS: gl.constexpr = CHUNK // QUARTER
@@ -696,7 +693,6 @@ def _out_weight_partition(
     factor_blocks = gl.arange(0, BLOCKS, gl.SliceLayout(0, gl.SliceLayout(2, factor_layout)))
     widths = gl.zeros([CHUNK, BLOCKS, GROUP], gl.float32, factor_layout)
     for i in range(count):
-        row, chunk, group = _fused_tile(pid + i * nprog, groups, chunks)
         mbarrier.wait(cb_ready, i & 1)
         for member in range(HEADS_PER_GROUP):
             k = i * HEADS_PER_GROUP + member
@@ -728,7 +724,7 @@ def _out_weight_partition(
                     mbarrier.wait(w_free.index(quarter % 2), ((step - 2) // 2) & 1)
                 w_bufs.index(quarter % 2).store(weights)
                 fence_async_shared()
-                _cta_barrier()
+                cta_barrier()
                 mbarrier.arrive(w_ready.index(quarter % 2))
         mbarrier.arrive(cb_free)
 
@@ -736,7 +732,7 @@ def _out_weight_partition(
 @gluon.jit
 def _out_epilogue_partition(
     x_bufs, vec_bufs, intra_tmem, q_tmem, y_smem, y_desc, stage_free, head_ready, acc_free, d_ptr, tiles, groups,
-    chunks, heads, pid, nprog,
+    chunks, pid, nprog,
     HAS_D: gl.constexpr, HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr,
 ):  # fmt: skip
     """y = exp(cs_t)·(C·Hᵀ) + W·x + D·x per head, by 16-wide pieces, into shared memory and out by TMA."""
@@ -758,7 +754,7 @@ def _out_epilogue_partition(
             x_tile = x_bufs.index(slot).reshape([CHUNK, HEAD_DIM])
             # The last head's output has left the staging buffer.
             tma.store_wait(0)
-            _cta_barrier()
+            cta_barrier()
             for piece in gl.static_range(HEAD_DIM // PIECE):
                 y = q_tmem.index(slot).slice(piece * PIECE, PIECE).load(y_layout) * decay_in
                 y += intra_tmem.index(slot).slice(piece * PIECE, PIECE).load(y_layout)
@@ -766,7 +762,7 @@ def _out_epilogue_partition(
                     y += d * x_tile.slice(piece * PIECE, PIECE, dim=1).load(y_layout).to(gl.float32)
                 y_smem.reshape([CHUNK, HEAD_DIM]).slice(piece * PIECE, PIECE, dim=1).store(y.to(y_desc.dtype))
             fence_async_shared()
-            _cta_barrier()
+            cta_barrier()
             mbarrier.arrive(acc_free.index(slot))
             mbarrier.arrive(stage_free.index(slot))
             # TMA drops the rows past the sequence.
@@ -829,11 +825,11 @@ def _fused_out_kernel(
         [
             (_out_weight_partition, (
                 cb_tmem, w_bufs, vec_bufs, within_bufs, between_bufs, stage_ready, cb_ready, cb_free, w_ready, w_free,
-                tiles, groups, chunks, heads, pid, nprog, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP,
+                tiles, pid, nprog, HEADS_PER_GROUP, CHUNK, QUARTER, GROUP,
             )),
             (_out_epilogue_partition, (
                 x_bufs, vec_bufs, intra_tmem, q_tmem, y_smem, y_desc, stage_free, head_ready, acc_free, d_ptr, tiles,
-                groups, chunks, heads, pid, nprog, HAS_D, HEADS_PER_GROUP, CHUNK, HEAD_DIM,
+                groups, chunks, pid, nprog, HAS_D, HEADS_PER_GROUP, CHUNK, HEAD_DIM,
             )),
             (_out_mma_partition, (
                 c_smem, b_smem, x_bufs, h_bufs, w_bufs, cb_tmem, intra_tmem, q_tmem, bc_ready, bc_free, stage_ready,
@@ -850,7 +846,7 @@ def _fused_out_kernel(
         [4, 1, 1],
         [EPILOGUE_REGS, WORKER_REGS, WORKER_REGS],
     )  # fmt: skip
-    _cta_barrier()
+    cta_barrier()
     for i in gl.static_range(4):
         mbarrier.invalidate(singles.index(i))
     for i in gl.static_range(2):
@@ -924,7 +920,7 @@ def _dc_db_scale_partition(
     tiles, groups, chunks, heads, pid, nprog,
     HEADS_PER_GROUP: gl.constexpr, CHUNK: gl.constexpr, HEAD_DIM: gl.constexpr, STATE: gl.constexpr,
 ):  # fmt: skip
-    """Each head's dy rows times exp(cs) and x rows times the state scale, in bf16 in place, so the heads' sums
+    """Each head's dy rows times exp(cs) and x rows times the state scale, in their dtype in place, so the heads' sums
     accumulate in tensor memory; then the gradient of the chunk's ``cs_last`` through the state passing, exp(cs_last)·Σ
     dS∘H, while the head's MMAs run."""
     count = (tiles - pid + nprog - 1) // nprog
@@ -951,7 +947,7 @@ def _dc_db_scale_partition(
             dy_tile.store((dy_tile.load(row_layout).to(gl.float32) * gl.exp(cs)).to(dy_tile.dtype))
             x_tile.store((x_tile.load(row_layout).to(gl.float32) * scale).to(x_tile.dtype))
             fence_async_shared()
-            _cta_barrier()
+            cta_barrier()
             mbarrier.arrive(scaled_ready.index(slot))
             cs_last = gl.max(gl.max(gl.where(rows == CHUNK - 1, cs, -float("inf")), 1), 0)
             mbarrier.wait(h_ready.index(slot), (k // 2) & 1)
@@ -961,7 +957,7 @@ def _dc_db_scale_partition(
                 entering = h_bufs.index(slot).slice(piece * PIECE_ROWS, PIECE_ROWS).load(state_layout)
                 products += ds.to(gl.float32) * entering.to(gl.float32)
             exit_dot = gl.sum(gl.sum(products, 1), 0)
-            _cta_barrier()
+            cta_barrier()
             mbarrier.arrive(h_free.index(slot))
             mbarrier.arrive(stage_free.index(slot))
             head = group * HEADS_PER_GROUP + member
@@ -1029,7 +1025,7 @@ def _dc_db_output_partition(
             mbarrier.wait(head_done.index(slot), (k // 2) & 1)
             dys = dy_bufs.index(slot).reshape([CHUNK, HEAD_DIM]).load(row_layout).to(gl.float32)
             dout = gl.sum(dys * q_tmem.index(slot).load(row_layout), 1)
-            _cta_barrier()
+            cta_barrier()
             mbarrier.arrive(q_free.index(slot))
             mbarrier.arrive(stage_free.index(slot))
             gl.store(dout_cumsum_ptr + (batch * heads + head) * padded + chunk * CHUNK + rows, dout)
@@ -1047,7 +1043,7 @@ def _dc_db_output_partition(
                 db_ptr + token * stride_db_row + columns,
                 db_tmem.slice(piece * PIECE, PIECE).load(acc_layout).to(db_ptr.dtype.element_ty), mask=in_sequence,
             )  # fmt: skip
-        _cta_barrier()
+        cta_barrier()
         mbarrier.arrive(acc_free)
 
 
@@ -1133,7 +1129,7 @@ def _persistent_dc_db_kernel(
         [OUTPUT_WARPS, 1, 1],
         [OUTPUT_REGS, WORKER_REGS, WORKER_REGS],
     )  # fmt: skip
-    _cta_barrier()
+    cta_barrier()
     for i in gl.static_range(5):
         mbarrier.invalidate(singles.index(i))
     for i in gl.static_range(2):

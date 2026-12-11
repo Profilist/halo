@@ -55,30 +55,18 @@ _STRICT_SUM = env_flag("HALO_MAMBA2_STRICT_SUM", True)
 _DECAY_UNDERFLOW = tl.constexpr(-87.0)
 
 
-class _Tiles(NamedTuple):
-    """The launch shape: ``rows`` is the chunk rows one program of a row-tiled kernel takes, ``warps`` a dot kernel's
-    warp count, with the dCB kernel's own rows and warps and the dx and dB kernels' own warps; the state passing walks
-    ``passing_block`` state elements per program."""
-
-    rows: int
-    warps: int
-    dcb_rows: int
-    dcb_warps: int
-    dx_warps: int
-    db_warps: int
-    passing_block: int
-    passing_warps: int
-
-
-# Pinned per compute capability major (Hopper, and Blackwell's SM100 and SM103), the GPUs the scan is offered on, as no
-# autotuning may run inside a training step: 200k forward and backward calls at the release's shapes on B200 and on H100
-# gave no call differing from the first and no non-finite value. The dCB kernel holds one fp32 tile of its rows by the
-# chunk per live value, so half the rows keep them in registers; Hopper's dx kernel runs 1.6x slower at eight warps,
-# Blackwell's 1.3x faster.
-_TILES = {
-    9: _Tiles(rows=64, warps=4, dcb_rows=32, dcb_warps=4, dx_warps=4, db_warps=4, passing_block=256, passing_warps=2),
-    10: _Tiles(rows=64, warps=4, dcb_rows=32, dcb_warps=4, dx_warps=8, db_warps=8, passing_block=256, passing_warps=2),
-}
+# Pinned launch shapes, as no autotuning may run inside a training step: a row-tiled kernel takes 64 chunk rows a
+# program and a dot kernel four warps; the dCB kernel holds one fp32 tile of its rows by the chunk per live value, so
+# half the rows keep them in registers; the state passing walks 256 state elements a program.
+_ROWS = 64
+_WARPS = 4
+_DCB_ROWS = 32
+_DCB_WARPS = 4
+_PASSING_BLOCK = 256
+_PASSING_WARPS = 2
+# The dx and dB kernels' warps per compute capability major, the GPUs the scan is offered on (Hopper, and Blackwell's
+# SM100 and SM103): Hopper's dx kernel runs 1.6x slower at eight warps, Blackwell's 1.3x faster.
+_DX_DB_WARPS = {9: 4, 10: 8}
 
 
 class _Band(NamedTuple):
@@ -93,8 +81,8 @@ class SavedChunkScan(NamedTuple):
     """What the forward keeps for the backward, in fp32: the time steps, the sums of ``A·dt`` from each chunk's start
     through each step, the decay from past each step to the chunk's end (alone and times the step, as the chunk state
     scales its input), into each step from its mask block's start and out of it to the block's end ``[batch, heads,
-    padded]``, across whole blocks ``[batch, heads, chunks, blocks,
-    blocks]`` and within a block ``[batch, heads, padded, block]``; ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]``,
+    padded]``, across whole blocks ``[batch, heads, chunks, blocks, blocks]`` and within a block ``[batch, heads,
+    padded, block]``; ``C·Bᵀ`` ``[batch, chunks, groups, chunk, chunk]``,
     ``None`` where no backward reads it (a pass that discards its saved state, or one the fused backward follows),
     and the state entering each chunk ``[batch, chunks, heads, head_dim, state]``, in the inputs' dtype where the state
     walk computes it."""
@@ -277,9 +265,9 @@ def _time_step_fwd_kernel(
     BLOCK_H: tl.constexpr,
 ):
     """Each time step clamped and in fp32, zero past the sequence; the chunk's sum of ``A·dt`` through each step and the
-    decay past it to the chunk's end; and the factors of its decay mask in blocks of ``GROUP`` steps: the decay into each step from its block's
-    start and out of it to its block's end, across whole blocks ``[v, g)`` at ``(g, v)``, and within each block from
-    each member to each later one. Every sum adds increments directly (the ones past a step as the next step's summed
+    decay past it to the chunk's end; and the factors of its decay mask in blocks of ``GROUP`` steps: the decay into
+    each step from its block's start and out of it to its block's end, across whole blocks ``[v, g)`` at ``(g, v)``,
+    and within each block from each member to each later one. Every sum adds increments directly (the ones past a step as the next step's summed
     from the end), so no exponent is a difference of prefixes."""
     chunk, batch, head_block = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
     local = tl.arange(0, CHUNK)
@@ -1228,7 +1216,7 @@ def supports_triton_scan(device: torch.device, dtype: torch.dtype, chunk_size: i
     tiles were swept on, and a chunk, head and state those tiles hold."""
     return (
         device.type == "cuda"
-        and torch.cuda.get_device_capability(device)[0] in _TILES
+        and torch.cuda.get_device_capability(device)[0] in _DX_DB_WARPS
         and dtype in _DOT_DTYPES
         and chunk_size in _CHUNKS
         and _MIN_DOT <= head_dim <= _MAX_HEAD_DIM
@@ -1266,13 +1254,13 @@ def chunk_scan_forward(
     ``A_log`` where ``log_a``, ``D``, ``dt_bias`` and the entering state read in fp32). Returns the output, or ``output``
     itself when given, the fp32 final state and what the backward reads; ``discards_saved``, that no backward reads it,
     leaves out the ``C·Bᵀ`` only the backward would read. ``states``, a pass's on the same inputs, stand in for the
-    chunk states this pass would compute; raises where their shapes are not this scan's."""
+    chunk states this pass would compute, else ``time_states`` times computing them; raises where the shapes of
+    ``states`` are not this scan's."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
     padded = chunks * chunk
-    tiles = _TILES[torch.cuda.get_device_capability(x.device)[0]]
-    rows = min(tiles.rows, chunk)
+    rows = min(_ROWS, chunk)
     block_p, block_n = triton.next_power_of_2(head_dim), triton.next_power_of_2(state)
     heads_per_group = heads // groups
     fp32 = {"device": x.device, "dtype": torch.float32}
@@ -1303,8 +1291,6 @@ def chunk_scan_forward(
             )
         states, final = states
     else:
-        # ``time_states``: a recompute's timer around the chunk states it rebuilds (a keep's ``timed``), so a plan
-        # prices holding them by what computing them costs.
         with time_states() if time_states is not None else contextlib.nullcontext():
             if uses_state_walk(x, B):
                 states, final = walk_chunk_states(x, B, state_scale, cumsum, initial_states, chunk)
@@ -1313,13 +1299,13 @@ def chunk_scan_forward(
                 _chunk_state_fwd_kernel[(heads, chunks, batch)](
                     x, B, state_scale, states, length, chunks, heads, x.stride(1), x.stride(2), B.stride(1),
                     B.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
-                    BLOCK_P=block_p, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+                    BLOCK_P=block_p, BLOCK_N=block_n, num_warps=_WARPS, num_stages=1,
                 )  # fmt: skip
                 final = torch.empty(batch, heads, head_dim, state, **fp32)
                 size = head_dim * state
-                _state_passing_fwd_kernel[(triton.cdiv(size, tiles.passing_block), heads, batch)](
+                _state_passing_fwd_kernel[(triton.cdiv(size, _PASSING_BLOCK), heads, batch)](
                     states, cumsum, initial_states, final, chunks, heads, CHUNK=chunk, SIZE=size,
-                    BLOCK=tiles.passing_block, HAS_INITIAL=initial_states is not None, num_warps=tiles.passing_warps,
+                    BLOCK=_PASSING_BLOCK, HAS_INITIAL=initial_states is not None, num_warps=_PASSING_WARPS,
                     num_stages=1,
                 )  # fmt: skip
     group_forward = output is None and uses_chunk_group_states(x, B, chunk, states)
@@ -1331,7 +1317,7 @@ def chunk_scan_forward(
         cb = torch.empty(batch, chunks, groups, chunk, chunk, **fp32)
         _cb_fwd_kernel[(groups, chunks, batch)](
             C, B, cb, length, chunks, groups, C.stride(1), C.stride(2), B.stride(1), B.stride(2), CHUNK=chunk,
-            STATE=state, BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+            STATE=state, BLOCK_N=block_n, num_warps=_WARPS, num_stages=1,
         )  # fmt: skip
     saved = SavedChunkScan(
         dt, cumsum, to_end, state_scale, into, out_of, across, within, cb if backward_reads_cb else None, states
@@ -1345,7 +1331,7 @@ def chunk_scan_forward(
         x, C, cb, states, dt, cumsum, into, out_of, across, within, D, y, length, chunks, heads, groups, x.stride(1),
         x.stride(2), C.stride(1), C.stride(2), HAS_D=D is not None, HEADS_PER_GROUP=heads_per_group, CHUNK=chunk,
         HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP,
-        num_warps=tiles.warps, num_stages=1,
+        num_warps=_WARPS, num_stages=1,
     )  # fmt: skip
     return y, final, saved
 
@@ -1375,15 +1361,15 @@ def chunk_scan_backward(
     groups, state = B.shape[2:]
     chunks = triton.cdiv(length, chunk)
     padded = chunks * chunk
-    tiles = _TILES[torch.cuda.get_device_capability(x.device)[0]]
-    rows = min(tiles.rows, chunk)
+    dx_db_warps = _DX_DB_WARPS[torch.cuda.get_device_capability(x.device)[0]]
+    rows = min(_ROWS, chunk)
     row_tiles = chunk // rows
-    dcb_rows = min(tiles.dcb_rows, chunk)
+    dcb_rows = min(_DCB_ROWS, chunk)
     dcb_tiles = chunk // dcb_rows
     block_p, block_n = triton.next_power_of_2(head_dim), triton.next_power_of_2(state)
     heads_per_group = heads // groups
     size = head_dim * state
-    state_blocks = triton.cdiv(size, tiles.passing_block)
+    state_blocks = triton.cdiv(size, _PASSING_BLOCK)
     fp32 = {"device": x.device, "dtype": torch.float32}
     dy = dy.contiguous()
     dfinal = None if dfinal is None else dfinal.contiguous()
@@ -1400,14 +1386,14 @@ def chunk_scan_backward(
         _entering_state_bwd_kernel[(heads, chunks, batch)](
             dy, C, scan.cumsum, dstates, length, chunks, heads, C.stride(1), C.stride(2),
             HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p,
-            BLOCK_N=block_n, num_warps=tiles.warps, num_stages=1,
+            BLOCK_N=block_n, num_warps=_WARPS, num_stages=1,
         )  # fmt: skip
         dlast = torch.empty(batch, heads, chunks, state_blocks, **fp32)
         dinitial = None if initial_states is None else torch.empty(batch, heads, head_dim, state, **fp32)
         _state_passing_bwd_kernel[(state_blocks, heads, batch)](
             dstates, scan.states, scan.cumsum, dfinal, dinitial, dlast, chunks, heads, CHUNK=chunk, SIZE=size,
-            BLOCK=tiles.passing_block, HAS_DFINAL=dfinal is not None, HAS_INITIAL=initial_states is not None,
-            num_warps=tiles.passing_warps, num_stages=1,
+            BLOCK=_PASSING_BLOCK, HAS_DFINAL=dfinal is not None, HAS_INITIAL=initial_states is not None,
+            num_warps=_PASSING_WARPS, num_stages=1,
         )  # fmt: skip
 
     if gradients is None:
@@ -1441,7 +1427,7 @@ def chunk_scan_backward(
             x, B, dy, scan.cb, dstates, scan.dt, scan.to_end, *decays, D, dx, ddt_x, dstate_cumsum, dd, length,
             chunks, heads, groups, x.stride(1), x.stride(2), B.stride(1), B.stride(2), dx.stride(1),
             HAS_D=D is not None, HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, STATE=state,
-            BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=tiles.dx_warps, num_stages=1,
+            BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, GROUP=_DECAY_GROUP, num_warps=dx_db_warps, num_stages=1,
         )  # fmt: skip
         dcb = torch.empty_like(scan.cb)
         dintra = torch.empty(dcb_tiles, batch, heads, padded, **fp32)
@@ -1450,7 +1436,7 @@ def chunk_scan_backward(
                 x, dy, scan.cb, scan.dt, *decays, dcb, dintra, length, chunks, heads, groups, x.stride(1),
                 x.stride(2), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim, BLOCK_P=block_p,
                 ROWS=dcb_rows, FIRST_BLOCK=band.first, BAND_BLOCKS=band.blocks, SOURCES=band.width,
-                GROUP=_DECAY_GROUP, num_warps=tiles.dcb_warps, num_stages=1,
+                GROUP=_DECAY_GROUP, num_warps=_DCB_WARPS, num_stages=1,
             )  # fmt: skip
     if group_backward:
         # The time-step kernel takes the sum of each chunk's parts: one here.
@@ -1461,13 +1447,13 @@ def chunk_scan_backward(
         _dc_bwd_kernel[(groups, chunks * row_tiles, batch)](
             C, B, dy, dcb, scan.states, scan.cumsum, dC, dout_cumsum, length, chunks, heads, groups, C.stride(1),
             C.stride(2), B.stride(1), B.stride(2), dC.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk,
-            HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.warps,
+            HEAD_DIM=head_dim, STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=_WARPS,
             num_stages=1,
         )  # fmt: skip
         _db_bwd_kernel[(groups, chunks * row_tiles, batch)](
             x, C, dcb, dstates, scan.state_scale, dB, length, chunks, heads, groups, x.stride(1), x.stride(2),
             C.stride(1), C.stride(2), dB.stride(1), HEADS_PER_GROUP=heads_per_group, CHUNK=chunk, HEAD_DIM=head_dim,
-            STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=tiles.db_warps, num_stages=1,
+            STATE=state, BLOCK_P=block_p, BLOCK_N=block_n, ROWS=rows, num_warps=dx_db_warps, num_stages=1,
         )  # fmt: skip
 
     da = torch.empty(batch, chunks, heads, **fp32)
@@ -1550,8 +1536,8 @@ def mamba2_chunk_scan(
     groups = B.shape[2]
     if not supports_triton_chunk_scan(hidden_states, B, chunk_size):
         raise ValueError(
-            f"mamba2_chunk_scan takes bf16 or fp16 inputs on compute capability {tuple(_TILES)}, chunk in {_CHUNKS}, "
-            f"head_dim and state in [{_MIN_DOT}, {_MAX_HEAD_DIM}] and [{_MIN_DOT}, {_MAX_STATE}], not "
+            f"mamba2_chunk_scan takes bf16 or fp16 inputs on compute capability {tuple(_DX_DB_WARPS)}, chunk in "
+            f"{_CHUNKS}, head_dim and state in [{_MIN_DOT}, {_MAX_HEAD_DIM}] and [{_MIN_DOT}, {_MAX_STATE}], not "
             f"{hidden_states.dtype} on {hidden_states.device}, chunk {chunk_size}, head_dim {head_dim}, state "
             f"{B.shape[-1]}: run the eager scan."
         )
