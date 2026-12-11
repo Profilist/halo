@@ -104,10 +104,12 @@ def frees(monkeypatch) -> list[int]:
 
 def test_the_trainer_frees_after_each_windows_last_backward(frees):
     trainer = _Trainer(pipeline=False)
+    # A module, as the step keeps its train mode around the backward (kept_train_mode).
+    model = torch.nn.Module()
     for step in range(2):
         for micro in range(GRAD_ACCUM):
             trainer.accelerator.sync_gradients = micro == GRAD_ACCUM - 1
-            trainer.training_step(None, {})
+            trainer.training_step(model, {})
             assert len(frees) == step + (micro == GRAD_ACCUM - 1), (step, micro)
 
 
