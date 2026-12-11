@@ -18,7 +18,6 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
@@ -457,12 +456,20 @@ def _with_include_hash(compiler: DeepEPCompiler, kernels: list[tuple[str, str]])
     return [(name, f"// Includes' hash value: {by_name[name]}\n{code}") for name, code in kernels]
 
 
+class _BufferShape:
+    """The attributes ``ElasticBuffer.get_theoretical_num_sms`` reads off its buffer; a plain class, as DeepEP
+    weak-references the buffer it is given, which a ``SimpleNamespace`` refuses."""
+
+    def __init__(self, **attributes):
+        self.__dict__.update(attributes)
+
+
 def resolve_wire_plan(dispatcher, num_topk: int, device: DeviceFacts) -> WirePlan:
     """The arguments ``dispatcher``'s elastic backend passes DeepEP, as its ``ensure`` and its passes resolve them on a
     group within one NVLink domain; reads DeepEP's own SM model off a stand-in for the buffer it asks."""
     library = deep_ep()
     ranks = dispatcher.dispatch_group.size()
-    stand_in = SimpleNamespace(
+    stand_in = _BufferShape(
         num_ranks=ranks,
         num_scaleout_ranks=1,
         num_scaleup_ranks=ranks,
