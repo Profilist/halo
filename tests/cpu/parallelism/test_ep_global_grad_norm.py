@@ -56,6 +56,8 @@ class _Host(EPLayersMixin, GradientClippingMixin, GradientSyncMixin):
         self._param_id_caches = {}
         self.optimizer = None
         self.accelerator = SimpleNamespace(clip_grad_norm_=None)
+        # The clip sums the expert norm itself: no forward runs here to queue the early sum.
+        self.args = SimpleNamespace(max_grad_norm=MAX_NORM)
         self.parallelism_config = SimpleNamespace(is_tp_mode=False)
         self.state = SimpleNamespace(global_step=0)
         self._ep_config = ep_config
