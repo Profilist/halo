@@ -38,8 +38,8 @@ def is_dgate_in_own_rows(dgate: torch.Tensor | None) -> bool:
     return dgate is not None and dgate in _dgates_in_own_rows
 
 
-# The Gluon backward on the GPUs it was measured on: the Triton backward's programs, the next step's rows in flight
-# beside the step's own (a ring of 2), and its rstd two steps ahead.
+# The Gluon backward on the GPUs it was measured on: one program per Triton block of _BWD_STEPS steps, the next step's
+# rows in flight beside the step's own (a ring of 2), and its rstd two steps ahead.
 _GLUON_BWD_RING = 2
 
 
@@ -142,12 +142,12 @@ def _gluon_step_copy(ring, slot, ptr, stride, row, rows, col, in_group):
 
 
 @gluon.jit
-def _gluon_step_rows(step, program, lane_rows, STEPS: gl.constexpr, ROWS: gl.constexpr):
-    """The rows of a program's step ``step``, as :func:`_gated_norm_bwd_kernel` takes them."""
-    return ((program * STEPS + step) * ROWS + lane_rows).to(gl.int64)
+def _gluon_step_rows(item, program, programs, lane_rows, STEPS: gl.constexpr, ROWS: gl.constexpr):
+    """The rows of a program's step ``item``: step ``item % STEPS`` of block ``program + (item // STEPS) * programs``."""
+    return (((program + (item // STEPS) * programs) * STEPS + item % STEPS) * ROWS + lane_rows).to(gl.int64)
 
 
-@gluon.jit(do_not_specialize=["rows"])
+@gluon.jit(do_not_specialize=["rows", "blocks"])
 def _gluon_gated_norm_bwd_kernel(
     dout_ptr,
     x_ptr,
@@ -158,6 +158,7 @@ def _gluon_gated_norm_bwd_kernel(
     dgate_ptr,
     dweight_ptr,
     rows,
+    blocks,
     stride_dout,
     stride_x,
     stride_gate,
@@ -170,12 +171,13 @@ def _gluon_gated_norm_bwd_kernel(
     RING: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    """:func:`_gated_norm_bwd_kernel` in its programs and tiles, so each row's sums and each program's partial row of
-    ``dweight`` hold the same bits. A thread copies its own features of the next steps' rows into its own slice of each
-    ring."""
+    """:func:`_gated_norm_bwd_kernel` over blocks ``program, program + programs, ...`` of one group, in its tiles, so
+    each row's sums and each block's partial row of ``dweight`` hold the same bits. A thread copies its own features of
+    the next steps' rows into its own slice of each ring."""
     layout: gl.constexpr = gl.BlockedLayout([1, 8], [1, 32], [1, num_warps], [1, 0])
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     program, group = gl.program_id(0), gl.program_id(1)
+    programs = gl.num_programs(0)
     features = gl.arange(0, BLOCK, gl.SliceLayout(0, layout))
     col = group * GROUP + features
     in_group = features < GROUP
@@ -184,44 +186,45 @@ def _gluon_gated_norm_bwd_kernel(
     x_ring = gl.allocate_shared_memory(x_ptr.dtype.element_ty, [RING, ROWS, BLOCK], shared)
     gate_ring = gl.allocate_shared_memory(gate_ptr.dtype.element_ty, [RING, ROWS, BLOCK], shared)
     dout_ring = gl.allocate_shared_memory(dout_ptr.dtype.element_ty, [RING, ROWS, BLOCK], shared)
+    items = gl.cdiv(blocks - program, programs) * STEPS
     for prefetched in gl.static_range(RING - 1):
-        row = _gluon_step_rows(prefetched, program, lane_rows, STEPS, ROWS)
-        limit = gl.where(prefetched < STEPS, rows, 0)
+        row = _gluon_step_rows(prefetched, program, programs, lane_rows, STEPS, ROWS)
+        limit = gl.where(prefetched < items, rows, 0)
         _gluon_step_copy(x_ring, prefetched, x_ptr, stride_x, row, limit, col, in_group)
         _gluon_step_copy(gate_ring, prefetched, gate_ptr, stride_gate, row, limit, col, in_group)
         _gluon_step_copy(dout_ring, prefetched, dout_ptr, stride_dout, row, limit, col, in_group)
         async_copy.commit_group()
     # Each step's rstd loads two steps ahead, off the step's chain.
     rstd_index = HIDDEN // GROUP
-    first = _gluon_step_rows(0, program, lane_rows, STEPS, ROWS)
-    second = _gluon_step_rows(1, program, lane_rows, STEPS, ROWS)
-    rstd_next = gl.load(rstd_ptr + first * rstd_index + group, mask=first < rows, other=0.0)
-    rstd_after = gl.load(rstd_ptr + second * rstd_index + group, mask=second < gl.where(STEPS > 1, rows, 0), other=0.0)
+    first = _gluon_step_rows(0, program, programs, lane_rows, STEPS, ROWS)
+    second = _gluon_step_rows(1, program, programs, lane_rows, STEPS, ROWS)
+    rstd_next = gl.load(rstd_ptr + first * rstd_index + group, mask=first < gl.where(items > 0, rows, 0), other=0.0)
+    rstd_after = gl.load(rstd_ptr + second * rstd_index + group, mask=second < gl.where(items > 1, rows, 0), other=0.0)
     dweight = gl.zeros([BLOCK], gl.float32, gl.SliceLayout(0, layout))
-    for step in range(STEPS):
-        ahead = step + RING - 1
-        ahead_row = _gluon_step_rows(ahead, program, lane_rows, STEPS, ROWS)
-        limit = gl.where(ahead < STEPS, rows, 0)
+    for item in range(items):
+        ahead = item + RING - 1
+        ahead_row = _gluon_step_rows(ahead, program, programs, lane_rows, STEPS, ROWS)
+        limit = gl.where(ahead < items, rows, 0)
         _gluon_step_copy(x_ring, ahead % RING, x_ptr, stride_x, ahead_row, limit, col, in_group)
         _gluon_step_copy(gate_ring, ahead % RING, gate_ptr, stride_gate, ahead_row, limit, col, in_group)
         _gluon_step_copy(dout_ring, ahead % RING, dout_ptr, stride_dout, ahead_row, limit, col, in_group)
         async_copy.commit_group()
-        row = _gluon_step_rows(step, program, lane_rows, STEPS, ROWS)
+        row = _gluon_step_rows(item, program, programs, lane_rows, STEPS, ROWS)
         in_row = row < rows
         mask = in_row[:, None] & in_group[None, :]
-        later = _gluon_step_rows(step + 2, program, lane_rows, STEPS, ROWS)
+        later = _gluon_step_rows(item + 2, program, programs, lane_rows, STEPS, ROWS)
         rstd = rstd_next
         rstd_next = rstd_after
         rstd_after = gl.load(
-            rstd_ptr + later * rstd_index + group, mask=later < gl.where(step + 2 < STEPS, rows, 0), other=0.0
+            rstd_ptr + later * rstd_index + group, mask=later < gl.where(item + 2 < items, rows, 0), other=0.0
         )
         async_copy.wait_group(RING - 1)
-        x = x_ring.index(step % RING).load(layout)
+        x = x_ring.index(item % RING).load(layout)
         xf = x.to(gl.float32)
-        gate = gate_ring.index(step % RING).load(layout).to(gl.float32)
+        gate = gate_ring.index(item % RING).load(layout).to(gl.float32)
         sigmoid = 1 / (1 + gl.exp(-gate))
         normed = xf * gate * sigmoid * rstd[:, None]
-        dout = dout_ring.index(step % RING).load(layout).to(gl.float32)
+        dout = dout_ring.index(item % RING).load(layout).to(gl.float32)
         dweight += gl.sum(dout * normed.to(x.dtype).to(gl.float32), axis=0)
         dnormed = (dout * weight[None, :]).to(x.dtype).to(gl.float32)
         dgated = rstd[:, None] * (dnormed - normed * (gl.sum(dnormed * normed, axis=1) / GROUP)[:, None])
@@ -231,7 +234,10 @@ def _gluon_gated_norm_bwd_kernel(
         gl.store(
             dgate_ptr + row[:, None] * stride_dgate + col[None, :], dgate.to(dgate_ptr.dtype.element_ty), mask=mask
         )
-    gl.store(dweight_ptr + program.to(gl.int64) * HIDDEN + col, dweight, mask=in_group)
+        if item % STEPS == STEPS - 1:
+            block = program + (item // STEPS) * programs
+            gl.store(dweight_ptr + block.to(gl.int64) * HIDDEN + col, dweight, mask=in_group)
+            dweight = gl.zeros([BLOCK], gl.float32, gl.SliceLayout(0, layout))
     async_copy.wait_group(0)
 
 
@@ -281,7 +287,7 @@ class _GatedRMSNorm(torch.autograd.Function):
         groups = hidden // group
         if _uses_gluon_backward(dout, x_rows, gate_rows, group):
             _gluon_gated_norm_bwd_kernel[(programs, groups)](
-                dout, x_rows, gate_rows, weight, rstd, dx, dgate, dweight, rows, dout.stride(0),
+                dout, x_rows, gate_rows, weight, rstd, dx, dgate, dweight, rows, programs, dout.stride(0),
                 x_rows.stride(0), gate_rows.stride(0), dgate.stride(0), HIDDEN=hidden, GROUP=group,
                 BLOCK=triton.next_power_of_2(group), ROWS=_BWD_ROWS, STEPS=_BWD_STEPS, RING=_GLUON_BWD_RING,
                 num_warps=_BWD_WARPS,
