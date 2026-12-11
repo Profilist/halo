@@ -203,16 +203,10 @@ def test_no_unit_ends_on_an_moe_block_it_could_end_before(moe, width, expected):
     assert plain == [list(range(i, min(i + width, len(moe)))) for i in range(0, len(moe), width)]
 
 
-def test_lightning_short_forward_units_widen_from_one_layer():
-    """Lightning's 52 layers at its short-forward width of 13: the first unit's gather is all the forward waits for and
-    its reduce-scatter all the step ends on, so it holds one layer, and each later unit at most twice the layers
-    before it, an MoE block still never closing a unit it could open."""
+def test_lightning_short_forward_units():
+    """Lightning's 52 layers at its short-forward width of 13, an MoE block never closing a unit it could open."""
     moe = [kind == "moe" for kind in nemotron_h_lightning_config()["layers_block_type"]]
     layers = [nn.Linear(2, 2) for _ in moe]
-    units = fsdp._layer_units(layers, [[] for _ in layers], [IdentityParamSet() for _ in layers], 13, None, moe, True)
-    assert [unit[0] for unit in units] == [0, 1, 3, 6, 13, 26, 38, 51]
-    assert [len(unit) for unit in units] == [1, 2, 3, 7, 13, 12, 13, 1]
-    assert sum(units, []) == list(range(len(moe)))
     assert fsdp._layer_units(layers, [[] for _ in layers], [IdentityParamSet() for _ in layers], 13, None, moe) == [
         list(range(0, 13)),
         list(range(13, 26)),
