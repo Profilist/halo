@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""``HALO_GRAPH_ZERO_COPY`` and ``HALO_EP_CPU_AGREE`` on the CPU: the replay fast path refuses what the slow path
-refuses (a call past its token limit, off the GPU, a parameter unfrozen, a hook on a submodule), a static buffer is
-aliased only while its capture lives and whole, two forwards in flight never overwrite a buffer the other still reads,
-and the forward's agreement builds its gloo group with the run's timeout and never falls back on one rank alone."""
+"""``HALO_GRAPH_ZERO_COPY`` on the CPU: the replay fast path refuses what the slow path refuses (a call past its token
+limit, off the GPU, a parameter unfrozen, a hook on a submodule), a static buffer is aliased only while its capture
+lives and whole, and two forwards in flight never overwrite a buffer the other still reads."""
 
 import functools
 import weakref
@@ -12,8 +11,6 @@ import pytest
 import torch
 from torch import nn
 
-from halo.distributed.expert_parallel.deepep import backends
-from halo.distributed.expert_parallel.deepep import settings as deepep_settings
 from halo.models import checkpoint_graphs
 from halo.models.checkpoint_graphs import _CallKey, _CapturedLayer, _LayerGraphs, register_graph_safe_layer
 from tests.common.fake_cuda import CudaLike
@@ -33,9 +30,8 @@ class _Block(nn.Module):
 register_graph_safe_layer(_Block, lambda layer: True, lambda layer, kwargs: None)
 
 
-def test_the_knobs_defaults():
+def test_the_knob_defaults_on():
     assert checkpoint_graphs.GRAPH_ZERO_COPY is True
-    assert deepep_settings.EP_CPU_AGREE is False
 
 
 def _graphs(tokens: int) -> tuple[_Block, _LayerGraphs, torch.Tensor]:
@@ -114,37 +110,6 @@ def test_a_buffer_aliases_only_while_its_capture_lives_and_whole():
     assert checkpoint_graphs._live_static_owner(registry, owner.output.t()) is None
     del owner
     assert checkpoint_graphs._live_static_owner(registry, torch.zeros(2, _HIDDEN)) is None
-
-
-def test_the_cpu_agreement_builds_its_group_with_the_runs_timeout_and_raises_on_failure(monkeypatch):
-    built = []
-    monkeypatch.setattr(backends, "_cpu_world_gloo", [])
-    monkeypatch.setattr(backends, "has_process_group", lambda: True)
-    monkeypatch.setattr(backends.dist, "is_gloo_available", lambda: True)
-    monkeypatch.setattr(backends.dist, "get_world_size", lambda group=None: 8)
-    monkeypatch.setattr(backends.dist, "new_group", lambda **kwargs: built.append(kwargs) or "gloo-group")
-    assert backends._gloo_agree_group("ep-group") == "gloo-group"
-    assert backends._gloo_agree_group("ep-group") == "gloo-group"
-    assert built == [{"backend": "gloo", "timeout": backends.nccl_timeout()}]
-    backends._cpu_world_gloo.clear()
-
-    def failing(**kwargs):
-        raise RuntimeError("gloo connect failed")
-
-    monkeypatch.setattr(backends.dist, "new_group", failing)
-    with pytest.raises(RuntimeError, match="gloo connect failed"):
-        backends._gloo_agree_group("ep-group")
-
-
-@pytest.mark.parametrize("why", ["knob", "gloo", "group"])
-def test_the_cpu_agreement_keeps_nccl_where_it_cannot_run(monkeypatch, why):
-    monkeypatch.setattr(backends, "_cpu_world_gloo", [])
-    monkeypatch.setattr(backends, "EP_CPU_AGREE", why != "knob")
-    monkeypatch.setattr(backends, "has_process_group", lambda: True)
-    monkeypatch.setattr(backends.dist, "is_gloo_available", lambda: why != "gloo")
-    monkeypatch.setattr(backends.dist, "get_world_size", lambda group=None: 4 if why == "group" and group else 8)
-    monkeypatch.setattr(backends.dist, "new_group", lambda **kwargs: pytest.fail("built a gloo group"))
-    assert backends._gloo_agree_group("ep-group") is None
 
 
 if __name__ == "__main__":

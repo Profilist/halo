@@ -311,36 +311,6 @@ def _unchecked_first_call_capture_refused(monkeypatch):
     assert graphs.refused
 
 
-def _cpu_agree(monkeypatch, *, gloo: bool, world: int, group_size: int, build=None):
-    monkeypatch.setattr(ep_backends, "EP_CPU_AGREE", True)
-    monkeypatch.setattr(ep_backends, "has_process_group", lambda: True)
-    monkeypatch.setattr(ep_backends, "_cpu_world_gloo", [])
-    monkeypatch.setattr(ep_backends.dist, "is_gloo_available", lambda: gloo)
-    monkeypatch.setattr(ep_backends.dist, "get_world_size", lambda group=None: world if group is None else group_size)
-    if build is not None:
-        monkeypatch.setattr(ep_backends.dist, "new_group", build)
-    return ep_backends._gloo_agree_group(object())
-
-
-def _cpu_agree_without_gloo(monkeypatch):
-    assert _cpu_agree(monkeypatch, gloo=False, world=8, group_size=8) is None
-
-
-def _cpu_agree_on_a_subgroup(monkeypatch):
-    assert _cpu_agree(monkeypatch, gloo=True, world=8, group_size=4) is None
-
-
-def _cpu_agree_build_fails(monkeypatch):
-    with pytest.raises(RuntimeError, match="gloo transport"):
-        _cpu_agree(
-            monkeypatch,
-            gloo=True,
-            world=8,
-            group_size=8,
-            build=lambda **kwargs: _raise(RuntimeError("gloo transport")),
-        )
-
-
 def _graph_call(monkeypatch, agreed: AgreedDispatch, digest):
     monkeypatch.setattr(ep_layer, "EP_SYNC_FREE_TOKENS", 2048)
     layer = SimpleNamespace(
@@ -539,9 +509,6 @@ _PATHS = {
     "graph-eager:_Block:dropped-past-budget": (False, _recompute_free_capture_dropped),
     "graph-eager:_Block:backward-capture-failed": (False, _backward_capture_failed),
     "graph-eager:_Block:zero-copy-busy": (False, _zero_copy_buffer_busy),
-    "ep-cpu-agree-off:no-gloo": (True, _cpu_agree_without_gloo),
-    "ep-cpu-agree-off:subgroup": (True, _cpu_agree_on_a_subgroup),
-    "ep-cpu-agree-failed": (False, _cpu_agree_build_fails),
     "graph-eager:_Block:its-checkpoint-takes-more-than-the-hidden-state": (
         True,
         _checkpoint_takes_more_than_the_hidden_state,

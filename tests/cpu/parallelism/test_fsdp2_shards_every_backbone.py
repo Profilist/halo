@@ -137,22 +137,18 @@ class _ShortForwardDecoder(nn.Module):
 
 
 @pytest.mark.parametrize(
-    "forward_tokens,unit_bytes,uniform,ramped",
+    "forward_tokens,unit_bytes,expected",
     [
-        # The byte cap binds; ramped, the first units take 1, 2 and 4 layers.
-        (fsdp.SHORT_FORWARD_TOKENS, 4 * 2**20, [4] * 6, [1, 2, 4, 4, 4, 4, 4, 1]),
-        (1, 4 * 2**20, [4] * 6, [1, 2, 4, 4, 4, 4, 4, 1]),
-        (1, 2**40, [6] * 4, [1, 2, 4, 6, 6, 5]),  # the minimum unit count binds
-        # A long or undeclared forward keeps the default width, which no ramp narrows.
-        (fsdp.SHORT_FORWARD_TOKENS + 1, 4 * 2**20, [2] * 12, [2] * 12),
-        (0, 4 * 2**20, [2] * 12, [2] * 12),
+        (fsdp.SHORT_FORWARD_TOKENS, 4 * 2**20, [4] * 6),  # the byte cap binds
+        (1, 4 * 2**20, [4] * 6),
+        (1, 2**40, [6] * 4),  # the minimum unit count binds
+        # A long or undeclared forward keeps the default width.
+        (fsdp.SHORT_FORWARD_TOKENS + 1, 4 * 2**20, [2] * 12),
+        (0, 4 * 2**20, [2] * 12),
     ],
 )
-@pytest.mark.parametrize("ramp", [False, True], ids=["uniform", "ramped"])
-def test_short_forwards_shard_in_wider_units(monkeypatch, forward_tokens, unit_bytes, uniform, ramped, ramp):
+def test_short_forwards_shard_in_wider_units(monkeypatch, forward_tokens, unit_bytes, expected):
     monkeypatch.setattr(fsdp, "SHORT_FORWARD_UNIT_BYTES", unit_bytes)
-    monkeypatch.setattr(fsdp, "SHORT_FORWARD_UNIT_RAMP", ramp)
-    expected = ramped if ramp else uniform
     model = _ShortForwardDecoder()
     experts = IdentityParamSet(layer.experts.weight for layer in model.model.layers)
     count, calls = _shard_calls(model, forward_tokens=forward_tokens, ignored_params=experts)
