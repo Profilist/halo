@@ -384,7 +384,7 @@ the loop, trip a device-side assert (`torch._assert_async`, checked before any s
 a `device-side assert triggered` at the rank's next synchronizing call, and its peers then wait out DeepEP's
 timeout. Besides each dispatch's own wait, the EP layer code reads back only the first MoE layer's capacity
 all-reduce (token counts and the graphs' call digest, once per forward; per layer under `HALO_EP_CAPACITY_DEDUP=0`),
-which runs on a CPU gloo group where the EP group spans the world (`HALO_EP_CPU_AGREE`) and so waits on no GPU work, and, at
+which `HALO_EP_CPU_AGREE=1` moves to a CPU gloo group where the EP group spans the world, so it waits on no GPU work, and, at
 `ep_size == 1` (`ep1`, pure ETP), where no dispatch counts exist, the loop's `torch.where` per local expert.
 
 ### Hidden padding (`hidden % 256`)

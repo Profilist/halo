@@ -33,9 +33,9 @@ class _Block(nn.Module):
 register_graph_safe_layer(_Block, lambda layer: True, lambda layer, kwargs: None)
 
 
-def test_the_knobs_default_on():
+def test_the_knobs_defaults():
     assert checkpoint_graphs.GRAPH_ZERO_COPY is True
-    assert deepep_settings.EP_CPU_AGREE is True
+    assert deepep_settings.EP_CPU_AGREE is False
 
 
 def _graphs(tokens: int) -> tuple[_Block, _LayerGraphs, torch.Tensor]:
