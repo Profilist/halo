@@ -3,13 +3,12 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.hardware import is_sm100_family
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
@@ -174,13 +173,8 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
     return inv_map
 
 
-@functools.cache
-def _is_row_gather_gpu(device: torch.device) -> bool:
-    return torch.cuda.get_device_capability(device)[0] == 10
-
-
 def _uses_row_gather(device: torch.device, width: int) -> bool:
-    return _ROW_GATHER and width <= _ROW_GATHER_BLOCKS * _BLOCK_H and _is_row_gather_gpu(device)
+    return _ROW_GATHER and width <= _ROW_GATHER_BLOCKS * _BLOCK_H and is_sm100_family(device)
 
 
 def _gather_reduce(

@@ -4,14 +4,13 @@ fraction of the bandwidth, and a second add would write the sum and read it back
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.hardware import is_sm100_family
 
 # On the GPUs it was measured on; 0 keeps torch's add.
 _ROW_SUM = env_flag("HALO_ROW_SUM", True)
@@ -55,11 +54,6 @@ def contiguous_rows(t: torch.Tensor, width: int) -> torch.Tensor:
     return rows if rows.stride(-1) == 1 else rows.contiguous()
 
 
-@functools.cache
-def _is_measured_gpu(device: torch.device) -> bool:
-    return torch.cuda.get_device_capability(device)[0] == 10
-
-
 def uses_row_sum(first: torch.Tensor, second: torch.Tensor, residual: torch.Tensor | None = None) -> bool:
     """Whether :func:`row_sum` takes ``first + second``, or ``residual + (first + second)``: CUDA tensors of one shape
     and floating dtype on SM100/SM103, each a run of unit-strided rows; a pair not both contiguous (torch's own add is
@@ -72,7 +66,7 @@ def uses_row_sum(first: torch.Tensor, second: torch.Tensor, residual: torch.Tens
         and first.numel() > 0
         and (residual is not None or not (first.is_contiguous() and second.is_contiguous()))
         and all(unit_rows(t) is not None for t in terms)
-        and _is_measured_gpu(first.device)
+        and is_sm100_family(first.device)
     )
 
 

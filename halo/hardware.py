@@ -38,6 +38,12 @@ def multiprocessor_count(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
+@functools.cache
+def is_sm100_family(device: torch.device) -> bool:
+    """SM100/SM103 (B200, B300), where Halo's Gluon and block-scaled kernels were measured; read once."""
+    return torch.cuda.get_device_capability(device)[0] == 10
+
+
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
