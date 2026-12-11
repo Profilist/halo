@@ -16,7 +16,9 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.deepep.jit_precompile import start_deepep_precompile
 from halo.distributed.expert_parallel.deepep.settings import (
+    DEEPEP_PRECOMPILE,
     EP_CHECKPOINT_GRAPHS,
     EP_GRAPH_OVERLAP,
     EP_GRAPHS_NO_RECOMPUTE,
@@ -39,9 +41,10 @@ from halo.hardware import current_device
 from halo.kernels.hook_casts import warm_hook_casts
 from halo.kernels.moe_expert_ffn import EXPERT_FFN_ACTIVATIONS, EXPERT_FFN_ENABLED
 from halo.model_loading.liger.cross_entropy import get_scored_rows
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
-from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.kernel_warmups import forward_token_budget, register_kernel_warmup
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR, has_expert_load_token_weights
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.consensus import rank_consensus
@@ -920,6 +923,19 @@ def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None)
         layers[0][0]._dispatch_stays_on_device()
     if layers and (part is None or part[0] == 5) and GRAD_HOOK_FUSED and torch.cuda.is_available():
         warm_hook_casts(current_device())
+
+
+def warm_deepep_kernels(model: nn.Module) -> None:
+    """Start compiling, beside the rest of the load, the DeepEP kernels the first elastic EP layer's forward and backward
+    build at the run's declared tokens per forward (:func:`start_deepep_precompile`), deterministic ones where the run
+    asks for determinism, which HF's Trainer turns on only after the load. Rank-local, no collective: every EP layer of
+    a run dispatches one shape, and the compiles only fill DeepEP's cache."""
+    if not (DEEPEP_PRECOMPILE and torch.cuda.is_available()):
+        return
+    layer = next((layer for _, layer in named_ep_layers(model) if layer.dispatcher.supports_sync_free), None)
+    if layer is not None:
+        deterministic = torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic()
+        start_deepep_precompile(layer.dispatcher, layer.top_k, forward_token_budget(), deterministic=deterministic)
 
 
 def _half_param(layer: nn.Module):
