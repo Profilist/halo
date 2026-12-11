@@ -457,7 +457,7 @@ def patch_liger_flce() -> None:
     liger_flce_ops.fused_linear_cross_entropy_forward = _fused_loss_forward
     liger_flce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
     liger_ce_ops.liger_cross_entropy_kernel = _CROSS_ENTROPY_KERNEL
-    register_kernel_warmup(warm_labelled_rows_loss)
+    register_kernel_warmup(warm_labelled_rows_loss, costs=(5.0,))
 
 
 def fused_loss_chunk_budget(rows: int, weight: torch.Tensor, *, token_scaling: bool = False) -> int:

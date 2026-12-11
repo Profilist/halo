@@ -579,8 +579,9 @@ def _compute_dtypes(parameter_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
 def warm_mamba2_kernels(model: nn.Module, part: tuple[int, int] | None = None) -> None:
     """Compile the kernels each CUDA Mamba mixer of ``model`` can run (the fused conv and scan, the scan alone, the gated
     norm), forward and backward, in every dtype it can compute in and with its norm weight stored or cast, so no step
-    compiles one. Rank-local, no collective; a no-op with the knob off. ``part`` ``(i, 4)``: only the ``i``-th family,
-    the fused conv and scan, the chunk scan, its state walk or the gated norm, for the ranks' split warm-up."""
+    compiles one. Rank-local, no collective; a no-op with the knob off. ``part`` ``(i, 5)``: only the ``i``-th family,
+    the fused conv and scan, the chunk scan, its state walk without and with an entering state, or the gated norm, for
+    the ranks' split warm-up."""
     if not uses_mamba2_kernels():
         return
     family = None if part is None else part[0]
@@ -597,9 +598,9 @@ def warm_mamba2_kernels(model: nn.Module, part: tuple[int, int] | None = None) -
                 warm_mamba2_scan_kernels(
                     device, dtype, heads, head_dim, groups, state, chunk, state_walk=family is None
                 )
-            if scanned and family == 2:
-                warm_state_walk(device, dtype, heads, head_dim, groups, state, chunk)
-            if family not in (None, 3):
+            if scanned and family in (2, 3):
+                warm_state_walk(device, dtype, heads, head_dim, groups, state, chunk, with_entering=family == 3)
+            if family not in (None, 4):
                 continue
             # The fp32 body hands the norm fp32; the gate is a slice of the projection, in the compute dtype.
             x = torch.zeros(1, 2, heads * head_dim, device=device, dtype=dtype if scanned else torch.float32)
@@ -1183,10 +1184,13 @@ def apply_nemotron_h_patches() -> None:
     register_graph_safe_layer(nemotron_modeling.NemotronHBlock, _graph_admits, _graph_refusal, _collective_graph_hooks)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
-    register_kernel_warmup(warm_mamba2_kernels, fallback=disable_gluon_kernels, parts=4)
-    register_kernel_warmup(warm_mxfp8_projections, fallback=disable_mxfp8_projections)
-    register_kernel_warmup(warm_block_norm_kernels, fallback=disable_gluon_kernels)
-    register_kernel_warmup(warm_moe_kernels)
+    # Cold compile seconds on 8x B200, read off the split's share lines (the state walk's ~23 s halved).
+    register_kernel_warmup(
+        warm_mamba2_kernels, fallback=disable_gluon_kernels, parts=5, costs=(16.0, 16.0, 12.0, 12.0, 4.0)
+    )
+    register_kernel_warmup(warm_mxfp8_projections, fallback=disable_mxfp8_projections, costs=(5.0,))
+    register_kernel_warmup(warm_block_norm_kernels, fallback=disable_gluon_kernels, costs=(9.0,))
+    register_kernel_warmup(warm_moe_kernels, costs=(12.0,))
     if is_global_main_process():
         scan = "on the Triton kernels" if uses_mamba2_kernels() else "per group in fp32"
         logger.info(
