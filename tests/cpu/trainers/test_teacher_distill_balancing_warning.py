@@ -24,11 +24,13 @@ def _warns(requested: str, resolved: str, *, teacher_is_student: bool, caplog) -
         model_source="model",
         trainer_cls=DistributedTeacherDistillationTrainer,
     )
-    args = SimpleNamespace(moe_balancing=requested, gradient_checkpointing_plan="off")
+    args = SimpleNamespace(moe_balancing=requested, gradient_checkpointing_plan="off", save_sharded_ep=False)
     caplog.clear()
     with (
         mock.patch.object(script_entry, "configure_moe_balancing", return_value=resolved),
         mock.patch.object(script_entry, "build_run_callbacks", return_value=[]),
+        mock.patch.object(script_entry, "build_expert_placement_callback", return_value=None),
+        mock.patch.object(script_entry, "build_recompute_plan_callback", return_value=None),
         caplog.at_level(logging.WARNING),
     ):
         configure_balancing_and_build_callbacks(
