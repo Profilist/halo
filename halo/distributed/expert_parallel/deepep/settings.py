@@ -33,6 +33,9 @@ EP_UNPADDED_DISPATCH = env_flag("HALO_EP_UNPADDED_DISPATCH", True)
 # RDMA queue-pair count (0 = auto); more QPs help the latency-bound all-to-all on EFA Gin. The
 # elastic backend only: V1 takes no per-call QP count, so the legacy backend warns instead.
 DEEPEP_NUM_QPS = env_non_negative_int("HALO_DEEPEP_NUM_QPS", 0)
+# The kernels DeepEP's first forward and backward build compile at load, beside it, into DeepEP's own cache
+# (deepep.jit_precompile), so step 1 loads them; 0 leaves them to step 1, which compiles them one after another.
+DEEPEP_PRECOMPILE = env_flag("HALO_DEEPEP_PRECOMPILE", True)
 # SM count when get_theoretical_num_sms divides by zero on an inter-node Blackwell topology.
 DEEPEP_DEFAULT_INTERNODE_NUM_SMS = 24
 # Tokens per rank from which a MoE layer runs compute beside DeepEP by default (the shared expert beside the dispatch,

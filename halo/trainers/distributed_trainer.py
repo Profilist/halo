@@ -15,6 +15,7 @@ from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
+from halo.distributed.expert_parallel.deepep.jit_precompile import report_unplanned_deepep_kernels
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
@@ -667,6 +668,7 @@ class DistributedTrainerMixin(
             # The schedule drives forward and backward, so the inherited step must not also run them.
             loss = self._pp_training_step(inputs)
             free_retired_ep_buffers()
+            report_unplanned_deepep_kernels()
             return loss
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
@@ -687,6 +689,7 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
+            report_unplanned_deepep_kernels()
         return loss
 
     def _prepare_inputs(self, inputs):

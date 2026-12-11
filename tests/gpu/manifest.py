@@ -1121,6 +1121,13 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_drop_dead_combined.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),
+    # Four arms, each its own pair of ranks over an empty DeepEP cache; the stock arms compile DeepEP's kernels cold.
+    "parallelism/ep/test_ep_deepep_precompile.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))),
+        timeout=1800,
+        launcher="python",
+    ),
     "parallelism/ep/test_ep_warm_at_load.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", *_family_markers(("nemotron_h",))), timeout=900
     ),

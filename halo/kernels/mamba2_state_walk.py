@@ -429,10 +429,18 @@ def walk_state_gradients(
 
 
 def warm_state_walk(
-    device: torch.device, dtype: torch.dtype, heads: int, head_dim: int, groups: int, state: int, chunk: int
+    device: torch.device,
+    dtype: torch.dtype,
+    heads: int,
+    head_dim: int,
+    groups: int,
+    state: int,
+    chunk: int,
+    with_entering: bool | None = None,
 ) -> None:
     """Compile both walks for every slice count, entering-state and final-gradient option a layer of this geometry can
-    take, so no step compiles one; a no-op where the walks do not take the layer. Rank-local."""
+    take, so no step compiles one; a no-op where the walks do not take the layer. Rank-local. ``with_entering`` True or
+    False compiles only the walks with or without an entering state, half the variants, for the ranks' split."""
     if not supports_state_walk(device, dtype, head_dim, state):
         return
     length = chunk + chunk // 2 + 1
@@ -441,8 +449,9 @@ def warm_state_walk(
     vectors = torch.zeros(1, heads, 2 * chunk, device=device)
     entering = torch.zeros(1, heads, head_dim, state, device=device)
     states = torch.zeros(1, 2, heads, head_dim, state, device=device, dtype=dtype)
+    initials = (None, entering) if with_entering is None else ((entering,) if with_entering else (None,))
     for parts in _slice_counts(head_dim):
-        for initial in (None, entering):
+        for initial in initials:
             walk_chunk_states(x, B, vectors, vectors, initial, chunk, parts)
             for dfinal, chunk_decay in itertools.product((None, entering), (True, False)):
                 walk_state_gradients(x, B, vectors, states, dfinal, initial is not None, chunk, chunk_decay, parts)

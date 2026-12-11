@@ -16,7 +16,9 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.deepep.jit_precompile import start_deepep_precompile
 from halo.distributed.expert_parallel.deepep.settings import (
+    DEEPEP_PRECOMPILE,
     EP_CHECKPOINT_GRAPHS,
     EP_GRAPH_OVERLAP,
     EP_GRAPHS_NO_RECOMPUTE,
@@ -39,9 +41,10 @@ from halo.hardware import current_device
 from halo.kernels.hook_casts import warm_hook_casts
 from halo.kernels.moe_expert_ffn import EXPERT_FFN_ACTIVATIONS, EXPERT_FFN_ENABLED
 from halo.model_loading.liger.cross_entropy import get_scored_rows
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.checkpoint_graphs import CollectiveGraphHooks
 from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, output_sum
-from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.kernel_warmups import forward_token_budget, register_kernel_warmup
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR, has_expert_load_token_weights
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.consensus import rank_consensus
@@ -906,8 +909,8 @@ def uses_fsdp_replicated_sync(model: nn.Module) -> bool:
 
 def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None) -> None:
     """Each CUDA EP layer's expert kernels, as its first forward warms them (and latches), and the hooks' fused take.
-    Rank-local, no collective. ``part`` ``(i, 3)``: only the first CUDA layer's ``i``-th kernel family (every layer
-    shares them), unlatched, for the ranks' split warm-up; the hooks' take rides family 2."""
+    Rank-local, no collective. ``part`` ``(i, 6)``: only the first CUDA layer's ``i``-th kernel family (every layer
+    shares them), unlatched, for the ranks' split warm-up; the hooks' take rides family 5."""
     candidates = [(layer, _half_param(layer)) for _, layer in named_ep_layers(model)] if WARM_EP_AT_LOAD else []
     layers = [(layer, param) for layer, param in candidates if param is not None]
     for layer, param in layers if part is None else layers[:1]:
@@ -918,12 +921,27 @@ def warm_ep_layer_kernels(model: nn.Module, part: tuple[int, int] | None = None)
     if layers and part is None and EP_SYNC_FREE_DISPATCH:
         # Read at load, so a GPU that cannot hold the sync-free receive reports it before the first step.
         layers[0][0]._dispatch_stays_on_device()
-    if layers and (part is None or part[0] == 2) and GRAD_HOOK_FUSED and torch.cuda.is_available():
+    if layers and (part is None or part[0] == 5) and GRAD_HOOK_FUSED and torch.cuda.is_available():
         warm_hook_casts(current_device())
+
+
+def warm_deepep_kernels(model: nn.Module) -> None:
+    """Start compiling, beside the rest of the load, the DeepEP kernels the first elastic EP layer's forward and backward
+    build at the run's declared tokens per forward (:func:`start_deepep_precompile`), deterministic ones where the run
+    asks for determinism, which HF's Trainer turns on only after the load. Rank-local, no collective: every EP layer of
+    a run dispatches one shape, and the compiles only fill DeepEP's cache."""
+    if not (DEEPEP_PRECOMPILE and torch.cuda.is_available()):
+        return
+    layer = next((layer for _, layer in named_ep_layers(model) if layer.dispatcher.supports_sync_free), None)
+    if layer is not None:
+        deterministic = torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic()
+        start_deepep_precompile(layer.dispatcher, layer.top_k, forward_token_budget(), deterministic=deterministic)
 
 
 def _half_param(layer: nn.Module):
     return next((p for p in layer.parameters() if p.is_cuda and p.dtype in (torch.bfloat16, torch.float16)), None)
 
 
-register_kernel_warmup(warm_ep_layer_kernels, parts=3)
+# Cold compile seconds per family on 8x B200, read off the split's share lines; families 2-5, measured as one, share
+# their ~45 s evenly.
+register_kernel_warmup(warm_ep_layer_kernels, parts=6, costs=(10.0, 10.0, 12.0, 12.0, 12.0, 12.0))

@@ -11,6 +11,16 @@ dispatch/combine kernels ship as sources (`deep_ep/include/deep_ep/impls/*.cuh`)
 the live device, which is why the image keeps the full CUDA toolkit and the architecture list needs no
 Blackwell entry.
 
+DeepEP compiles each kernel inside the dispatch or combine that first launches it, holding the GIL, and keys it by
+its template arguments, the token capacity among them, so a cold step 1 builds a shape's seven kernels one after
+another (3 to 5 s each on 8× B200). `HALO_DEEPEP_PRECOMPILE` (on) builds them at load instead, as nvcc subprocesses
+beside the warm-ups: `deepep/jit_precompile.py` plans the kernels the run's declared tokens per forward reach (the
+sync-free and the host-synced dispatch, each row format the gates allow), reproduces DeepEP's cache key and command,
+and renames each build into `EP_JIT_CACHE_DIR` as DeepEP does, a node's ranks sharing the work through claim files.
+The builds match DeepEP's own instruction for instruction; a key it gets wrong is a cache miss, which the first step
+names as the unexpected fallback `deepep-precompile-missed`. A group spanning NVLink domains (hybrid kernels) and the
+`EP_JIT_*` debug variables keep step 1's compile.
+
 V2 runs EP through `deep_ep.ElasticBuffer`: the **NCCL Gin** backend (GPU-Initiated Networking over
 RDMA) across NVLink domains, a non-Gin NVLink path within one. The legacy `deep_ep.Buffer` (CUDA IPC
 over NVLink) stays selectable for intranode EP ([Transport backend](#transport-backend)).
@@ -60,7 +70,7 @@ exports.
 The DeepEP knobs (`EP_DISABLE_GIN`, `EP_AVOID_RECORD_STREAM`, `EP_SUPPRESS_NCCL_CHECK`, `CUDA_DEVICE_MAX_CONNECTIONS`,
 `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_COMBINE_NUM_SMS`,
 `HALO_DEEPEP_COMBINE_GRAD_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`, `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`,
-`HALO_EP_SHARED_OVERLAP`, `HALO_EP_CAPACITY_DEDUP`) and their
+`HALO_EP_SHARED_OVERLAP`, `HALO_EP_CAPACITY_DEDUP`, `HALO_DEEPEP_PRECOMPILE`) and their
 defaults are cataloged in
 [Environment variables](../reference/configuration-reference.md#environment-variables).
 
