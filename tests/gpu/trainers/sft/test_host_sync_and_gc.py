@@ -60,7 +60,6 @@ class _Record(TrainerCallback):
 
 def _set_trims(on: bool) -> None:
     efficiency.STEP_HOST_TRIM = on
-    training_gc.DISABLE_TRAINING_GC = on
 
 
 def _arm(ctx, base: str, tokenizer, *, trims: bool, tag: str) -> dict:
@@ -83,6 +82,9 @@ def _arm(ctx, base: str, tokenizer, *, trims: bool, tag: str) -> dict:
         model=model, args=config, train_dataset=rows, processing_class=tokenizer,
         data_collator=collate_tokenized_rows, parallelism_config=parallelism,
     )  # fmt: skip
+    if trims:
+        # The trainer built here skips the callback factory, which adds the GC callback under HALO_DISABLE_TRAINING_GC.
+        trainer.add_callback(training_gc.TrainingGCCallback())
     record = _Record(trainer.model)
     trainer.add_callback(record)
     trainer.train()
