@@ -12,6 +12,7 @@ import inspect
 import logging
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
@@ -37,21 +38,19 @@ def _stack() -> list[RecomputeScope]:
     return stack
 
 
+@dataclass(slots=True, eq=False)
 class RecomputeReading:
     """What one layer's checkpoint showed over a measured step: the most tokens its first pass took; over the first
     pass that held the most, the bytes its keep sites offered and the FLOPs its recompute spends rebuilding them; per
     recompute, the CUDA events around the keep sites' rebuilds; the most a recompute left allocated (what the layer
     would hold unchecked), and each recompute's CUDA events."""
 
-    __slots__ = ("tokens", "keep_bytes", "keep_flops", "keep_events", "recompute_bytes", "recompute_events")
-
-    def __init__(self):
-        self.tokens = 0
-        self.keep_bytes = 0
-        self.keep_flops = 0
-        self.keep_events: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = []
-        self.recompute_bytes = 0
-        self.recompute_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+    tokens: int = 0
+    keep_bytes: int = 0
+    keep_flops: int = 0
+    keep_events: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = field(default_factory=list)
+    recompute_bytes: int = 0
+    recompute_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = field(default_factory=list)
 
     def keep_microseconds(self) -> int:
         """The GPU time the keep sites' rebuilds took in the longest recompute; reads the events, so the step's work
@@ -64,17 +63,15 @@ class RecomputeReading:
         return int(1000 * max((start.elapsed_time(end) for start, end in self.recompute_events), default=0.0))
 
 
+@dataclass(slots=True, eq=False)
 class LayerRecompute:
     """A checkpointed layer's recompute plan: whether its first pass keeps what its keep sites offer for the recompute,
     and, while a plan measures, the reading its passes fill. ``units`` holds the keep sites planned apart from the
     layer's others, by name, each a plan of its own."""
 
-    __slots__ = ("keeps", "reading", "units")
-
-    def __init__(self):
-        self.keeps = False
-        self.reading: RecomputeReading | None = None
-        self.units: dict[str, LayerRecompute] = {}
+    keeps: bool = False
+    reading: RecomputeReading | None = None
+    units: dict[str, LayerRecompute] = field(default_factory=dict)
 
     def unit(self, name: str) -> LayerRecompute:
         """The keep unit ``name``, made on first use; it measures while its layer does."""
@@ -107,9 +104,7 @@ class RecomputeScope:
         "grad_enabled",
         "_original_pass_grad",
         "layer",
-        "_keep_bytes",
-        "_keep_flops",
-        "_unit_keeps",
+        "_keeps_offered",
         "_keep_events",
         "_recompute_start",
     )
@@ -123,9 +118,8 @@ class RecomputeScope:
         self.grad_enabled = torch.is_grad_enabled()
         self._original_pass_grad = False
         self.layer = layer
-        self._keep_bytes = 0
-        self._keep_flops = 0
-        self._unit_keeps: dict[str, list[int]] = {}
+        # Per keep unit (None: the layer's own keeps), the bytes and FLOPs the first pass's sites offered.
+        self._keeps_offered: dict[str | None, list[int]] = {}
         self._keep_events: dict[str | None, list[tuple[torch.cuda.Event, torch.cuda.Event]]] = {}
         self._recompute_start: tuple[int, torch.cuda.Event] | None = None
 
@@ -168,11 +162,7 @@ class RecomputeScope:
         return layer.reading
 
     def note_keep(self, nbytes: int, flops: int, unit: str | None = None) -> None:
-        if unit is None:
-            self._keep_bytes += nbytes
-            self._keep_flops += flops
-            return
-        offered = self._unit_keeps.setdefault(unit, [0, 0])
+        offered = self._keeps_offered.setdefault(unit, [0, 0])
         offered[0] += nbytes
         offered[1] += flops
 
@@ -201,14 +191,11 @@ class RecomputeScope:
 
     def __exit__(self, *exc_info) -> bool:
         _stack().pop()
-        reading = self.measuring()
-        if reading is not None and self._keep_bytes > reading.keep_bytes:
-            reading.keep_bytes, reading.keep_flops = self._keep_bytes, self._keep_flops
-        if reading is not None:
-            for name, (nbytes, flops) in self._unit_keeps.items():
-                unit_reading = self.layer.units[name].reading
-                if nbytes > unit_reading.keep_bytes:
-                    unit_reading.keep_bytes, unit_reading.keep_flops = nbytes, flops
+        if self.measuring() is not None:
+            for name, (nbytes, flops) in self._keeps_offered.items():
+                reading = (self.layer if name is None else self.layer.units[name]).reading
+                if nbytes > reading.keep_bytes:
+                    reading.keep_bytes, reading.keep_flops = nbytes, flops
         if self._recompute_start is not None:
             allocated, start = self._recompute_start
             end = torch.cuda.Event(enable_timing=True)
@@ -260,47 +247,38 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
+@dataclass(slots=True, eq=False)
 class RecomputeKeep:
     """A keep site's view of the pass it runs in. ``kept`` is what the first pass held, in the recompute of a layer that
-    keeps; ``holding`` is whether this first pass holds what it hands :meth:`hold`."""
+    keeps; ``holding`` is whether this first pass holds what it hands :meth:`hold`, into ``slot``. ``scope`` is the
+    first pass's, ``timer`` the measured recompute's that times the rebuild, and ``unit`` the site's keep unit."""
 
-    __slots__ = ("kept", "holding", "_slot", "_scope", "_unit", "_timer")
-
-    def __init__(
-        self,
-        kept: object = None,
-        holding: bool = False,
-        slot: dict | None = None,
-        scope: RecomputeScope | None = None,
-        unit: str | None = None,
-        timer: RecomputeScope | None = None,
-    ):
-        self.kept = kept
-        self.holding = holding
-        self._slot = slot
-        self._scope = scope
-        self._unit = unit
-        self._timer = timer
+    kept: object = None
+    holding: bool = False
+    slot: dict | None = None
+    scope: RecomputeScope | None = None
+    unit: str | None = None
+    timer: RecomputeScope | None = None
 
     @property
     def first_pass(self) -> bool:
         """Whether this is a first pass, whose :meth:`hold` counts or keeps."""
-        return self._scope is not None
+        return self.scope is not None
 
     def hold(self, value: object, *, nbytes: int, flops: int) -> None:
         """In a first pass: ``value`` (what the site would otherwise rebuild in the recompute, ``nbytes`` of it, costing
         the recompute ``flops``) is held where the layer keeps, and counted where its plan measures."""
-        if self._scope is None:
+        if self.scope is None:
             return
-        if self._scope.measuring() is not None:
-            self._scope.note_keep(nbytes, flops, self._unit)
+        if self.scope.measuring() is not None:
+            self.scope.note_keep(nbytes, flops, self.unit)
         if self.holding:
-            self._slot["value"] = value
+            self.slot["value"] = value
 
     def timed(self) -> contextlib.AbstractContextManager:
         """Around a recompute's rebuild of what the site would keep: in a measured step, the CUDA events that price the
         keep in milliseconds per byte; elsewhere nothing."""
-        return contextlib.nullcontext() if self._timer is None else self._timer.time_keep(self._unit)
+        return contextlib.nullcontext() if self.timer is None else self.timer.time_keep(self.unit)
 
 
 _inert_keep = RecomputeKeep()
@@ -324,49 +302,35 @@ def recompute_keep(owner: object, unit: str | None = None) -> RecomputeKeep:
     return RecomputeKeep(holding=plan.keeps, slot=slot, scope=scope, unit=unit)
 
 
-def _linear_backward(ctx, grad):
-    """A bias-free linear's input and weight gradients, as autograd's matmul backward computes them; the input gradient
-    through ``ctx.input_grad`` where the product ran on other kernels (:class:`LinearKernels`)."""
-    hidden_states, weight = ctx.saved_tensors
-    grad = grad.reshape(-1, grad.shape[-1])
-    grad_input = None
-    if ctx.needs_input_grad[0]:
-        grad_input = (grad.mm(weight) if ctx.input_grad is None else ctx.input_grad(grad.contiguous(), weight)).view(
-            hidden_states.shape
-        )
-    grad_weight = grad.t().mm(hidden_states.reshape(-1, hidden_states.shape[-1])) if ctx.needs_input_grad[1] else None
-    return grad_input, grad_weight
-
-
-class _GraphOnlyLinear(torch.autograd.Function):
-    """A bias-free linear's backward under an unwritten tensor standing in for its output."""
-
-    @staticmethod
-    def forward(ctx, hidden_states, weight, input_grad):
-        ctx.save_for_backward(hidden_states, weight)
-        ctx.input_grad = input_grad
-        # Uninitialized, as nothing reads it, and dense, so the residual add consuming it takes its vectorized kernel.
-        return hidden_states.new_empty(*hidden_states.shape[:-1], weight.shape[0])
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad):
-        return *_linear_backward(ctx, grad), None
-
-
 class _ReplayedLinear(torch.autograd.Function):
-    """A bias-free linear's backward under the output its first pass computed."""
+    """A bias-free linear's backward under the output its first pass computed, or, given no ``output``, under an
+    unwritten tensor standing in for it. The input gradient goes through ``input_grad`` where the product ran on other
+    kernels (:class:`LinearKernels`), else as autograd's matmul backward computes it."""
 
     @staticmethod
     def forward(ctx, hidden_states, weight, output, input_grad):
         ctx.save_for_backward(hidden_states, weight)
         ctx.input_grad = input_grad
+        if output is None:
+            # Uninitialized, as nothing reads it, and dense, so the residual add consuming it takes its vectorized
+            # kernel.
+            return hidden_states.new_empty(*hidden_states.shape[:-1], weight.shape[0])
         return output
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        return *_linear_backward(ctx, grad), None, None
+        hidden_states, weight = ctx.saved_tensors
+        grad = grad.reshape(-1, grad.shape[-1])
+        grad_input = None
+        if ctx.needs_input_grad[0]:
+            grad_input = (
+                grad.mm(weight) if ctx.input_grad is None else ctx.input_grad(grad.contiguous(), weight)
+            ).view(hidden_states.shape)
+        grad_weight = (
+            grad.t().mm(hidden_states.reshape(-1, hidden_states.shape[-1])) if ctx.needs_input_grad[1] else None
+        )
+        return grad_input, grad_weight, None, None
 
 
 def _in_reentrant_recompute() -> bool:
@@ -418,13 +382,13 @@ def output_projection(
     linear (the caller checks), both ways."""
     if projects_graph_only(linear, hidden_states):
         input_grad = None if kernels is None else kernels.input_grad
-        return _GraphOnlyLinear.apply(hidden_states, linear.weight, input_grad)
+        return _ReplayedLinear.apply(hidden_states, linear.weight, None, input_grad)
     return plain_product(linear, hidden_states, kernels)
 
 
 def _output_projection_forward(linear: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
     if projects_graph_only(linear, hidden_states):
-        return _GraphOnlyLinear.apply(hidden_states, linear.weight, None)
+        return _ReplayedLinear.apply(hidden_states, linear.weight, None, None)
     return nn.Linear.forward(linear, hidden_states)
 
 

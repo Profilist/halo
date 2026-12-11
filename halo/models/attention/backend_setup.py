@@ -324,7 +324,7 @@ def warm_fa4_kernels(
         # One image reaches the dense call and several the varlen one, each image alone.
         for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
             variants += _warm_rows(heads, heads, head_dim, causal=False)
-        # Unit by unit, so one that fails (as on a cold cache on 2b1b866e) costs the run only its own kernels mid-run.
+        # Unit by unit, so one that fails (as some did on a cold cache) costs the run only its own kernels mid-run.
         failed = 0
         for unit in units if part is None else units[part[0] :: part[1]]:
             try:
