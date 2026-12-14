@@ -1,0 +1,18 @@
+nemotron-3.5-lightning-sft-ep8: base db5cca3f2f52, head ced0053da421
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    2,649.6            14,788.0    5.581      35.9      46.2  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 1k, batch 32                  11,625.4            52,604.4    4.525      71.8     128.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 2k, batch 1                    5,263.7            23,628.4    4.489      35.9      53.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 2k, batch 20                  11,729.8            52,673.8    4.491      82.6     142.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 4k, batch 1                    9,134.8            32,567.7    3.565      36.3      69.5  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 4k, batch 11                  11,630.9            51,204.3    4.402      88.0     138.7  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 8k, batch 1                   10,707.9            38,720.6    3.616      39.6     101.1  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 8k, batch 6                   11,339.9            50,227.2    4.429      93.3     137.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 16k, batch 1                  10,962.4            41,697.0    3.804      50.3      79.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 16k, batch 3                  11,029.7            47,409.1    4.298      93.4     137.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 32k, batch 1                  10,526.6            42,219.2    4.011      71.9     129.1  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+gain (geometric mean over 11 of 11 points): -
+FAIL PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats
+
+No result block:
+- a check failed: PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats

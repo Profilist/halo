@@ -1,0 +1,1273 @@
+
+=== attempt 1 2026-12-11 11:57:50
+
+$ (cd /code) python /scratch/relaxed_repeats.py preview run nemotron-3.5-lightning-sft-ep8 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --root /mnt/halo/final-root/ced0053d-pv1 --out /mnt/halo/results/final/ced0053d-pv1
+[preview] PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats
+[compare] scratch root /mnt/halo/final-root/ced0053d-pv1 (from --root)
+[compare] nemotron-3.5-lightning-sft-ep8: 24 measured launches, up to 36 largest-batch probes and 2 discarded warm-up launches, each a model load and 25 steps. A launch an earlier run of the same base, head and kit finished is read back.
+/usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
+  _cpu_device_warning()
+12/11/2026 11:58:33 - WARNING - bitsandbytes.backends.cpu.ops - Failed to load CPU gemm_4bit_forward from kernels-community: No module named 'kernels'. Please make sure you already `pip install kernels` and the kernels >= 0.11.1
+
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]
+Fetching 7 files:  14%|█▍        | 1/7 [00:02<00:12,  2.02s/it]
+Fetching 7 files:  29%|██▊       | 2/7 [00:02<00:04,  1.03it/s]
+Fetching 7 files:  43%|████▎     | 3/7 [00:02<00:02,  1.40it/s]
+Fetching 7 files:  57%|█████▋    | 4/7 [00:02<00:01,  1.89it/s]
+Fetching 7 files:  86%|████████▌ | 6/7 [00:03<00:00,  2.82it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:03<00:00,  3.09it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:03<00:00,  1.97it/s]
+[INFO|configuration_utils.py:1035] 2026-12-11 11:58:39,407 >> loading configuration file /__modal/volumes/vo-fDvK6cm8qPOcRMsSh97AHM/hf/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
+[INFO|configuration_utils.py:1109] 2026-12-11 11:58:39,408 >> Model config NemotronHConfig {
+  "architectures": [
+    "NemotronHForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 1,
+  "chunk_size": 128,
+  "conv_kernel": 4,
+  "dtype": "bfloat16",
+  "eos_token_id": 2,
+  "expand": 2,
+  "head_dim": 128,
+  "hidden_dropout": 0.0,
+  "hidden_size": 2688,
+  "initializer_range": 0.02,
+  "intermediate_size": 1856,
+  "layer_norm_epsilon": 1e-05,
+  "layers_block_type": [
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe"
+  ],
+  "mamba_head_dim": 64,
+  "mamba_hidden_act": "silu",
+  "mamba_num_heads": 64,
+  "mamba_proj_bias": false,
+  "mamba_ssm_cache_dtype": "float32",
+  "max_position_embeddings": 262144,
+  "mlp_bias": false,
+  "mlp_hidden_act": "relu2",
+  "model_type": "nemotron_h",
+  "moe_intermediate_size": 1856,
+  "moe_latent_size": null,
+  "moe_shared_expert_intermediate_size": 3712,
+  "moe_shared_expert_overlap": true,
+  "mtp_layers_block_type": [
+    "full_attention",
+    "moe"
+  ],
+  "n_group": 1,
+  "n_groups": 8,
+  "n_routed_experts": 128,
+  "n_shared_experts": 1,
+  "norm_eps": 1e-05,
+  "norm_topk_prob": true,
+  "num_attention_heads": 32,
+  "num_experts_per_tok": 6,
+  "num_key_value_heads": 2,
+  "num_logits_to_keep": 1,
+  "num_nextn_predict_layers": 1,
+  "output_router_logits": false,
+  "pad_token_id": 0,
+  "partial_rotary_factor": 1.0,
+  "rescale_prenorm_residual": true,
+  "residual_in_fp32": false,
+  "rope_theta": 10000,
+  "routed_scaling_factor": 2.5,
+  "sliding_window": null,
+  "ssm_state_size": 128,
+  "tie_word_embeddings": false,
+  "time_step_floor": 0.0001,
+  "time_step_limit": [
+    0.0,
+    {
+      "__float__": "Infinity"
+    }
+  ],
+  "time_step_max": 0.1,
+  "time_step_min": 0.001,
+  "topk_group": 1,
+  "transformers_version": "5.24.1",
+  "use_bias": false,
+  "use_cache": true,
+  "use_conv_bias": true,
+  "use_mamba_kernels": true,
+  "vocab_size": 131072
+}
+
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+12/11/2026 11:58:43 - WARNING - huggingface_hub.utils._http - Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[INFO|configuration_utils.py:1035] 2026-12-11 11:59:00,321 >> loading configuration file /__modal/volumes/vo-fDvK6cm8qPOcRMsSh97AHM/hf/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
+[INFO|configuration_utils.py:1109] 2026-12-11 11:59:00,324 >> Model config NemotronHConfig {
+  "architectures": [
+    "NemotronHForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 1,
+  "chunk_size": 128,
+  "conv_kernel": 4,
+  "dtype": "bfloat16",
+  "eos_token_id": 2,
+  "expand": 2,
+  "head_dim": 128,
+  "hidden_dropout": 0.0,
+  "hidden_size": 2688,
+  "initializer_range": 0.02,
+  "intermediate_size": 1856,
+  "layer_norm_epsilon": 1e-05,
+  "layers_block_type": [
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe"
+  ],
+  "mamba_head_dim": 64,
+  "mamba_hidden_act": "silu",
+  "mamba_num_heads": 64,
+  "mamba_proj_bias": false,
+  "mamba_ssm_cache_dtype": "float32",
+  "max_position_embeddings": 262144,
+  "mlp_bias": false,
+  "mlp_hidden_act": "relu2",
+  "model_type": "nemotron_h",
+  "moe_intermediate_size": 1856,
+  "moe_latent_size": null,
+  "moe_shared_expert_intermediate_size": 3712,
+  "moe_shared_expert_overlap": true,
+  "mtp_layers_block_type": [
+    "full_attention",
+    "moe"
+  ],
+  "n_group": 1,
+  "n_groups": 8,
+  "n_routed_experts": 128,
+  "n_shared_experts": 1,
+  "norm_eps": 1e-05,
+  "norm_topk_prob": true,
+  "num_attention_heads": 32,
+  "num_experts_per_tok": 6,
+  "num_key_value_heads": 2,
+  "num_logits_to_keep": 1,
+  "num_nextn_predict_layers": 1,
+  "output_router_logits": false,
+  "pad_token_id": 0,
+  "partial_rotary_factor": 1.0,
+  "rescale_prenorm_residual": true,
+  "residual_in_fp32": false,
+  "rope_theta": 10000,
+  "routed_scaling_factor": 2.5,
+  "sliding_window": null,
+  "ssm_state_size": 128,
+  "tie_word_embeddings": false,
+  "time_step_floor": 0.0001,
+  "time_step_limit": [
+    0.0,
+    {
+      "__float__": "Infinity"
+    }
+  ],
+  "time_step_max": 0.1,
+  "time_step_min": 0.001,
+  "topk_group": 1,
+  "transformers_version": "5.24.1",
+  "use_bias": false,
+  "use_cache": true,
+  "use_conv_bias": true,
+  "use_mamba_kernels": true,
+  "vocab_size": 131072
+}
+
+[INFO|configuration_utils.py:1108] 2026-12-11 11:59:00,414 >> loading configuration file /__modal/volumes/vo-fDvK6cm8qPOcRMsSh97AHM/hf/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/generation_config.json
+[INFO|configuration_utils.py:1154] 2026-12-11 11:59:00,414 >> Generate config GenerationConfig {
+  "bos_token_id": 1,
+  "do_sample": true,
+  "eos_token_id": [
+    2,
+    11
+  ],
+  "pad_token_id": 0,
+  "temperature": 1.0,
+  "top_p": 0.95
+}
+
+12/11/2026 11:59:00 - WARNING - halo.data.pipeline.map_cache_key - Dataset-map cache fingerprint for build_chat_row_processor.<locals>.process_row skips a value of type dict it cannot fingerprint — changes to that value will NOT invalidate the cache. If it affects the map output, thread it through cache_key_extras.
+
+tokenizing train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+tokenizing train (num_proc=64):   0%|          | 1/4096 [00:02<2:54:41,  2.56s/ examples]
+tokenizing train (num_proc=64):   1%|          | 41/4096 [00:02<03:08, 21.47 examples/s] 
+tokenizing train (num_proc=64):   3%|▎         | 118/4096 [00:02<00:53, 73.74 examples/s]
+tokenizing train (num_proc=64):   6%|▋         | 266/4096 [00:02<00:19, 201.23 examples/s]
+tokenizing train (num_proc=64):   9%|▊         | 357/4096 [00:02<00:13, 281.02 examples/s]
+tokenizing train (num_proc=64):  11%|█         | 448/4096 [00:03<00:10, 332.52 examples/s]
+tokenizing train (num_proc=64):  15%|█▍        | 598/4096 [00:03<00:06, 508.83 examples/s]
+tokenizing train (num_proc=64):  17%|█▋        | 701/4096 [00:03<00:05, 591.04 examples/s]
+tokenizing train (num_proc=64):  20%|██        | 821/4096 [00:03<00:04, 686.87 examples/s]
+tokenizing train (num_proc=64):  23%|██▎       | 932/4096 [00:03<00:04, 647.09 examples/s]
+tokenizing train (num_proc=64):  25%|██▌       | 1034/4096 [00:03<00:04, 672.86 examples/s]
+tokenizing train (num_proc=64):  28%|██▊       | 1147/4096 [00:03<00:03, 755.22 examples/s]
+tokenizing train (num_proc=64):  31%|███▏      | 1280/4096 [00:04<00:03, 794.77 examples/s]
+tokenizing train (num_proc=64):  33%|███▎      | 1371/4096 [00:04<00:04, 670.48 examples/s]
+tokenizing train (num_proc=64):  36%|███▌      | 1474/4096 [00:04<00:03, 743.64 examples/s]
+tokenizing train (num_proc=64):  38%|███▊      | 1572/4096 [00:04<00:03, 765.16 examples/s]
+tokenizing train (num_proc=64):  41%|████▏     | 1695/4096 [00:04<00:02, 874.57 examples/s]
+tokenizing train (num_proc=64):  44%|████▍     | 1792/4096 [00:04<00:02, 833.14 examples/s]
+tokenizing train (num_proc=64):  46%|████▌     | 1884/4096 [00:04<00:02, 739.25 examples/s]
+tokenizing train (num_proc=64):  48%|████▊     | 1985/4096 [00:04<00:02, 800.34 examples/s]
+tokenizing train (num_proc=64):  51%|█████     | 2073/4096 [00:05<00:02, 792.68 examples/s]
+tokenizing train (num_proc=64):  53%|█████▎    | 2168/4096 [00:05<00:02, 827.05 examples/s]
+tokenizing train (num_proc=64):  55%|█████▌    | 2259/4096 [00:05<00:02, 710.58 examples/s]
+tokenizing train (num_proc=64):  58%|█████▊    | 2380/4096 [00:05<00:02, 830.45 examples/s]
+tokenizing train (num_proc=64):  61%|██████    | 2490/4096 [00:05<00:01, 827.14 examples/s]
+tokenizing train (num_proc=64):  63%|██████▎   | 2589/4096 [00:05<00:02, 740.12 examples/s]
+tokenizing train (num_proc=64):  66%|██████▋   | 2718/4096 [00:05<00:01, 862.21 examples/s]
+tokenizing train (num_proc=64):  69%|██████▉   | 2836/4096 [00:06<00:01, 906.99 examples/s]
+tokenizing train (num_proc=64):  72%|███████▏  | 2944/4096 [00:06<00:01, 800.28 examples/s]
+tokenizing train (num_proc=64):  74%|███████▍  | 3037/4096 [00:06<00:01, 704.24 examples/s]
+tokenizing train (num_proc=64):  76%|███████▋  | 3125/4096 [00:06<00:01, 577.63 examples/s]
+tokenizing train (num_proc=64):  78%|███████▊  | 3211/4096 [00:06<00:01, 632.36 examples/s]
+tokenizing train (num_proc=64):  82%|████████▏ | 3367/4096 [00:06<00:00, 809.75 examples/s]
+tokenizing train (num_proc=64):  87%|████████▋ | 3578/4096 [00:06<00:00, 1099.79 examples/s]
+tokenizing train (num_proc=64):  90%|█████████ | 3702/4096 [00:07<00:00, 932.17 examples/s] 
+tokenizing train (num_proc=64):  94%|█████████▎| 3833/4096 [00:07<00:00, 1008.92 examples/s]
+tokenizing train (num_proc=64):  96%|█████████▋| 3952/4096 [00:07<00:00, 1038.95 examples/s]
+tokenizing train (num_proc=64): 100%|██████████| 4096/4096 [00:07<00:00, 1007.40 examples/s]
+tokenizing train (num_proc=64): 100%|██████████| 4096/4096 [00:08<00:00, 479.74 examples/s] 
+
+filtering train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+filtering train (num_proc=64):   2%|▏         | 64/4096 [00:02<02:34, 26.05 examples/s]
+filtering train (num_proc=64):   6%|▋         | 256/4096 [00:02<00:30, 126.92 examples/s]
+filtering train (num_proc=64):  36%|███▌      | 1472/4096 [00:02<00:02, 967.03 examples/s]
+filtering train (num_proc=64):  73%|███████▎  | 3008/4096 [00:02<00:00, 2275.20 examples/s]
+filtering train (num_proc=64): 100%|██████████| 4096/4096 [00:03<00:00, 1190.48 examples/s]
+12/11/2026 11:59:14 - WARNING - halo.data.pipeline.map_cache_key - Dataset-map cache fingerprint for _bake_labels.<locals>.<lambda> skips a value of type dict it cannot fingerprint — changes to that value will NOT invalidate the cache. If it affects the map output, thread it through cache_key_extras.
+
+masking completions in train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+masking completions in train (num_proc=64):   1%|          | 39/4096 [00:02<04:23, 15.40 examples/s]
+masking completions in train (num_proc=64):   6%|▌         | 233/4096 [00:02<00:33, 115.84 examples/s]
+masking completions in train (num_proc=64):   9%|▉         | 381/4096 [00:02<00:17, 208.01 examples/s]
+masking completions in train (num_proc=64):  12%|█▎        | 512/4096 [00:02<00:12, 282.73 examples/s]
+masking completions in train (num_proc=64):  15%|█▌        | 628/4096 [00:03<00:09, 355.90 examples/s]
+masking completions in train (num_proc=64):  18%|█▊        | 753/4096 [00:03<00:07, 453.61 examples/s]
+masking completions in train (num_proc=64):  21%|██        | 868/4096 [00:03<00:06, 465.26 examples/s]
+masking completions in train (num_proc=64):  23%|██▎       | 960/4096 [00:03<00:05, 527.60 examples/s]
+masking completions in train (num_proc=64):  28%|██▊       | 1133/4096 [00:03<00:04, 718.53 examples/s]
+masking completions in train (num_proc=64):  31%|███       | 1264/4096 [00:03<00:03, 821.43 examples/s]
+masking completions in train (num_proc=64):  34%|███▍      | 1405/4096 [00:03<00:03, 856.01 examples/s]
+masking completions in train (num_proc=64):  37%|███▋      | 1535/4096 [00:04<00:02, 889.27 examples/s]
+masking completions in train (num_proc=64):  40%|████      | 1656/4096 [00:04<00:02, 856.19 examples/s]
+masking completions in train (num_proc=64):  43%|████▎     | 1779/4096 [00:04<00:03, 758.48 examples/s]
+masking completions in train (num_proc=64):  48%|████▊     | 1971/4096 [00:04<00:02, 967.44 examples/s]
+masking completions in train (num_proc=64):  51%|█████▏    | 2108/4096 [00:04<00:02, 839.58 examples/s]
+masking completions in train (num_proc=64):  55%|█████▍    | 2240/4096 [00:04<00:02, 847.90 examples/s]
+masking completions in train (num_proc=64):  58%|█████▊    | 2368/4096 [00:05<00:01, 898.51 examples/s]
+masking completions in train (num_proc=64):  61%|██████    | 2496/4096 [00:05<00:01, 918.73 examples/s]
+masking completions in train (num_proc=64):  64%|██████▍   | 2624/4096 [00:05<00:01, 995.72 examples/s]
+masking completions in train (num_proc=64):  67%|██████▋   | 2738/4096 [00:05<00:01, 968.52 examples/s]
+masking completions in train (num_proc=64):  70%|███████   | 2880/4096 [00:05<00:01, 898.31 examples/s]
+masking completions in train (num_proc=64):  75%|███████▍  | 3060/4096 [00:05<00:01, 997.76 examples/s]
+masking completions in train (num_proc=64):  78%|███████▊  | 3196/4096 [00:05<00:00, 952.52 examples/s]
+masking completions in train (num_proc=64):  81%|████████  | 3321/4096 [00:06<00:00, 971.30 examples/s]
+masking completions in train (num_proc=64):  84%|████████▍ | 3452/4096 [00:06<00:00, 914.32 examples/s]
+masking completions in train (num_proc=64):  88%|████████▊ | 3584/4096 [00:06<00:00, 933.76 examples/s]
+masking completions in train (num_proc=64):  91%|█████████ | 3712/4096 [00:06<00:00, 927.66 examples/s]
+masking completions in train (num_proc=64):  95%|█████████▌| 3904/4096 [00:06<00:00, 1077.63 examples/s]
+masking completions in train (num_proc=64):  98%|█████████▊| 4032/4096 [00:06<00:00, 1002.70 examples/s]
+masking completions in train (num_proc=64): 100%|██████████| 4096/4096 [00:07<00:00, 530.78 examples/s] 
+[INFO|configuration_utils.py:1035] 2026-12-11 11:59:26,204 >> loading configuration file /__modal/volumes/vo-fDvK6cm8qPOcRMsSh97AHM/hf/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
+[INFO|configuration_utils.py:1109] 2026-12-11 11:59:26,207 >> Model config NemotronHConfig {
+  "architectures": [
+    "NemotronHForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 1,
+  "chunk_size": 128,
+  "conv_kernel": 4,
+  "dtype": "bfloat16",
+  "eos_token_id": 2,
+  "expand": 2,
+  "head_dim": 128,
+  "hidden_dropout": 0.0,
+  "hidden_size": 2688,
+  "initializer_range": 0.02,
+  "intermediate_size": 1856,
+  "layer_norm_epsilon": 1e-05,
+  "layers_block_type": [
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe"
+  ],
+  "mamba_head_dim": 64,
+  "mamba_hidden_act": "silu",
+  "mamba_num_heads": 64,
+  "mamba_proj_bias": false,
+  "mamba_ssm_cache_dtype": "float32",
+  "max_position_embeddings": 262144,
+  "mlp_bias": false,
+  "mlp_hidden_act": "relu2",
+  "model_type": "nemotron_h",
+  "moe_intermediate_size": 1856,
+  "moe_latent_size": null,
+  "moe_shared_expert_intermediate_size": 3712,
+  "moe_shared_expert_overlap": true,
+  "mtp_layers_block_type": [
+    "full_attention",
+    "moe"
+  ],
+  "n_group": 1,
+  "n_groups": 8,
+  "n_routed_experts": 128,
+  "n_shared_experts": 1,
+  "norm_eps": 1e-05,
+  "norm_topk_prob": true,
+  "num_attention_heads": 32,
+  "num_experts_per_tok": 6,
+  "num_key_value_heads": 2,
+  "num_logits_to_keep": 1,
+  "num_nextn_predict_layers": 1,
+  "output_router_logits": false,
+  "pad_token_id": 0,
+  "partial_rotary_factor": 1.0,
+  "rescale_prenorm_residual": true,
+  "residual_in_fp32": false,
+  "rope_theta": 10000,
+  "routed_scaling_factor": 2.5,
+  "sliding_window": null,
+  "ssm_state_size": 128,
+  "tie_word_embeddings": false,
+  "time_step_floor": 0.0001,
+  "time_step_limit": [
+    0.0,
+    {
+      "__float__": "Infinity"
+    }
+  ],
+  "time_step_max": 0.1,
+  "time_step_min": 0.001,
+  "topk_group": 1,
+  "transformers_version": "5.24.1",
+  "use_bias": false,
+  "use_cache": true,
+  "use_conv_bias": true,
+  "use_mamba_kernels": true,
+  "vocab_size": 131072
+}
+
+[INFO|configuration_utils.py:1108] 2026-12-11 11:59:26,208 >> loading configuration file /__modal/volumes/vo-fDvK6cm8qPOcRMsSh97AHM/hf/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/generation_config.json
+[INFO|configuration_utils.py:1154] 2026-12-11 11:59:26,208 >> Generate config GenerationConfig {
+  "bos_token_id": 1,
+  "do_sample": true,
+  "eos_token_id": [
+    2,
+    11
+  ],
+  "pad_token_id": 0,
+  "temperature": 1.0,
+  "top_p": 0.95
+}
+
+
+tokenizing train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+tokenizing train (num_proc=64):   0%|          | 1/4096 [00:02<3:05:46,  2.72s/ examples]
+tokenizing train (num_proc=64):   1%|          | 39/4096 [00:02<03:30, 19.30 examples/s] 
+tokenizing train (num_proc=64):   2%|▏         | 75/4096 [00:02<01:39, 40.24 examples/s]
+tokenizing train (num_proc=64):   4%|▎         | 151/4096 [00:03<00:40, 97.46 examples/s]
+tokenizing train (num_proc=64):   6%|▌         | 233/4096 [00:03<00:22, 170.88 examples/s]
+tokenizing train (num_proc=64):   7%|▋         | 285/4096 [00:03<00:19, 194.99 examples/s]
+tokenizing train (num_proc=64):  11%|█         | 458/4096 [00:03<00:08, 412.98 examples/s]
+tokenizing train (num_proc=64):  16%|█▌        | 655/4096 [00:03<00:05, 674.95 examples/s]
+tokenizing train (num_proc=64):  19%|█▉        | 791/4096 [00:03<00:04, 793.04 examples/s]
+tokenizing train (num_proc=64):  23%|██▎       | 950/4096 [00:03<00:03, 960.43 examples/s]
+tokenizing train (num_proc=64):  27%|██▋       | 1088/4096 [00:03<00:03, 907.03 examples/s]
+tokenizing train (num_proc=64):  29%|██▉       | 1207/4096 [00:04<00:03, 937.38 examples/s]
+tokenizing train (num_proc=64):  32%|███▏      | 1328/4096 [00:04<00:03, 897.77 examples/s]
+tokenizing train (num_proc=64):  35%|███▌      | 1440/4096 [00:04<00:03, 820.13 examples/s]
+tokenizing train (num_proc=64):  38%|███▊      | 1536/4096 [00:04<00:03, 844.19 examples/s]
+tokenizing train (num_proc=64):  40%|███▉      | 1635/4096 [00:04<00:03, 814.13 examples/s]
+tokenizing train (num_proc=64):  43%|████▎     | 1752/4096 [00:04<00:02, 830.70 examples/s]
+tokenizing train (num_proc=64):  45%|████▍     | 1839/4096 [00:04<00:02, 756.22 examples/s]
+tokenizing train (num_proc=64):  47%|████▋     | 1921/4096 [00:05<00:03, 685.02 examples/s]
+tokenizing train (num_proc=64):  49%|████▊     | 1995/4096 [00:05<00:03, 681.74 examples/s]
+tokenizing train (num_proc=64):  51%|█████▏    | 2103/4096 [00:05<00:02, 749.64 examples/s]
+tokenizing train (num_proc=64):  53%|█████▎    | 2184/4096 [00:05<00:02, 752.02 examples/s]
+tokenizing train (num_proc=64):  58%|█████▊    | 2361/4096 [00:05<00:01, 1013.45 examples/s]
+tokenizing train (num_proc=64):  60%|██████    | 2476/4096 [00:05<00:01, 1031.76 examples/s]
+tokenizing train (num_proc=64):  64%|██████▍   | 2613/4096 [00:05<00:01, 1088.66 examples/s]
+tokenizing train (num_proc=64):  67%|██████▋   | 2734/4096 [00:05<00:01, 980.50 examples/s] 
+tokenizing train (num_proc=64):  71%|███████   | 2916/4096 [00:06<00:00, 1189.00 examples/s]
+tokenizing train (num_proc=64):  77%|███████▋  | 3149/4096 [00:06<00:00, 1487.36 examples/s]
+tokenizing train (num_proc=64):  81%|████████  | 3309/4096 [00:06<00:00, 1438.40 examples/s]
+tokenizing train (num_proc=64):  85%|████████▌ | 3487/4096 [00:06<00:00, 1529.52 examples/s]
+tokenizing train (num_proc=64):  92%|█████████▏| 3759/4096 [00:06<00:00, 1844.13 examples/s]
+tokenizing train (num_proc=64):  98%|█████████▊| 4009/4096 [00:06<00:00, 2028.85 examples/s]
+tokenizing train (num_proc=64): 100%|██████████| 4096/4096 [00:07<00:00, 532.64 examples/s] 
+
+filtering train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+filtering train (num_proc=64):   2%|▏         | 64/4096 [00:02<02:18, 29.18 examples/s]
+filtering train (num_proc=64):   5%|▍         | 192/4096 [00:02<00:38, 101.03 examples/s]
+filtering train (num_proc=64):  27%|██▋       | 1088/4096 [00:02<00:03, 783.03 examples/s]
+filtering train (num_proc=64):  42%|████▏     | 1728/4096 [00:02<00:01, 1331.46 examples/s]
+filtering train (num_proc=64):  61%|██████    | 2496/4096 [00:02<00:00, 2100.83 examples/s]
+filtering train (num_proc=64):  94%|█████████▍| 3840/4096 [00:02<00:00, 3783.11 examples/s]
+filtering train (num_proc=64): 100%|██████████| 4096/4096 [00:03<00:00, 1212.13 examples/s]
+
+masking completions in train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+masking completions in train (num_proc=64):   0%|          | 17/4096 [00:02<10:18,  6.59 examples/s]
+masking completions in train (num_proc=64):   2%|▏         | 88/4096 [00:02<01:33, 42.97 examples/s]
+masking completions in train (num_proc=64):   3%|▎         | 142/4096 [00:02<00:51, 76.92 examples/s]
+masking completions in train (num_proc=64):   7%|▋         | 287/4096 [00:02<00:19, 197.99 examples/s]
+masking completions in train (num_proc=64):   9%|▉         | 384/4096 [00:03<00:13, 280.14 examples/s]
+masking completions in train (num_proc=64):  11%|█▏        | 470/4096 [00:03<00:10, 346.62 examples/s]
+masking completions in train (num_proc=64):  14%|█▎        | 561/4096 [00:03<00:08, 428.50 examples/s]
+masking completions in train (num_proc=64):  17%|█▋        | 689/4096 [00:03<00:05, 572.56 examples/s]
+masking completions in train (num_proc=64):  21%|██        | 841/4096 [00:03<00:04, 738.57 examples/s]
+masking completions in train (num_proc=64):  23%|██▎       | 954/4096 [00:03<00:04, 721.58 examples/s]
+masking completions in train (num_proc=64):  27%|██▋       | 1098/4096 [00:03<00:03, 805.99 examples/s]
+masking completions in train (num_proc=64):  29%|██▉       | 1194/4096 [00:03<00:03, 782.03 examples/s]
+masking completions in train (num_proc=64):  33%|███▎      | 1337/4096 [00:04<00:03, 859.18 examples/s]
+masking completions in train (num_proc=64):  38%|███▊      | 1551/4096 [00:04<00:02, 1068.35 examples/s]
+masking completions in train (num_proc=64):  41%|████▏     | 1699/4096 [00:04<00:02, 1081.08 examples/s]
+masking completions in train (num_proc=64):  45%|████▍     | 1824/4096 [00:04<00:02, 1064.36 examples/s]
+masking completions in train (num_proc=64):  48%|████▊     | 1948/4096 [00:04<00:02, 965.39 examples/s] 
+masking completions in train (num_proc=64):  50%|█████     | 2061/4096 [00:04<00:02, 932.93 examples/s]
+masking completions in train (num_proc=64):  54%|█████▎    | 2196/4096 [00:04<00:02, 931.87 examples/s]
+masking completions in train (num_proc=64):  57%|█████▋    | 2331/4096 [00:05<00:02, 880.63 examples/s]
+masking completions in train (num_proc=64):  60%|██████    | 2462/4096 [00:05<00:01, 920.97 examples/s]
+masking completions in train (num_proc=64):  63%|██████▎   | 2594/4096 [00:05<00:01, 914.83 examples/s]
+masking completions in train (num_proc=64):  67%|██████▋   | 2759/4096 [00:05<00:01, 1074.06 examples/s]
+masking completions in train (num_proc=64):  72%|███████▏  | 2941/4096 [00:05<00:00, 1179.19 examples/s]
+masking completions in train (num_proc=64):  76%|███████▌  | 3118/4096 [00:05<00:00, 1291.71 examples/s]
+masking completions in train (num_proc=64):  81%|████████▏ | 3328/4096 [00:05<00:00, 1450.94 examples/s]
+masking completions in train (num_proc=64):  86%|████████▌ | 3518/4096 [00:05<00:00, 1472.93 examples/s]
+masking completions in train (num_proc=64):  94%|█████████▎| 3830/4096 [00:06<00:00, 1890.96 examples/s]
+masking completions in train (num_proc=64): 100%|██████████| 4096/4096 [00:06<00:00, 2088.65 examples/s]
+masking completions in train (num_proc=64): 100%|██████████| 4096/4096 [00:07<00:00, 569.27 examples/s] 
+[INFO|configuration_utils.py:1035] 2026-12-11 11:59:49,815 >> loading configuration file /__modal/volumes/vo-fDvK6cm8qPOcRMsSh97AHM/hf/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/config.json
+[INFO|configuration_utils.py:1109] 2026-12-11 11:59:49,818 >> Model config NemotronHConfig {
+  "architectures": [
+    "NemotronHForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 1,
+  "chunk_size": 128,
+  "conv_kernel": 4,
+  "dtype": "bfloat16",
+  "eos_token_id": 2,
+  "expand": 2,
+  "head_dim": 128,
+  "hidden_dropout": 0.0,
+  "hidden_size": 2688,
+  "initializer_range": 0.02,
+  "intermediate_size": 1856,
+  "layer_norm_epsilon": 1e-05,
+  "layers_block_type": [
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "full_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe",
+    "linear_attention",
+    "moe"
+  ],
+  "mamba_head_dim": 64,
+  "mamba_hidden_act": "silu",
+  "mamba_num_heads": 64,
+  "mamba_proj_bias": false,
+  "mamba_ssm_cache_dtype": "float32",
+  "max_position_embeddings": 262144,
+  "mlp_bias": false,
+  "mlp_hidden_act": "relu2",
+  "model_type": "nemotron_h",
+  "moe_intermediate_size": 1856,
+  "moe_latent_size": null,
+  "moe_shared_expert_intermediate_size": 3712,
+  "moe_shared_expert_overlap": true,
+  "mtp_layers_block_type": [
+    "full_attention",
+    "moe"
+  ],
+  "n_group": 1,
+  "n_groups": 8,
+  "n_routed_experts": 128,
+  "n_shared_experts": 1,
+  "norm_eps": 1e-05,
+  "norm_topk_prob": true,
+  "num_attention_heads": 32,
+  "num_experts_per_tok": 6,
+  "num_key_value_heads": 2,
+  "num_logits_to_keep": 1,
+  "num_nextn_predict_layers": 1,
+  "output_router_logits": false,
+  "pad_token_id": 0,
+  "partial_rotary_factor": 1.0,
+  "rescale_prenorm_residual": true,
+  "residual_in_fp32": false,
+  "rope_theta": 10000,
+  "routed_scaling_factor": 2.5,
+  "sliding_window": null,
+  "ssm_state_size": 128,
+  "tie_word_embeddings": false,
+  "time_step_floor": 0.0001,
+  "time_step_limit": [
+    0.0,
+    {
+      "__float__": "Infinity"
+    }
+  ],
+  "time_step_max": 0.1,
+  "time_step_min": 0.001,
+  "topk_group": 1,
+  "transformers_version": "5.24.1",
+  "use_bias": false,
+  "use_cache": true,
+  "use_conv_bias": true,
+  "use_mamba_kernels": true,
+  "vocab_size": 131072
+}
+
+[INFO|configuration_utils.py:1108] 2026-12-11 11:59:49,818 >> loading configuration file /__modal/volumes/vo-fDvK6cm8qPOcRMsSh97AHM/hf/hub/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/generation_config.json
+[INFO|configuration_utils.py:1154] 2026-12-11 11:59:49,818 >> Generate config GenerationConfig {
+  "bos_token_id": 1,
+  "do_sample": true,
+  "eos_token_id": [
+    2,
+    11
+  ],
+  "pad_token_id": 0,
+  "temperature": 1.0,
+  "top_p": 0.95
+}
+
+
+tokenizing train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+tokenizing train (num_proc=64):   0%|          | 1/4096 [00:03<3:30:35,  3.09s/ examples]
+tokenizing train (num_proc=64):   1%|          | 51/4096 [00:03<03:04, 21.96 examples/s] 
+tokenizing train (num_proc=64):   2%|▏         | 77/4096 [00:03<01:53, 35.30 examples/s]
+tokenizing train (num_proc=64):   4%|▍         | 158/4096 [00:03<00:41, 93.95 examples/s]
+tokenizing train (num_proc=64):   5%|▌         | 206/4096 [00:03<00:30, 127.46 examples/s]
+tokenizing train (num_proc=64):   7%|▋         | 290/4096 [00:03<00:18, 209.93 examples/s]
+tokenizing train (num_proc=64):  10%|▉         | 396/4096 [00:03<00:11, 330.81 examples/s]
+tokenizing train (num_proc=64):  12%|█▏        | 511/4096 [00:03<00:08, 443.87 examples/s]
+tokenizing train (num_proc=64):  15%|█▍        | 613/4096 [00:04<00:06, 547.19 examples/s]
+tokenizing train (num_proc=64):  17%|█▋        | 712/4096 [00:04<00:05, 625.32 examples/s]
+tokenizing train (num_proc=64):  20%|█▉        | 801/4096 [00:04<00:04, 664.58 examples/s]
+tokenizing train (num_proc=64):  22%|██▏       | 887/4096 [00:04<00:04, 688.99 examples/s]
+tokenizing train (num_proc=64):  24%|██▎       | 968/4096 [00:04<00:04, 700.59 examples/s]
+tokenizing train (num_proc=64):  26%|██▌       | 1047/4096 [00:04<00:04, 717.77 examples/s]
+tokenizing train (num_proc=64):  28%|██▊       | 1147/4096 [00:04<00:03, 790.54 examples/s]
+tokenizing train (num_proc=64):  31%|███       | 1268/4096 [00:04<00:03, 812.38 examples/s]
+tokenizing train (num_proc=64):  33%|███▎      | 1366/4096 [00:05<00:03, 686.44 examples/s]
+tokenizing train (num_proc=64):  36%|███▋      | 1489/4096 [00:05<00:03, 803.44 examples/s]
+tokenizing train (num_proc=64):  39%|███▉      | 1615/4096 [00:05<00:02, 907.33 examples/s]
+tokenizing train (num_proc=64):  43%|████▎     | 1746/4096 [00:05<00:02, 988.44 examples/s]
+tokenizing train (num_proc=64):  46%|████▌     | 1870/4096 [00:05<00:02, 1017.17 examples/s]
+tokenizing train (num_proc=64):  49%|████▉     | 2016/4096 [00:05<00:01, 1088.92 examples/s]
+tokenizing train (num_proc=64):  52%|█████▏    | 2128/4096 [00:05<00:01, 1040.90 examples/s]
+tokenizing train (num_proc=64):  55%|█████▍    | 2243/4096 [00:05<00:01, 1026.91 examples/s]
+tokenizing train (num_proc=64):  58%|█████▊    | 2362/4096 [00:05<00:01, 999.61 examples/s] 
+tokenizing train (num_proc=64):  64%|██████▍   | 2625/4096 [00:06<00:01, 1412.54 examples/s]
+tokenizing train (num_proc=64):  69%|██████▉   | 2829/4096 [00:06<00:00, 1570.86 examples/s]
+tokenizing train (num_proc=64):  74%|███████▎  | 3019/4096 [00:06<00:00, 1654.49 examples/s]
+tokenizing train (num_proc=64):  80%|███████▉  | 3268/4096 [00:06<00:00, 1886.58 examples/s]
+tokenizing train (num_proc=64):  88%|████████▊ | 3592/4096 [00:06<00:00, 2230.29 examples/s]
+tokenizing train (num_proc=64):  97%|█████████▋| 3966/4096 [00:06<00:00, 2645.59 examples/s]
+tokenizing train (num_proc=64): 100%|██████████| 4096/4096 [00:07<00:00, 524.80 examples/s] 
+
+filtering train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+filtering train (num_proc=64):   2%|▏         | 64/4096 [00:02<02:40, 25.14 examples/s]
+filtering train (num_proc=64):   5%|▍         | 192/4096 [00:02<00:42, 91.15 examples/s]
+filtering train (num_proc=64):  25%|██▌       | 1024/4096 [00:02<00:04, 650.86 examples/s]
+filtering train (num_proc=64):  48%|████▊     | 1984/4096 [00:02<00:01, 1442.84 examples/s]
+filtering train (num_proc=64):  73%|███████▎  | 3008/4096 [00:03<00:00, 2429.41 examples/s]
+filtering train (num_proc=64): 100%|██████████| 4096/4096 [00:03<00:00, 1092.94 examples/s]
+
+masking completions in train (num_proc=64):   0%|          | 0/4096 [00:00<?, ? examples/s]
+masking completions in train (num_proc=64):   0%|          | 8/4096 [00:02<23:30,  2.90 examples/s]
+masking completions in train (num_proc=64):   2%|▏         | 64/4096 [00:02<02:17, 29.27 examples/s]
+masking completions in train (num_proc=64):   3%|▎         | 129/4096 [00:03<00:59, 66.37 examples/s]
+masking completions in train (num_proc=64):   6%|▌         | 233/4096 [00:03<00:27, 141.83 examples/s]
+masking completions in train (num_proc=64):   9%|▊         | 356/4096 [00:03<00:15, 240.44 examples/s]
+masking completions in train (num_proc=64):  11%|█         | 431/4096 [00:03<00:12, 297.96 examples/s]
+masking completions in train (num_proc=64):  13%|█▎        | 541/4096 [00:03<00:08, 398.86 examples/s]
+masking completions in train (num_proc=64):  16%|█▌        | 647/4096 [00:03<00:07, 470.18 examples/s]
+masking completions in train (num_proc=64):  18%|█▊        | 723/4096 [00:03<00:06, 511.36 examples/s]
+masking completions in train (num_proc=64):  20%|██        | 825/4096 [00:04<00:05, 557.40 examples/s]
+masking completions in train (num_proc=64):  22%|██▏       | 911/4096 [00:04<00:05, 562.23 examples/s]
+masking completions in train (num_proc=64):  25%|██▌       | 1041/4096 [00:04<00:04, 650.59 examples/s]
+masking completions in train (num_proc=64):  28%|██▊       | 1163/4096 [00:04<00:03, 741.32 examples/s]
+masking completions in train (num_proc=64):  31%|███       | 1257/4096 [00:04<00:03, 738.45 examples/s]
+masking completions in train (num_proc=64):  34%|███▍      | 1383/4096 [00:04<00:03, 845.64 examples/s]
+masking completions in train (num_proc=64):  36%|███▌      | 1482/4096 [00:04<00:03, 748.74 examples/s]
+masking completions in train (num_proc=64):  39%|███▊      | 1580/4096 [00:04<00:03, 767.66 examples/s]
+masking completions in train (num_proc=64):  41%|████      | 1686/4096 [00:05<00:03, 800.02 examples/s]
+masking completions in train (num_proc=64):  45%|████▍     | 1832/4096 [00:05<00:02, 870.31 examples/s]
+masking completions in train (num_proc=64):  47%|████▋     | 1938/4096 [00:05<00:02, 894.46 examples/s]
+masking completions in train (num_proc=64):  51%|█████     | 2085/4096 [00:05<00:02, 934.89 examples/s]
+masking completions in train (num_proc=64):  54%|█████▎    | 2193/4096 [00:05<00:02, 847.48 examples/s]
+masking completions in train (num_proc=64):  59%|█████▉    | 2411/4096 [00:05<00:01, 1066.14 examples/s]
+masking completions in train (num_proc=64):  64%|██████▎   | 2606/4096 [00:05<00:01, 1271.23 examples/s]
+masking completions in train (num_proc=64):  69%|██████▉   | 2840/4096 [00:05<00:00, 1468.34 examples/s]
+masking completions in train (num_proc=64):  75%|███████▍  | 3055/4096 [00:06<00:00, 1513.49 examples/s]
+masking completions in train (num_proc=64):  83%|████████▎ | 3387/4096 [00:06<00:00, 1795.08 examples/s]
+masking completions in train (num_proc=64):  92%|█████████▏| 3769/4096 [00:06<00:00, 2215.40 examples/s]
+masking completions in train (num_proc=64): 100%|██████████| 4096/4096 [00:07<00:00, 549.38 examples/s] 
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 126515.47 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 122658.40 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 148628.77 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 144103.21 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 150118.25 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 145749.42 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 127967.78 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 124146.93 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 145749.42 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 141825.23 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 144849.70 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 140949.47 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 148773.75 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 144730.99 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/800 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 145692.47 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 800/800 [00:00<00:00, 141765.31 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 382.69 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 363.71 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 387.07 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 367.79 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 386.93 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 367.18 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 375.36 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 357.05 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 393.79 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 369.35 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 386.50 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 367.44 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 374.39 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 352.94 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 386.86 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 367.44 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 83402.35 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 81332.25 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 86075.26 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 84206.06 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 87338.88 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 85473.03 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 89329.21 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 87396.51 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 90596.24 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 88587.10 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 89513.50 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 87533.30 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 87860.29 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 86010.54 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/600 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 88325.93 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 600/600 [00:00<00:00, 86394.40 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 381.40 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 362.23 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 368.15 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 350.72 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 396.10 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 375.60 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 397.38 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 376.71 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 390.97 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 371.31 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 366.03 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 348.51 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 392.25 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 372.30 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 384.66 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 365.33 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 40102.34 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 39144.23 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 42163.70 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 41266.27 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 45051.60 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 44030.07 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 46286.23 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 45223.23 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 43953.16 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 42964.15 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 44945.39 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 43942.42 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 44223.50 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 43240.25 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/300 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 45555.60 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 300/300 [00:00<00:00, 44533.40 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 384.13 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 364.72 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 369.61 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 352.05 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 381.27 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 362.61 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 384.06 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 364.91 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 386.04 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 366.80 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 367.47 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 349.53 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 397.60 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 377.32 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 391.88 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 371.87 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 21764.47 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 21210.49 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22676.00 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 21910.00 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22863.89 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22280.89 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 23619.24 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 23008.54 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 23505.40 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22959.00 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 23391.79 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22855.58 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22819.11 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22305.38 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/150 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 23609.49 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 150/150 [00:00<00:00, 22992.57 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 386.14 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 366.28 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 369.84 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 352.05 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 387.32 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 367.66 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 378.07 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 359.32 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 17.62 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 17.57 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 366.15 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 348.94 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 389.88 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 370.55 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 392.65 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 368.31 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10910.92 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10645.44 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11576.67 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11311.50 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11211.52 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10966.46 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11549.47 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11289.17 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11256.85 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10995.97 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11532.95 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 11273.80 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10323.68 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10094.76 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/75 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10862.32 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 75/75 [00:00<00:00, 10629.25 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 380.92 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 362.08 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 362.70 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 345.75 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 378.21 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 359.81 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 378.72 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 360.12 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 379.78 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 361.39 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 358.37 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 341.67 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 386.96 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 367.92 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 378.62 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 360.24 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4499.17 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4360.35 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4627.23 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4491.07 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4605.89 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4481.86 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4742.33 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4593.78 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4698.13 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4569.56 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4703.61 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4574.94 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4639.92 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4495.12 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/25 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4752.00 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 25/25 [00:00<00:00, 4623.15 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 368.12 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 349.93 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 350.23 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 334.02 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 375.09 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 356.26 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 370.46 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 352.05 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 369.12 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 351.28 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 352.17 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 335.57 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 370.10 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 352.31 examples/s]
+
+Saving the dataset (0/1 shards):   0%|          | 0/1 [00:00<?, ? examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 373.59 examples/s]
+Saving the dataset (1/1 shards): 100%|██████████| 1/1 [00:00<00:00, 355.18 examples/s]
+[data] nemotron-3.5-lightning-sft-ep8 seq 1024: 8 data-parallel ranks, sha256 cb6dd24024c58cc04f7fd71061452a9d5a6b1b46b5ab71e9118380a4111ddf09
+[data] nemotron-3.5-lightning-sft-ep8 seq 2048: 8 data-parallel ranks, sha256 78a85cf42583d72f0aee4a0a6a3a779233cbb63f939af818408e3ccd20683a48
+[data] nemotron-3.5-lightning-sft-ep8 seq 4096: 8 data-parallel ranks, sha256 d3bd53507db64f37875dc323490a054270e03fb4e506d7ec4f4150a961c33657
+[data] nemotron-3.5-lightning-sft-ep8 seq 8192: 8 data-parallel ranks, sha256 d8c0bf5ea0adc486b6ac7567a7216b866f7c03be99401a610853d8875b97abb5
+[data] nemotron-3.5-lightning-sft-ep8 seq 16384: 8 data-parallel ranks, sha256 6bc27708e907fb9acad912640a735853d9744ebd3333ddfa65432d3dc43a2747
+[data] nemotron-3.5-lightning-sft-ep8 seq 32768: 8 data-parallel ranks, sha256 d1496da2e55308de44e1f4fb0c8bda77f021715a3328f5b8021a749d908f34e7
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/1024x1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 2 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/1024x2
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 4 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/1024x4
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 8 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/1024x8
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 16 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/1024x16
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 32 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/1024x32
+[compare] seq 1k, batch max: the base fits batch 32
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/2048x1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 2 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/2048x2
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 4 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/2048x4
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 8 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/2048x8
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 16 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/2048x16
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 20 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/2048x20
+[compare] seq 2k, batch max: the base fits batch 20
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/4096x1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 2 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/4096x2
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 4 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/4096x4
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 8 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/4096x8
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 10 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/4096x10
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 11 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/4096x11
+[compare] seq 4k, batch max: the base fits batch 11
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/8192x1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 2 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/8192x2
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 4 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/8192x4
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 5 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/8192x5
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 6 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/8192x6
+[compare] seq 8k, batch max: the base fits batch 6
+[compare] nemotron-3.5-lightning-sft-ep8 seq 16k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/16384x1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 16k, batch 2 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/16384x2
+[compare] nemotron-3.5-lightning-sft-ep8 seq 16k, batch 3 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/16384x3
+[compare] seq 16k, batch max: the base fits batch 3
+[compare] nemotron-3.5-lightning-sft-ep8 seq 32k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/max-batch/32768x1
+[compare] seq 32k, batch max: the base fits batch 1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 1 head in /mnt/halo/results/final/ced0053d-pv1/1024x1/warm-up-head
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/1024x1/warm-up-base
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/1024x1/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 1 head in /mnt/halo/results/final/ced0053d-pv1/1024x1/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 32 head in /mnt/halo/results/final/ced0053d-pv1/1024x32/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 1k, batch 32 base in /mnt/halo/results/final/ced0053d-pv1/1024x32/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/2048x1/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 1 head in /mnt/halo/results/final/ced0053d-pv1/2048x1/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 20 head in /mnt/halo/results/final/ced0053d-pv1/2048x20/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 2k, batch 20 base in /mnt/halo/results/final/ced0053d-pv1/2048x20/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/4096x1/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 1 head in /mnt/halo/results/final/ced0053d-pv1/4096x1/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 11 head in /mnt/halo/results/final/ced0053d-pv1/4096x11/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 4k, batch 11 base in /mnt/halo/results/final/ced0053d-pv1/4096x11/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/8192x1/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 1 head in /mnt/halo/results/final/ced0053d-pv1/8192x1/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 6 head in /mnt/halo/results/final/ced0053d-pv1/8192x6/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 8k, batch 6 base in /mnt/halo/results/final/ced0053d-pv1/8192x6/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 16k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/16384x1/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 16k, batch 1 head in /mnt/halo/results/final/ced0053d-pv1/16384x1/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 16k, batch 3 head in /mnt/halo/results/final/ced0053d-pv1/16384x3/head-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 16k, batch 3 base in /mnt/halo/results/final/ced0053d-pv1/16384x3/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 32k, batch 1 base in /mnt/halo/results/final/ced0053d-pv1/32768x1/base-1
+[compare] nemotron-3.5-lightning-sft-ep8 seq 32k, batch 1 head in /mnt/halo/results/final/ced0053d-pv1/32768x1/head-1
+nemotron-3.5-lightning-sft-ep8: base db5cca3f2f52, head ced0053da421
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    2,649.6            14,788.0    5.581      35.9      46.2  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 1k, batch 32                  11,625.4            52,604.4    4.525      71.8     128.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 2k, batch 1                    5,263.7            23,628.4    4.489      35.9      53.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 2k, batch 20                  11,729.8            52,673.8    4.491      82.6     142.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 4k, batch 1                    9,134.8            32,567.7    3.565      36.3      69.5  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 4k, batch 11                  11,630.9            51,204.3    4.402      88.0     138.7  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 8k, batch 1                   10,707.9            38,720.6    3.616      39.6     101.1  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 8k, batch 6                   11,339.9            50,227.2    4.429      93.3     137.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 16k, batch 1                  10,962.4            41,697.0    3.804      50.3      79.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 16k, batch 3                  11,029.7            47,409.1    4.298      93.4     137.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+seq 32k, batch 1                  10,526.6            42,219.2    4.011      71.9     129.1  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok
+gain (geometric mean over 11 of 11 points): -
+FAIL PREVIEW at 1 repeat per side, never a judged result. One launch a side has no spread: each point's speedup is the ratio of its two launches, with no noise margin and no verdict; loss_mean, where the row lists it, is not computed; a loss or signal check's band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats
+[compare] wrote /mnt/halo/results/final/ced0053d-pv1/result.json
+[preview] raw gain over 11 of 11 points: 4.260 (+326.0%), the geometric mean of one launch a side with no noise margin, never a judged result
+[exit 1]
